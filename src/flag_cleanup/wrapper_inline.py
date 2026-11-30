@@ -173,7 +173,8 @@ SIBLING = "sibling"
 #: A complete wrapper's note: a shared fake kept its member (:class:`SharedFake`).
 SHARED = "shared"
 #: A doc comment's reference to the member of a complete wrapper, rewritten
-#: to plain text: what it says now, for the reviewer to check the prose.
+#: (in C#, its sentence deleted): what it says now, or ``deleted: `` and what
+#: it said, for the reviewer to check the prose.
 DOC_REFERENCE = "doc-reference"
 #: What a complete C# family left behind and the residue pass removed: a
 #: declaration, a registration, a constructor parameter or field, a file.
@@ -323,6 +324,12 @@ class Wrapper:
     #: TypeScript and JavaScript: its body returns the read's Promise, so a
     #: call is folded where it is awaited and kept a Promise where it is not.
     promise: bool = False
+    #: C#: its body holds the read's value in a private memo between calls
+    #: (:mod:`flag_cleanup.csharp_memo`); what keeps the memo goes with the
+    #: class.
+    memo: bool = False
+    #: The memo's field and record names, which go with the member.
+    memo_state: tuple[str, str] = ("", "")
 
     @property
     def label(self) -> str:
@@ -1067,6 +1074,12 @@ def prove_all(
         kept.append(wrapper)
         if references:
             plan.references[wrapper.label] = tuple(references)
+        if wrapper.language in ("java", "kt") and any(f.reason == TEST_DOUBLE for f in refused):
+            # A mocking statement the test-double pass could not resolve still
+            # stubs the wrapper (`thenAnswer`, a `lenient()` stubber): a test
+            # can force either branch through it, so no caller may fold, or
+            # the code under test stops asking the stub and the test turns red.
+            marks = []
         for path, span, receiver in marks:
             plan.spans.setdefault(path, []).append(span)
             if receiver:
@@ -1354,10 +1367,33 @@ def _current_span(
     original = summary.original_content if summary is not None else rewritten[0]
     member = original.encode("utf-8")[sibling.start : sibling.end]
     current = (rewritten[1] if rewritten is not None else summary.content).encode("utf-8")
-    if not member or current.count(member) != 1:
+    if not member:
         return None
-    start = current.index(member)
-    return start, start + len(member)
+    if current.count(member) == 1:
+        start = current.index(member)
+        return start, start + len(member)
+    # Another member says the same (two fakes of two gates, each `=> on;`):
+    # the bytes just before it, its own declaration's header among them,
+    # must still tell it apart, at exactly one place.
+    before = original.encode("utf-8")
+    context = before[max(0, sibling.start - _CONTEXT) : sibling.start]
+
+    def places(data: bytes) -> list[int]:
+        return [
+            at
+            for at in range(len(data))
+            if data.startswith(member, at) and data[max(0, at - len(context)) : at] == context
+        ]
+
+    # Unique before the edits as well, so the place found is the same one.
+    found = places(current)
+    if len(found) != 1 or places(before) != [sibling.start]:
+        return None
+    return found[0], found[0] + len(member)
+
+
+#: Bytes before a sibling member that must match when its text is not unique.
+_CONTEXT = 160
 
 
 def _one_line(text: str) -> str:
@@ -1393,7 +1429,10 @@ def _rewrite_references(
             at = 0
             while (at := after.find(text, at)) != -1:
                 after = after[:at] + replacement + after[at + len(text) :]
-                rows.append((path, after.count("\n", 0, at) + 1, _one_line(replacement)))
+                rows.append((
+                    path, after.count("\n", 0, at) + 1,
+                    _one_line(replacement) if replacement.strip() else f"deleted: {_one_line(text)}",
+                ))
                 at += len(replacement)
         planned[path] = (before, after)
     if unfound:
@@ -1421,6 +1460,9 @@ def _where_they_ended_up(
         lines = final.splitlines()
         for text in dict.fromkeys(t for _, _, t in rows):
             wanted = [r for r in rows if r[2] == text]
+            if text.startswith("deleted: "):
+                moved += wanted  # gone from the file: reported where it was
+                continue
             found = [i for i, line in enumerate(lines, 1) if text in " ".join(line.split())]
             if not found:
                 continue  # deleted with a member
@@ -1504,6 +1546,14 @@ def close_out(
             else:
                 together = wrapper.interface is not None and wrapper.interface.path == wrapper.path
                 edits = [(wrapper.path, _without_member(wrapper.path, wrapper.name, 2 if together else 1))]
+                if wrapper.memo and edits[0][1] is not None:
+                    from flag_cleanup import csharp_memo
+
+                    # The memo's field and record are the member's alone: left
+                    # behind, the field would never be used (CS0169).
+                    before, after = edits[0][1]
+                    stripped = csharp_memo.strip_state(after, wrapper.owner, *wrapper.memo_state)
+                    edits[0] = (wrapper.path, (before, stripped) if stripped is not None else None)
                 if wrapper.interface is not None and not together:
                     edits.append(
                         (wrapper.interface.path, _without_member(wrapper.interface.path, wrapper.name))

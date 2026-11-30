@@ -12,9 +12,13 @@ describe the branch that is gone:
   names a condition that no longer exists. A name whose part is nothing but
   the gate's KEPT state is renamed without that part, when nothing else in the
   repository names the method; any other is reported (:func:`review_names`).
-* **A test the run cut down to what a sibling does** (``_duplicates``), and a
-  name that speaks of several gates once one is gone (``_several_gates``):
-  both reported, never edited.
+* **A test the run cut down to what a sibling does** (``_duplicates``):
+  reported, never edited.
+* **A name that speaks of several gates once one is gone**
+  (``_several_gates``): renamed for the gate left when the edited test sets
+  exactly one other gate's fake, to the state the name gives
+  (``EitherGateOff`` becomes ``PlanGateOff``, :func:`_survivor_name`);
+  otherwise reported.
 * **A test a phase cut shortened** (``TEST_PHASE``) whose name says what
   happened while the gate held the removed value
   (``Job_DoesNothing_UntilTheGateIsOn``): the name is now false.
@@ -76,6 +80,7 @@ from flag_cleanup.mock_stubs import (
     FALSE_TITLE,
     FOLDED_TEST,
     GATE_NAMED,
+    RENAMED_FOR_GATE,
     RENAMED_METHOD,
     TEST,
     TEST_PHASE,
@@ -475,6 +480,8 @@ def _rule(name: str, pattern: str, sentinel: str, node: str, replace: str, group
 
 
 #: Words of a test name that count the gates it ran over.
+#: The hint a theory-made-fact row carries when its name counts gates.
+_COUNTED_NAME = " (the name counts gates: reword it)"
 _COUNT_WORDS = frozenset({"either", "both", "neither", "each", "two", "gates", "flags"})
 
 
@@ -621,11 +628,7 @@ def collapse(
             edits += [(n.start_byte, n.end_byte, f"{sentinel}_v{first + i}()".encode()) for n, i in plan.reads]
             described.setdefault(path, []).append(
                 f"{plan.name}: " + ", ".join(f"`{p}` = `{v}`" for _, p, v in plan.parameters)
-                + (
-                    " (the name counts gates: reword it)"
-                    if any(w in _COUNT_WORDS for w in _camel_words(plan.name))
-                    else ""
-                )
+                + (_COUNTED_NAME if any(w in _COUNT_WORDS for w in _camel_words(plan.name)) else "")
             )
         out = data
         for start, end, replacement in sorted(edits, reverse=True):
@@ -681,6 +684,8 @@ _TRANSITIONS = frozenset({"Until", "Unless", "Before", "After", "Once", "Only", 
 _QUANTIFIERS = frozenset({"Either", "Both", "Any", "All", "Neither", "Each", "Every"})
 #: Words that may come with the state in a part of a name that goes whole.
 _FILLERS = frozenset({"With", "When", "While", "If", "The"})
+#: Words that open a trailing clause about the gate (``…WhileGateOn``).
+_CLAUSES = frozenset({"With", "When", "While", "If"})
 #: Prefixes a test double's type name adds to the gate it fakes.
 _DOUBLE_PREFIXES = frozenset({"I", "Stub", "Fake", "Test", "Mock", "Always", "Never", "Fixed", "Null", "Noop", "On", "Off"})
 #: Attributes that make a method a test.
@@ -852,9 +857,14 @@ def _false_title(tokens: list[_Token], kept: frozenset[str]) -> bool:
 
 
 def _renamed(name: str, tokens: list[_Token], fam: Family) -> str | None:
-    """``name`` without each part that is nothing but a kept-state token, or
-    ``None`` when a token shares its part with other words."""
+    """``name`` without each part that is nothing but a kept-state token,
+    and without a trailing clause that is (``…NewPathWhileGateOn`` →
+    ``…NewPath``: a ``With``/``When``/``While``/``If`` word, fillers, the
+    gate's qualifiers and noun, the state, at the end of a part with other
+    words before it); ``None`` when a token shares its part any other way."""
+    segments = name.split("_")
     drop = set()
+    trimmed: dict[int, str] = {}
     for token in tokens:
         words = token.words
         tail = words[token.at + 1 :]
@@ -863,10 +873,21 @@ def _renamed(name: str, tokens: list[_Token], fam: Family) -> str | None:
         head = list(words[: token.at])
         while head and head[-1] in fam.qualifiers:
             head.pop()
-        if any(w not in _FILLERS for w in head):
+        if all(w in _FILLERS for w in head):
+            drop.add(token.segment)
+            continue
+        clause = None
+        for i in range(len(head) - 1, -1, -1):
+            if head[i] in _CLAUSES:
+                clause = i
+                break
+            if head[i] not in _FILLERS:
+                break
+        segment = segments[token.segment]
+        if clause is None or clause == 0 or "".join(words) != segment or token.segment in trimmed:
             return None
-        drop.add(token.segment)
-    parts = [p for i, p in enumerate(name.split("_")) if i not in drop]
+        trimmed[token.segment] = "".join(words[:clause])
+    parts = [trimmed.get(i, p) for i, p in enumerate(segments) if i not in drop]
     new = "_".join(parts)
     if not new or not re.fullmatch(r"[A-Za-z_]\w*", new) or new == name:
         return None
@@ -876,8 +897,9 @@ def _renamed(name: str, tokens: list[_Token], fam: Family) -> str | None:
 def _several_gates(name: str, method: Node, scans: list[_File]) -> str | None:
     """Why ``name`` is now false, when it speaks of several gates
     (``EitherGateOff``) in a test the run edited, and the test named a gate of
-    the family it removed. A rename would have to invent the surviving gate's
-    name, so it is reported."""
+    the family it removed. A rename has to name the surviving gate, which
+    :func:`_survivor_name` does only from a fake the test plainly sets;
+    otherwise it is reported."""
     for scan in scans:
         original = scan.methods.get(name)
         if original is None or _norm(original) == _norm(method):
@@ -890,6 +912,126 @@ def _several_gates(name: str, method: Node, scans: list[_File]) -> str | None:
                     "so the name no longer says which one is left"
                 )
     return None
+
+
+#: The quantifiers a name for the gate left may replace.
+_RENAMED_QUANTIFIERS = frozenset({"Either", "Both", "Any"})
+#: Prefixes a fake's type adds that the gate's name drops.
+_FAKE_PREFIXES = ("Stub", "Fake", "Fixed")
+
+
+def _gate_fields(method: Node) -> dict[str, str]:
+    """The fields and properties of the type around ``method``, by name, and
+    each one's declared type's simple name."""
+    owner = method.parent.parent if method.parent is not None else None
+    body = owner.child_by_field_name("body") if owner is not None else None
+    found: dict[str, str] = {}
+    for member in body.named_children if body is not None else ():
+        if member.type not in ("field_declaration", "property_declaration"):
+            continue
+        declaration = next((c for c in member.named_children if c.type == "variable_declaration"), member)
+        type_node = declaration.child_by_field_name("type")
+        if type_node is None:
+            continue
+        simple = re.split(r"[.:<]", _text(type_node))[-1].strip().rstrip("?")
+        if member.type == "property_declaration":
+            named = [member.child_by_field_name("name")]
+        else:
+            named = [d.child_by_field_name("name") for d in declaration.named_children if d.type == "variable_declarator"]
+        for n in named:
+            if n is not None:
+                found[_text(n)] = simple
+    return found
+
+
+def _survivor_name(name: str, method: Node, scan: _File) -> str | None:
+    """A new name for a test named for several gates (``EitherGateOff``)
+    once this run removed one: the quantifier replaced by the gate the test
+    still sets. Only when the name holds one ``Either``/``Both``/``Any``
+    quantifier over the gate noun, and the edited test writes exactly one
+    other gate fake, one field of the test's type whose declared type is a
+    gate (its name ends in the noun) that is not the family's, as
+    ``field.Member = true|false;`` with the literal matching the name's
+    state. The gate's words are that type's, less a ``Stub``/``Fake``/
+    ``Fixed`` prefix and the leading words it shares with the removed gate's
+    name (``StubFlagDefaultLifetimeGate`` beside ``FlagExpiration`` gives
+    ``DefaultLifetimeGate``). ``None`` otherwise: the notice stays."""
+    noun = scan.family.noun
+    quantified = [t for t in _tokens(name, noun, plural=True) if t.before in _QUANTIFIERS]
+    if len(quantified) != 1 or quantified[0].before not in _RENAMED_QUANTIFIERS:
+        return None
+    token = quantified[0]
+    fields = _gate_fields(method)
+    gates = {f: t for f, t in fields.items() if t.endswith(noun) and t != noun}
+    body = method.child_by_field_name("body")
+    if body is None:
+        return None
+    writes: list[tuple[str, str]] = []
+    for node in _walk(body):
+        if node.type in ("variable_declarator", "parameter", "declaration_expression", "foreach_statement"):
+            declared = node.child_by_field_name("name") or node.child_by_field_name("left")
+            if declared is not None and _text(declared) in gates:
+                return None  # a local of the name: the field is not what is written
+        if node.type == "identifier" and _text(node) in gates and not _written_field(node):
+            if gates[_text(node)] not in scan.family.names:
+                return None  # another gate read, not written: the name could be either
+        if node.type != "assignment_expression":
+            continue
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        receiver = left.child_by_field_name("expression") if left is not None and left.type == "member_access_expression" else None
+        if receiver is not None and receiver.type == "member_access_expression":
+            inner = receiver.child_by_field_name("expression")
+            receiver = receiver.child_by_field_name("name") if inner is not None and inner.type == "this" else None
+        if receiver is None or receiver.type != "identifier" or _text(receiver) not in gates:
+            continue
+        if gates[_text(receiver)] in scan.family.names:
+            continue  # the removed gate's own fake: not the one left
+        if node.parent is None or node.parent.type != "expression_statement":
+            return None
+        writes.append((_text(receiver), _text(right) if right is not None else ""))
+    if len(writes) != 1:
+        return None
+    field_name, value = writes[0]
+    gate_type = gates[field_name]
+    if value not in ("true", "false"):
+        return None
+    if (value == "true") != (token.state in _ON):
+        return None  # the name says what the test no longer does
+    words = _words(gate_type)
+    if words and words[0] in _FAKE_PREFIXES:
+        words = words[1:]
+    words = words[:-1]  # the noun
+    while len(words) > 1 and words[0] in scan.family.qualifiers:
+        words = words[1:]
+    if not words or all(w in scan.family.qualifiers for w in words):
+        return None  # nothing tells it apart from the removed gate
+    segments = name.split("_")
+    old = list(token.words)
+    new_words = old[: token.at - 1] + words + [noun] + old[token.at + 1 :]
+    segments[token.segment] = "".join(new_words)
+    renamed = "_".join(segments)
+    if not re.fullmatch(r"[A-Za-z_]\w*", renamed) or renamed == name:
+        return None
+    return renamed
+
+
+def _written_field(identifier: Node) -> bool:
+    """Whether ``identifier`` is the receiver of an assignment's left side
+    (``f.Enabled = …`` or ``this.f.Enabled = …``)."""
+    node = identifier.parent
+    if node is None or node.type != "member_access_expression" or node.child_by_field_name("expression") is None:
+        return False
+    inner = node.child_by_field_name("expression")
+    named = node.child_by_field_name("name")
+    if inner.type == "this" and named is not None and named.id == identifier.id:
+        node = node.parent
+    elif inner.id != identifier.id:
+        return False
+    if node is None or node.type != "member_access_expression":
+        return False
+    holder = node.parent
+    left = holder.child_by_field_name("left") if holder is not None and holder.type == "assignment_expression" else None
+    return left is not None and left.id == node.id
 
 
 def _norm(node: Node) -> str:
@@ -1562,6 +1704,8 @@ def review_names(
     #: ``path -> [(identifier start, end, old, new)]``, and every old name.
     renames: dict[str, list[tuple[int, int, str, str]]] = {}
     planned: list[tuple[str, int, str, str]] = []
+    #: ``(path, old name)`` of each rename for the gate left (:func:`_survivor_name`).
+    survivors: set[tuple[str, str]] = set()
     #: ``(path, identifier start) -> (type name, type start, type end)``.
     owners: dict[tuple[str, int], tuple[str, int, int]] = {}
     for index, summary in enumerate(summaries):
@@ -1590,25 +1734,30 @@ def review_names(
                 continue
             several = _several_gates(name, method, scans)
             if several is not None:
-                rows.append((relative, GATE_NAMED, f"{name}: {several}"))
-                continue
-            judged = [(t, how) for scan in scans for t in _tokens(name, scan.family.noun) if (how := _attributed(name, t, scan))]
-            tokens = [t for t, _ in judged]
-            if not tokens:
-                continue
-            if name in phases_by_path.get(relative, set()) and _false_title(tokens, kept):
-                rows.append((relative, FALSE_TITLE, name))
-                continue
-            if any(t.state not in kept for t in tokens):
-                rows.append((relative, GATE_NAMED, f"{name}: it names the state this pull request deletes"))
-                continue
-            if any(how != _STRONG for _, how in judged):
-                rows.append((relative, GATE_NAMED, f"{name}: nothing in the test ties the name to the removed gate"))
-                continue
-            new = _renamed(name, tokens, scans[0].family)
-            if new is None:
-                rows.append((relative, GATE_NAMED, f"{name}: the state is part of a longer word"))
-                continue
+                survivor = _survivor_name(name, method, scans[0]) if len(scans) == 1 else None
+                if survivor is None:
+                    rows.append((relative, GATE_NAMED, f"{name}: {several}"))
+                    continue
+                new = survivor
+                survivors.add((resolved, name))
+            else:
+                judged = [(t, how) for scan in scans for t in _tokens(name, scan.family.noun) if (how := _attributed(name, t, scan))]
+                tokens = [t for t, _ in judged]
+                if not tokens:
+                    continue
+                if name in phases_by_path.get(relative, set()) and _false_title(tokens, kept):
+                    rows.append((relative, FALSE_TITLE, name))
+                    continue
+                if any(t.state not in kept for t in tokens):
+                    rows.append((relative, GATE_NAMED, f"{name}: it names the state this pull request deletes"))
+                    continue
+                if any(how != _STRONG for _, how in judged):
+                    rows.append((relative, GATE_NAMED, f"{name}: nothing in the test ties the name to the removed gate"))
+                    continue
+                new = _renamed(name, tokens, scans[0].family)
+                if new is None:
+                    rows.append((relative, GATE_NAMED, f"{name}: the state is part of a longer word"))
+                    continue
             if new in members.get(chain, set()) or chain[-1:] == (new,) or any(
                 p == resolved and n == new for p, _, _, n in planned
             ):
@@ -1684,7 +1833,11 @@ def review_names(
         Path(resolved).write_bytes(data)
         summaries[index] = rewrite(summary.path, summary.original_content, data.decode("utf-8"))
         rows += [
-            (relative, RENAMED_METHOD, "\n".join([old, new, *([", ".join(written[(resolved, old)])] if (resolved, old) in written else [])]))
+            (
+                relative,
+                RENAMED_FOR_GATE if (resolved, old) in survivors else RENAMED_METHOD,
+                "\n".join([old, new, *([", ".join(written[(resolved, old)])] if (resolved, old) in written else [])]),
+            )
             for _, _, old, new in sorted(go)
         ]
     return summaries, rows
@@ -1937,6 +2090,15 @@ def review(
         logger.warning("cut-down tests left as they were: %s: %s", type(exc).__name__, exc)
     try:
         summaries, named = review_names(summaries, families, test_doubles, treatment, repo_dir, rewrite)
+        # A theory made a fact whose name counted gates was renamed for the
+        # gate left: the "reword it" hint on its row no longer holds.
+        renamed = {(path, text.split("\n", 1)[0]) for path, kind, text in named if kind == RENAMED_FOR_GATE}
+        rows = [
+            (path, kind, text.removesuffix(_COUNTED_NAME))
+            if kind == THEORY_FACT and (path, text.split(":", 1)[0]) in renamed
+            else (path, kind, text)
+            for path, kind, text in rows
+        ]
         rows += named
     except Exception as exc:  # noqa: BLE001
         logger.warning("test names left as they were: %s: %s", type(exc).__name__, exc)

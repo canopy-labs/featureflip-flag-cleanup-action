@@ -283,6 +283,93 @@ def _is_optional_call(callee: Node) -> bool:
     )
 
 
+#: The comparisons an optional read folds under: `== L`, `!= L`, `?: L`.
+_OPTIONAL_READ_OPERATORS = frozenset({"==", "!=", "?:"})
+#: Where a bare `x != null` stands as the comparison it replaces did: places
+#: that hold any expression, and the operands of `&&` and `||`, which bind less
+#: tightly than `!=`. Anything else (another comparison, `?:`, `in`, `is`, an
+#: infix call, a range) would regroup it (`a ?: false in s` is `(a ?: false) in s`,
+#: and `x != null in s` is `x != (null in s)`), so the read is not marked.
+_RECEIVER_TEST_PARENTS = frozenset(
+    {
+        "value_argument", "parenthesized_expression", "property_declaration", "assignment",
+        "return_expression", "if_expression", "while_statement", "do_while_statement",
+        "interpolation", "when_entry", "when_subject", "lambda_literal", "block", "statements",
+        "function_body", "index_expression", "function_value_parameters", "class_parameter",
+        "source_file",
+    }
+)
+
+
+def _operator(node: Node) -> str | None:
+    field = node.child_by_field_name("operator")
+    if field is not None:
+        return field.text.decode("utf-8", "replace")
+    for child in node.children:
+        if not child.is_named:
+            text = child.text.decode("utf-8", "replace")
+            if text not in ("(", ")"):
+                return text
+    return None
+
+
+def _pure_receiver(node: Node) -> bool:
+    """A name, ``this.name`` or a chain of names: nothing that calls or indexes."""
+    if node.type == "identifier":
+        return True
+    if node.type == "this_expression":
+        return True
+    if node.type == "navigation_expression":
+        if any(not c.is_named and c.text != b"." for c in node.children):
+            return False
+        named = node.named_children
+        return len(named) == 2 and named[1].type == "identifier" and _pure_receiver(named[0])
+    return False
+
+
+def _computed_names(root: Node) -> frozenset[str]:
+    """Properties this file declares with a getter (``val x get() = …``)."""
+    names = set()
+    for node in _walk(root):
+        if node.type == "property_declaration" and any(c.type == "getter" for c in node.named_children):
+            for child in _walk(node):
+                if child.type == "variable_declaration":
+                    names.update(
+                        c.text.decode("utf-8", "replace") for c in child.named_children if c.type == "identifier"
+                    )
+                    break
+    return frozenset(names)
+
+
+def _optional_read_folds(call: Node, callee: Node, root: Node) -> bool:
+    """Whether ``call`` (``recv?.read("k")``) is the left operand of ``== L``,
+    ``!= L`` or ``?: L`` with ``L`` a boolean literal, on a receiver that is a
+    name chain this file does not compute, in a place a ``recv != null`` can
+    stand without parentheses."""
+    comparison = call.parent
+    if comparison is None or comparison.type != "binary_expression":
+        return False
+    if comparison.child_by_field_name("left") != call and comparison.named_children[:1] != [call]:
+        return False
+    if _operator(comparison) not in _OPTIONAL_READ_OPERATORS:
+        return False
+    right = comparison.named_children[-1]
+    if right.text not in (b"true", b"false"):
+        return False
+    receiver = callee.named_children[0] if len(callee.named_children) == 2 else None
+    if receiver is None or not _pure_receiver(receiver):
+        return False
+    last = receiver.named_children[-1] if receiver.type == "navigation_expression" else receiver
+    if last.text.decode("utf-8", "replace") in _computed_names(root):
+        return False
+    parent = comparison.parent
+    if parent is None:
+        return False
+    if parent.type == "binary_expression":
+        return _operator(parent) in ("&&", "||")
+    return parent.type in _RECEIVER_TEST_PARENTS
+
+
 def _callee_start(callee: Node) -> int:
     """The byte where the callee really begins, skipping mis-parsed ``!``.
 
@@ -512,7 +599,14 @@ def _callee_spans(
             continue
         callee = node.named_children[0]
         name = _method_name(callee)
-        if name not in READ_CALLEES | set(accessors) or _is_optional_call(callee):
+        if name not in READ_CALLEES | set(accessors):
+            continue
+        # An optional read is marked only where it is compared with a literal
+        # (`x?.read("k") == true`, `?: false`) on a pure receiver, and then
+        # only its METHOD name, so the receiver stays for `rules/kt.toml`'s
+        # optional-chain rules to test.
+        method_only = _is_optional_call(callee)
+        if method_only and not _optional_read_folds(node, callee, tree.root_node):
             continue
         arguments = [c for c in node.named_children if c.type == "value_arguments"]
         if not arguments or not arguments[0].named_children:
@@ -528,6 +622,10 @@ def _callee_spans(
                     f"nothing from `{OPENFEATURE_PACKAGE}`, so nothing proves its "
                     "receiver is an OpenFeature client"
                 )
+        if method_only:
+            method = callee.named_children[-1]
+            spans.append((method.start_byte, method.end_byte))
+            continue
         # NOT `callee.start_byte` — see `_callee_start`. That spelling swallowed
         # a leading `!` into the sentinel and inverted every negated read.
         spans.append((_callee_start(callee), callee.end_byte))

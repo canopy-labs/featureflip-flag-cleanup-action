@@ -488,3 +488,185 @@ not_enclosing_node = """(
   ) @mock_expression
   (#eq? @lambda_receiver @lambda_param)
 )"""
+
+# Blocks marked `# xconst: enum-qualified-call-tostring` match the same read
+# spelled `Owner.Member.ToString()`, an enum member's name at run time; the
+# reader proof accepts it only for an enum whose values are all distinct and
+# whose members carry no attribute. __XCONST_ACCESSOR__ is `ToString`, and the
+# argument list must be exactly `()`. The four shapes are the ones above.
+
+[[rules]]
+# xconst: enum-qualified-call-tostring
+name = "xconst_enum_tostring_discarded_getbooleanvalueasync_statement"
+query = """(
+  (expression_statement
+    (await_expression
+      (invocation_expression
+        function: [(member_access_expression name: (identifier) @sdk_fn)
+                   (identifier) @sdk_fn]
+        arguments: (argument_list
+          . (argument (invocation_expression
+              function: (member_access_expression
+                expression: (member_access_expression
+                  expression: [(identifier) (member_access_expression)] @key_owner
+                  name: (identifier) @key_member)
+                name: (identifier) @key_accessor)
+              arguments: (argument_list) @key_arguments)))))) @statement
+  (#eq? @sdk_fn "GetBooleanValueAsync")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+  (#eq? @key_accessor "__XCONST_ACCESSOR__")
+  (#eq? @key_arguments "()")
+)"""
+replace_node = "statement"
+replace = ""
+
+[[rules.filters]]
+contains = """((argument_list) @arg_list)"""
+at_most = 1
+
+[[rules.filters]]
+not_contains = [
+  """((postfix_unary_expression) @postfix_mutation)""",
+  """((prefix_unary_expression) @prefix_mutation)""",
+  """((assignment_expression) @assignment)""",
+]
+
+# Under a body with no braces the statement cannot simply go: the next one would
+# take its place. Left alone it folds to a literal, which is refused.
+[[rules.filters]]
+not_enclosing_node = """[
+  (if_statement consequence: (expression_statement))
+  (if_statement alternative: (expression_statement))
+  (while_statement body: (expression_statement))
+  (for_statement body: (expression_statement))
+  (foreach_statement body: (expression_statement))
+  (do_statement body: (expression_statement))
+  (using_statement body: (expression_statement))
+  (lock_statement (expression_statement))
+  (fixed_statement (expression_statement))
+  (labeled_statement (expression_statement))
+] @braceless"""
+
+[[rules]]
+# xconst: enum-qualified-call-tostring
+name = "xconst_enum_tostring_discarded_boolvariation_statement"
+query = """(
+  (expression_statement
+    (invocation_expression
+      function: [(member_access_expression name: (identifier) @sdk_fn)
+                 (identifier) @sdk_fn]
+      arguments: (argument_list
+        . (argument (invocation_expression
+              function: (member_access_expression
+                expression: (member_access_expression
+                  expression: [(identifier) (member_access_expression)] @key_owner
+                  name: (identifier) @key_member)
+                name: (identifier) @key_accessor)
+              arguments: (argument_list) @key_arguments))))) @statement
+  (#eq? @sdk_fn "BoolVariation")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+  (#eq? @key_accessor "__XCONST_ACCESSOR__")
+  (#eq? @key_arguments "()")
+)"""
+replace_node = "statement"
+replace = ""
+
+[[rules.filters]]
+contains = """((argument_list) @arg_list)"""
+at_most = 1
+
+[[rules.filters]]
+not_contains = [
+  """((postfix_unary_expression) @postfix_mutation)""",
+  """((prefix_unary_expression) @prefix_mutation)""",
+  """((assignment_expression) @assignment)""",
+]
+
+# Under a body with no braces the statement cannot simply go: the next one would
+# take its place. Left alone it folds to a literal, which is refused.
+[[rules.filters]]
+not_enclosing_node = """[
+  (if_statement consequence: (expression_statement))
+  (if_statement alternative: (expression_statement))
+  (while_statement body: (expression_statement))
+  (for_statement body: (expression_statement))
+  (foreach_statement body: (expression_statement))
+  (do_statement body: (expression_statement))
+  (using_statement body: (expression_statement))
+  (lock_statement (expression_statement))
+  (fixed_statement (expression_statement))
+  (labeled_statement (expression_statement))
+] @braceless"""
+
+[[rules]]
+# xconst: enum-qualified-call-tostring
+name = "xconst_enum_tostring_getbooleanvalueasync_read"
+query = """(
+  (await_expression
+    (invocation_expression
+      function: [(member_access_expression name: (identifier) @sdk_fn)
+                 (identifier) @sdk_fn]
+      arguments: (argument_list
+        . (argument (invocation_expression
+              function: (member_access_expression
+                expression: (member_access_expression
+                  expression: [(identifier) (member_access_expression)] @key_owner
+                  name: (identifier) @key_member)
+                name: (identifier) @key_accessor)
+              arguments: (argument_list) @key_arguments))))
+  ) @await
+  (#eq? @sdk_fn "GetBooleanValueAsync")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+  (#eq? @key_accessor "__XCONST_ACCESSOR__")
+  (#eq? @key_arguments "()")
+)"""
+replace_node = "await"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]
+
+[[rules]]
+# xconst: enum-qualified-call-tostring
+name = "xconst_enum_tostring_boolvariation_read"
+query = """(
+  (invocation_expression
+    function: [(member_access_expression name: (identifier) @sdk_fn)
+               (identifier) @sdk_fn]
+    arguments: (argument_list
+      . (argument (invocation_expression
+              function: (member_access_expression
+                expression: (member_access_expression
+                  expression: [(identifier) (member_access_expression)] @key_owner
+                  name: (identifier) @key_member)
+                name: (identifier) @key_accessor)
+              arguments: (argument_list) @key_arguments)))
+  ) @call
+  (#eq? @sdk_fn "BoolVariation")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+  (#eq? @key_accessor "__XCONST_ACCESSOR__")
+  (#eq? @key_arguments "()")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]
+
+[[rules.filters]]
+# A call DESCRIBED to a mock (`Setup(c => c.BoolVariation(Keys.X, ...))`) is an
+# expression tree whose text is the payload; see `csharp.toml`. The reader
+# proof refuses the same shape, so the two halves agree. The root capture is
+# load-bearing: an uncaptured root silently guards nothing.
+not_enclosing_node = """(
+  (lambda_expression
+    parameters: [(implicit_parameter) @lambda_param
+                 (parameter_list (parameter (identifier) @lambda_param .))]
+    body: (invocation_expression
+      function: (member_access_expression
+        expression: (identifier) @lambda_receiver))
+  ) @mock_expression
+  (#eq? @lambda_receiver @lambda_param)
+)"""

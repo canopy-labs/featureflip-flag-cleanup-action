@@ -1093,3 +1093,1039 @@ wi.register(
         stub_targets=stub_targets,
     )
 )
+
+
+# --- the key proof's Python profile (see :mod:`flag_cleanup.key_proof`) ------------
+
+#: Types a read's receiver cannot have: strings, patterns and collections.
+_KEY_STRING_TYPES = frozenset(
+    {"str", "bytes", "Pattern", "Match", "list", "dict", "set", "frozenset", "tuple", "List", "Dict", "Set",
+     "FrozenSet", "Tuple", "Mapping", "MutableMapping", "Sequence", "MutableSequence", "Iterable", "Collection",
+     "Container", "defaultdict", "OrderedDict", "Counter", "deque", "ChainMap", "Any", "object", "Text",
+     "AbstractSet", "MutableSet", "KeysView", "ValuesView", "ItemsView"}
+)
+#: Annotations a parameter handed a string literal cannot have.
+_KEY_NON_STRING = frozenset({"int", "bool", "float", "complex", "bytes", "list", "dict", "set", "tuple", "List", "Dict", "Set", "Tuple"})
+_KEY_LITERALS = frozenset({"true", "false", "none", "integer", "float"})
+_KEY_SCOPES = ("lambda", "function_definition", "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression", "class_definition")
+_TEST_FILE = re.compile(r"(?:\A|/)(?:test_[^/]*|[^/]*_test|conftest)\.py\Z")
+_TEST_DIR = re.compile(r"(?:\A|/)tests?/")
+
+
+def _annotation_name(node: Node | None) -> str | None:
+    """The class an annotation names: ``Client`` for ``Client``, ``mod.Client``,
+    ``Optional[Client]`` or ``Client | None``; None when it is not one class."""
+    if node is None:
+        return None
+    if node.type == "type" and node.named_children:
+        node = node.named_children[0]
+    if node.type == "string":
+        return None
+    if node.type == "binary_operator":
+        sides = [c for c in node.named_children if not (c.type == "none" or _text(c) == "None")]
+        return _annotation_name(sides[0]) if len(sides) == 1 else None
+    if node.type in ("subscript", "generic_type"):
+        head = node.named_children[0] if node.named_children else None
+        if head is not None and _text(head).rsplit(".", 1)[-1] == "Optional":
+            inner = [c for c in node.named_children[1:]]
+            return _annotation_name(inner[0]) if len(inner) == 1 else None
+        return _text(head).rsplit(".", 1)[-1] if head is not None else None
+    if node.type in ("identifier", "attribute"):
+        return _text(node).rsplit(".", 1)[-1]
+    return None
+
+
+def _constructed(value: Node | None) -> str | None:
+    """The class a ``Foo(…)`` / ``mod.Foo(…)`` value constructs: a callee whose last
+    name starts with a capital once leading underscores are dropped."""
+    if value is None or value.type != "call":
+        return None
+    function = value.child_by_field_name("function")
+    if function is None or function.type not in ("identifier", "attribute"):
+        return None
+    name = _text(function).rsplit(".", 1)[-1]
+    return name if name.lstrip("_")[:1].isupper() else None
+
+
+class KeyProfile:
+    """Python's answers for :func:`flag_cleanup.key_proof.key_refusal`.
+
+    Test code is a file under a ``tests/`` or ``test/`` directory, a
+    ``test_*.py``, ``*_test.py`` or ``conftest.py``.
+    """
+
+    language = "python"
+
+    def __init__(self, repo_dir: str) -> None:
+        self.repo_dir = repo_dir
+        self._declared: dict[str, tuple[list, str | None]] = {}
+        self._indexers: bool | None = None
+        self._values: dict[str, list[tuple[str, int]]] = {}
+        self._dynamic: dict[str, bool | None] = {}
+
+    def is_test(self, path: str, repo_dir: str) -> bool:
+        from flag_cleanup import source_index
+
+        try:
+            relative = Path(path).resolve().relative_to(Path(source_index.checkout_root(repo_dir)).resolve()).as_posix()
+        except ValueError:
+            relative = path
+        return bool(_TEST_FILE.search(relative) or _TEST_DIR.search(relative))
+
+    def visible(self, caller_path: str, declaration) -> bool:
+        return True
+
+    def test_only(self, declaration, repo_dir: str) -> bool:
+        return self.is_test(declaration.path, repo_dir)
+
+    def declaration_refusal(self, declaration, repo_dir: str) -> str | None:
+        """A decorator other than a neutral one may rewrite the key before the body sees it."""
+        for name in _decorator_names(declaration.node):
+            if name not in _NEUTRAL_DECORATORS:
+                return f"is wrapped by `@{name}`, which may change the key before the function sees it"
+        return None
+
+    def base_names(self, declaration, repo_dir: str) -> set[str] | None:
+        """The simple names of the bases the method's class lists."""
+        from flag_cleanup import key_proof
+
+        owner = _class_body(declaration.node)
+        listed = owner.child_by_field_name("superclasses") if owner is not None else None
+        if listed is None:
+            return set()
+        try:
+            module = Path(declaration.path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        names: set[str] = set()
+        for base in listed.named_children:
+            if base.type not in ("identifier", "attribute"):
+                continue  # a keyword argument (`metaclass=`), a splat
+            spelled = _text(base)
+            name = key_proof.base_name(spelled)
+            head = spelled.split(".", 1)[0]
+            bound = re.search(
+                rf"^[ \t]*(?:import[ \t]+[^\n]*\b{re.escape(head)}\b|from[ \t]+\S+[ \t]+import[ \t]+(?:\([^)]*|[^\n]*)\b{re.escape(head)}\b"
+                rf"|class[ \t]+{re.escape(head)}\b|{re.escape(head)}[ \t]*=)",
+                module,
+                re.M,
+            )
+            if bound is None and not self.repository_declares(name, repo_dir):
+                return None  # a base this module neither imports nor declares: unresolved
+            names.add(name)
+        return names
+
+    def repository_declares(self, name: str, repo_dir: str) -> bool:
+        """Whether a ``.py`` file declares a class ``name``, binds ``name`` at module level
+        (an alias, ``X = Something``, ``X: TypeAlias = …``, ``type X = …``), or imports a
+        repository class under it (``from app.base import RepoFlags as name``)."""
+        from flag_cleanup import key_proof
+
+        return key_proof.declares_through_aliases(
+            repo_dir,
+            (".py",),
+            r"^[ \t]*class[ \t]+([A-Za-z_]\w*)|^(?:type[ \t]+)?([A-Za-z_]\w*)[ \t]*(?::[^=\n]*)?=(?!=)",
+            # Every `X as Y` rename, an import's (`import a.B as Y`, `from a import B as Y, C as Z`)
+            # among them; another's (`except E as e`) only ever adds a refusal.
+            r"(?<![\w.])([A-Za-z_][\w.]*)[ \t]+as[ \t]+([A-Za-z_]\w*)",
+            name,
+            target_first=True,
+        )
+
+    def key_receivers(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]) -> frozenset[str] | None:
+        """The annotated classes of the receivers of ``path``'s calls of ``accessor`` handed
+        the key, or None when one is a bare call or resolves to no annotated class."""
+        from flag_cleanup import key_proof
+
+        text = _read(path)
+        if text is None:
+            return None
+        root = parse(text)
+        if root.has_error:
+            return None
+        kinds: set[str] = set()
+        for node in _walk(root):
+            if node.type != "call":
+                continue
+            function = node.child_by_field_name("function")
+            name = function.child_by_field_name("attribute") if function is not None and function.type == "attribute" else None
+            if function is None or (function.type == "identifier" and _text(function) == accessor):
+                if function is not None:
+                    arguments = node.child_by_field_name("arguments")
+                    positional = [c for c in (arguments.named_children if arguments is not None else ()) if c.type not in ("comment", "keyword_argument")]
+                    if any(p < len(positional) and _spells_key_py(positional[p], key, constants) for p in positions):
+                        return None  # a bare call: no receiver
+                continue
+            if name is None or _text(name) != accessor:
+                continue
+            arguments = node.child_by_field_name("arguments")
+            positional = [c for c in (arguments.named_children if arguments is not None else ()) if c.type not in ("comment", "keyword_argument")]
+            if not any(p < len(positional) and _spells_key_py(positional[p], key, constants) for p in positions):
+                continue
+            receiver = function.child_by_field_name("object")
+            definition = node.parent
+            while definition is not None and definition.type != "function_definition":
+                definition = definition.parent
+            if receiver is None or definition is None:
+                return None
+            at = key_proof.Declaration(path, 0, (), (), definition.child_by_field_name("body"), definition)
+            found = self._resolve(receiver, at)
+            if found is None or found[0] is None:
+                return None
+            kinds.add(found[0])
+        return frozenset(kinds)
+
+    def value_bindings(self, repo_dir: str, name: str) -> list[tuple[str, int]]:
+        """Assignments of ``name`` at module or class level, or to ``self.<name>``: a lambda,
+        a ``functools.partial`` or any other value a call of the name may run."""
+        if name not in self._values:
+            found: list[tuple[str, int]] = []
+            for path, text in self._files(repo_dir, _word(name)):
+                for node in _walk(parse(text)):
+                    if node.type not in ("assignment", "augmented_assignment"):
+                        continue
+                    left = node.child_by_field_name("left")
+                    if left is None:
+                        continue
+                    target = _text(left)
+                    if target == name and _class_or_module_level(node):
+                        found.append((path, node.start_point[0] + 1))
+                    elif left.type == "attribute" and target in (f"self.{name}", f"cls.{name}"):
+                        found.append((path, node.start_point[0] + 1))
+            self._values[name] = found
+        return self._values[name]
+
+    def index_refusal(self, index: Node, declaration) -> str | None:
+        """A dictionary built right there (a literal, or a local bound to one) is no flag store."""
+        value = index.child_by_field_name("value")
+        while value is not None and value.type == "parenthesized_expression" and value.named_children:
+            value = value.named_children[0]
+        if value is not None and value.type in ("dictionary", "dictionary_comprehension", "set", "list"):
+            return "indexes a dictionary literal with the key"
+        if value is not None and value.type == "identifier" and declaration.body is not None:
+            bound = _assigned(declaration.body, _text(value), index.start_byte)
+            if bound is not None and bound[1] is not None and bound[1].type in ("dictionary", "dictionary_comprehension", "call"):
+                return "indexes a dictionary the function builds itself with the key"
+        return None
+
+    def on_own_receiver(self, call: Node, declaration) -> bool:
+        function = call.child_by_field_name("function")
+        if function is None or function.type == "identifier":
+            return True
+        receiver = function.child_by_field_name("object") if function.type == "attribute" else None
+        return receiver is not None and receiver.type == "identifier" and _text(receiver) in ("self", "cls")
+
+    def _files(self, repo_dir: str, word: re.Pattern[str]):
+        from flag_cleanup import source_index
+
+        for source in source_index.files(repo_dir, (".py",), with_ignored=True):
+            text = _read(str(source.path))
+            if text is not None and word.search(text):
+                yield str(source.path), text
+
+    def declarations(self, repo_dir: str, name: str):
+        if name in self._declared:
+            return self._declared[name]
+        from flag_cleanup import key_proof
+
+        found: list = []
+        unparsed: str | None = None
+        spelled = re.compile(rf"\bdef\s+{re.escape(name)}\s*\(")
+        for path, text in self._files(repo_dir, _word(name)):
+            root = parse(text)
+            hits = [
+                n for n in _walk(root)
+                if n.type == "function_definition" and (nm := n.child_by_field_name("name")) is not None and _text(nm) == name
+            ]
+            if (root.has_error and len(hits) < len(spelled.findall(text))) or any(h.has_error for h in hits):
+                unparsed = unparsed or path
+                continue
+            for definition in hits:
+                parameters = definition.child_by_field_name("parameters")
+                names: list[str | None] = []
+                stringy: list[bool] = []
+                required = 0
+                varargs = False
+                for parameter in [] if parameters is None else parameters.named_children:
+                    if parameter.type in ("keyword_separator", "dictionary_splat_pattern"):
+                        break
+                    if parameter.type == "list_splat_pattern":
+                        varargs = True  # `*keys`: every argument from here on lands in it
+                        ident = next((c for c in parameter.named_children if c.type == "identifier"), None)
+                        names.append(None if ident is None else _text(ident))
+                        stringy.append(True)
+                        break
+                    if parameter.type == "positional_separator":
+                        continue
+                    if parameter.type == "identifier":
+                        ident, annotation, default = parameter, None, False
+                    else:
+                        ident = parameter.child_by_field_name("name") or next(
+                            (c for c in parameter.named_children if c.type == "identifier"), None
+                        )
+                        annotation = parameter.child_by_field_name("type")
+                        default = parameter.type in ("default_parameter", "typed_default_parameter")
+                    names.append(None if ident is None else _text(ident))
+                    kind = _annotation_name(annotation)
+                    stringy.append(kind is None or kind not in _KEY_NON_STRING)
+                    required += not default
+                if _bound_method(definition) and names:
+                    names, stringy = names[1:], stringy[1:]
+                    required = max(required - 1, 0)
+                found.append(
+                    key_proof.Declaration(
+                        path,
+                        definition.start_point[0] + 1,
+                        tuple(names),
+                        tuple(stringy),
+                        definition.child_by_field_name("body"),
+                        definition,
+                        (0, None),  # keyword arguments make a positional count no bound
+                        path,
+                        _class_body(definition) is None,
+                        varargs,
+                    )
+                )
+        self._declared[name] = (found, unparsed)
+        return found, unparsed
+
+    def uses(self, declaration, parameter: str) -> list[Node]:
+        found = []
+        for node in _walk(declaration.body):
+            if node.type != "identifier" or _text(node) != parameter:
+                continue
+            parent = node.parent
+            if parent is not None and parent.type == "attribute" and parent.child_by_field_name("attribute") == node:
+                continue
+            if parent is not None and parent.type == "keyword_argument" and parent.child_by_field_name("name") == node:
+                continue
+            found.append(node)
+        return found
+
+    def redeclares(self, node: Node) -> bool:
+        parent = node.parent
+        while parent is not None and parent.type in ("pattern_list", "tuple_pattern", "list_pattern", "parenthesized_expression"):
+            parent = parent.parent
+        if parent is None:
+            return False
+        if parent.type in ("assignment", "augmented_assignment") and parent.child_by_field_name("left") is not None and (
+            parent.child_by_field_name("left").start_byte <= node.start_byte < parent.child_by_field_name("left").end_byte
+        ):
+            return True
+        if parent.type in ("for_statement", "for_in_clause") and parent.child_by_field_name("left") is not None and (
+            parent.child_by_field_name("left").start_byte <= node.start_byte < parent.child_by_field_name("left").end_byte
+        ):
+            return True
+        return parent.type in ("global_statement", "nonlocal_statement", "as_pattern_target", "named_expression")
+
+    def in_closure(self, node: Node, declaration) -> bool:
+        parent = node.parent
+        while parent is not None and parent.id != declaration.node.id:
+            if parent.type in _KEY_SCOPES:
+                return True
+            parent = parent.parent
+        return False
+
+    def unwrap(self, node: Node) -> Node:
+        while node.parent is not None and node.parent.type == "parenthesized_expression":
+            node = node.parent
+        return node
+
+    def index_read(self, node: Node) -> Node | None:
+        parent = node.parent
+        if parent is not None and parent.type == "subscript" and parent.child_by_field_name("subscript") == node:
+            return parent
+        return None
+
+    def overrides_index(self, repo_dir: str, tests: bool) -> bool:
+        if self._indexers is None:
+            self._indexers = any(
+                (tests or not self.is_test(path, repo_dir))
+                for path, _text_ in self._files(repo_dir, re.compile(r"\bdef\s+__(?:getitem|missing)__\b"))
+            )
+        return self._indexers
+
+    def call_site(self, node: Node):
+        arguments = node.parent
+        if arguments is None or arguments.type != "argument_list":
+            return None
+        call = arguments.parent
+        if call is None or call.type != "call":
+            return None
+        positional = []
+        for item in arguments.named_children:
+            if item.type in ("keyword_argument", "comment"):
+                continue
+            if item.type in ("list_splat", "dictionary_splat"):
+                return None
+            positional.append(item)
+        function = call.child_by_field_name("function")
+        if function is None or function.type not in ("identifier", "attribute"):
+            return None
+        name = _text(function) if function.type == "identifier" else _text(function.child_by_field_name("attribute"))
+        ids = [c.id for c in positional]
+        return (name, ids.index(node.id), call) if node.id in ids else None
+
+    def place(self, node: Node, declaration) -> str | None:
+        node = self.unwrap(node)
+        while node.parent is not None and node.parent.type in ("await", "parenthesized_expression"):
+            node = node.parent
+        parent = node.parent
+        if parent is None:
+            return None
+        if parent.type == "return_statement":
+            return "result"
+        if parent.type == "expression_statement" and node.type == "call":
+            return "discarded"
+        return None
+
+    def arguments(self, call: Node) -> list[Node]:
+        arguments = call.child_by_field_name("arguments")
+        items = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+        return [c for c in items if c.type != "keyword_argument"] + [
+            c.child_by_field_name("value") or c for c in items if c.type == "keyword_argument"
+        ]
+
+    def reaches(self, call: Node, candidate, caller) -> bool:
+        """A bare call runs functions; one on ``self`` or a value, methods; one on an imported
+        module, its functions."""
+        function = call.child_by_field_name("function")
+        if function is not None and function.type == "attribute":
+            receiver = function.child_by_field_name("object")
+            on_module = receiver is not None and receiver.type in ("identifier", "attribute") and _text(receiver) != "self" and (
+                _imported(caller.node, _text(receiver).split(".")[0]) and self._resolve(receiver, caller) is None
+            )
+            return candidate.top_level == on_module
+        return candidate.top_level
+
+    def only_repository(self, call: Node, declaration, repo_dir: str) -> bool:
+        """A bare call of a function the same module defines, or ``self.m(…)`` of a method
+        the same class defines."""
+        function = call.child_by_field_name("function")
+        candidates, _ = self.declarations(repo_dir, _text(function).rsplit(".", 1)[-1]) if function is not None else ([], None)
+        if function is not None and function.type == "identifier":
+            return any(c.path == declaration.path and c.top_level for c in candidates) and not _imported(declaration.node, _text(function))
+        if function is not None and function.type == "attribute":
+            receiver = function.child_by_field_name("object")
+            owner = _class_body(declaration.node)
+            if receiver is not None and receiver.type == "identifier" and _text(receiver) == "self" and owner is not None:
+                return any(_class_body(c.node) is not None and _class_body(c.node).id == owner.id for c in candidates) and not _class_bases(owner)
+        return False
+
+    def _resolve(self, expression: Node, declaration) -> tuple[str | None, Node | None] | None:
+        """``(declared class, value)`` a name or ``self.name`` is bound to, or None."""
+        definition = declaration.node
+        if expression.type == "attribute":
+            obj = expression.child_by_field_name("object")
+            attr = expression.child_by_field_name("attribute")
+            owner = _class_body(definition)
+            if obj is None or attr is None or obj.type != "identifier" or _text(obj) != "self" or owner is None:
+                return None
+            return _instance_attribute(owner, _text(attr))
+        if expression.type != "identifier":
+            return None
+        name = _text(expression)
+        parameters = definition.child_by_field_name("parameters")
+        for parameter in [] if parameters is None else parameters.named_children:
+            ident = parameter if parameter.type == "identifier" else parameter.child_by_field_name("name") or next(
+                (c for c in parameter.named_children if c.type == "identifier"), None
+            )
+            if ident is not None and _text(ident) == name:
+                return _annotation_name(parameter.child_by_field_name("type")), None
+        body = declaration.body
+        found = _assigned(body, name, expression.start_byte) if body is not None else None
+        if found is not None:
+            return found
+        module = definition
+        while module.parent is not None:
+            module = module.parent
+        if _imported(module, name):
+            return None
+        return _assigned(module, name, None, top_only=True)
+
+    def receiver_refusal(self, call: Node, declaration, repo_dir: str) -> str | None:
+        function = call.child_by_field_name("function")
+        if function is None or function.type != "attribute":
+            return "on no object this can resolve"
+        receiver = function.child_by_field_name("object")
+        while receiver is not None and receiver.type == "parenthesized_expression" and receiver.named_children:
+            receiver = receiver.named_children[0]
+        if receiver is None:
+            return "on no object this can resolve"
+        label = _text(receiver)
+        found = self._resolve(receiver, declaration)
+        if found is None:
+            return f"on `{label}`, which resolves to no parameter, local or attribute this can read"
+        kind, value = found
+        kind = kind or _constructed(value)
+        if kind is None:
+            return f"on `{label}`, whose class is neither annotated nor a constructor call"
+        if kind in _KEY_STRING_TYPES:
+            return f"on `{label}`, a `{kind}`, which holds or tests strings rather than reading flags"
+        method = function.child_by_field_name("attribute")
+        if method is not None and self._dynamic_member(repo_dir, kind, _text(method)):
+            return f"on `{label}`, whose class may supply `{_text(method)}` dynamically (`__getattr__`, or an attribute holding a callable)"
+        return None
+
+    def _dynamic_member(self, repo_dir: str, kind: str, method: str) -> bool:
+        """Whether a repository class named ``kind`` defines ``__getattr__`` or
+        ``__getattribute__``, or binds ``method`` as a class attribute or ``self.<method>``
+        rather than declaring it with ``def``."""
+        key = f"{kind}\0{method}"
+        if key not in self._dynamic:
+            dynamic = False
+            for path, text in self._files(repo_dir, _word(kind)):
+                for owner in _walk(parse(text)):
+                    if owner.type != "class_definition" or (owner.child_by_field_name("name") is None) or _text(owner.child_by_field_name("name")) != kind:
+                        continue
+                    for node in _walk(owner):
+                        if node.type == "function_definition" and _text(node.child_by_field_name("name")) in ("__getattr__", "__getattribute__"):
+                            dynamic = True
+                        elif node.type == "assignment":
+                            left = node.child_by_field_name("left")
+                            if left is not None and _text(left) in (method, f"self.{method}", f"cls.{method}"):
+                                dynamic = True
+            self._dynamic[key] = dynamic
+        return bool(self._dynamic[key])
+
+    def declared_return(self, declaration) -> tuple[str, bool] | None:
+        return None  # Python checks no types
+
+    def callee_name(self, call: Node) -> str:
+        function = call.child_by_field_name("function")
+        if function is None:
+            return ""
+        if function.type == "identifier":
+            return _text(function)
+        if function.type == "attribute":
+            attribute = function.child_by_field_name("attribute")
+            return _text(attribute) if attribute is not None else ""
+        return ""
+
+    def body_parts(self, declaration):
+        body = declaration.body
+        if body is None or body.type != "block":
+            return None
+        return [c for c in body.named_children if c.type != "comment"], None
+
+    def classify(self, statement: Node, declaration) -> tuple:
+        kind = statement.type
+        if kind == "return_statement":
+            exprs = [c for c in statement.named_children if c.type != "comment"]
+            return ("return", [_text(e) for e in exprs if e.type == "identifier"], exprs)
+        if kind == "pass_statement":
+            return ("skip",)
+        if kind == "expression_statement" and len(statement.named_children) == 1:
+            inner = statement.named_children[0]
+            if inner.type == "string":
+                return ("skip",)  # a docstring
+            if inner.type == "call":
+                return ("call", inner)
+            if inner.type == "assignment":
+                left, right = inner.child_by_field_name("left"), inner.child_by_field_name("right")
+                if left is not None and left.type == "identifier" and right is not None and inner.child_by_field_name("type") is None:
+                    return ("bind", [_text(left)], right)
+                if left is not None and left.type == "identifier" and right is not None:
+                    return ("bind", [_text(left)], right)
+        return ("other",)
+
+    def inert(self, node: Node, declaration, names: frozenset[str]) -> bool:
+        while node.type == "parenthesized_expression" and node.named_children:
+            node = node.named_children[0]
+        if node.type in ("integer", "float", "true", "false", "none"):
+            return True
+        if node.type == "string":
+            return all(
+                len(i.named_children) == 1 and i.named_children[0].type == "identifier"
+                and self.inert(i.named_children[0], declaration, names)
+                for i in node.named_children if i.type == "interpolation"
+            ) and not any(c.type == "interpolation" and len(c.named_children) != 1 for c in node.named_children)
+        if node.type == "concatenated_string":
+            return all(self.inert(c, declaration, names) for c in node.named_children)
+        if node.type == "identifier":
+            return _text(node) in names or self._plain_parameter(declaration, _text(node))
+        if node.type == "binary_operator" and len(node.named_children) == 2 and any(_text(c) in ("+", "%") for c in node.children):
+            return all(self.inert(c, declaration, names) for c in node.named_children)
+        return False
+
+    def _plain_parameter(self, declaration, name: str) -> bool:
+        """A parameter annotated with a builtin scalar type, whose printing runs no ``__str__``
+        of the repository's."""
+        parameters = declaration.node.child_by_field_name("parameters")
+        for item in parameters.named_children if parameters is not None else ():
+            if item.type in ("typed_parameter", "typed_default_parameter"):
+                ident = next((c for c in item.named_children if c.type == "identifier"), None)
+                kind = item.child_by_field_name("type")
+                if ident is not None and _text(ident) == name:
+                    return kind is not None and _text(kind) in ("str", "int", "bool", "float")
+        return False
+
+    def mentions(self, node: Node, name: str) -> bool:
+        return any(n.type == "identifier" and _text(n) == name for n in _walk(node))
+
+    def returns(self, declaration, allowed: set[int]) -> int:
+        count = 0
+        stack = [declaration.body]
+        while stack:
+            node = stack.pop()
+            if node.id in allowed or node.type in ("function_definition", "lambda", "class_definition"):
+                continue
+            if node.type == "return_statement":
+                count += 1
+            stack.extend(node.named_children)
+        return count
+
+    def lock(self, call: Node, declaration) -> bool:
+        return False
+
+    def sink(self, call: Node, declaration, repo_dir: str, inert: frozenset[str] = frozenset()) -> bool:
+        """``print(…)``, ``logging.<level>(…)`` through ``import logging``, or ``<name>.<level>(…)``
+        on a module-level ``<name> = logging.getLogger(…)`` bound nowhere else, every argument
+        inert (:meth:`inert`), in a repository that neither assigns to ``logging``'s names nor
+        subclasses its ``Handler`` (either would run its code on every log call)."""
+        function = call.child_by_field_name("function")
+        arguments = call.child_by_field_name("arguments")
+        items = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+        values = [i.child_by_field_name("value") if i.type == "keyword_argument" else i for i in items]
+        if any(v is None or not self.inert(v, declaration, inert) for v in values):
+            return False
+        root = declaration.node
+        while root.parent is not None:
+            root = root.parent
+        if function is not None and function.type == "identifier":
+            return _text(function) == "print" and _py_binds(root, "print") == []
+        if function is None or function.type != "attribute":
+            return False
+        receiver = function.child_by_field_name("object")
+        attribute = function.child_by_field_name("attribute")
+        if receiver is None or attribute is None or receiver.type != "identifier" or _text(attribute) not in _PY_LOG_LEVELS:
+            return False
+        if _logging_rewired(repo_dir):
+            return False
+        bindings = _py_binds(root, _text(receiver))
+        if len(bindings) != 1:
+            return False
+        binding = bindings[0]
+        if _text(receiver) == "logging" and binding.type == "import_statement" and re.fullmatch(r"import\s+logging", _text(binding).strip()):
+            return True
+        if binding.type != "assignment":
+            return False
+        value = binding.child_by_field_name("right")
+        callee = value.child_by_field_name("function") if value is not None and value.type == "call" else None
+        if callee is None or _text(callee) != "logging.getLogger":
+            return False
+        imports = _py_binds(root, "logging")
+        return len(imports) == 1 and imports[0].type == "import_statement" and re.fullmatch(r"import\s+logging", _text(imports[0]).strip()) is not None
+
+    def typed_sdk_read(self, call: Node, name: str, position: int, declaration, repo_dir: str, extensions: bool = True) -> bool:
+        """A known SDK read on a receiver annotated (or constructed) as the SDK's class, which the
+        module imports from the SDK, handed besides the key only what :meth:`inert_sibling`
+        accepts or a context the SDK's own constructor builds (``Context.builder("k").build()``).
+        Python enforces no types, so the siblings are still read; only the constructor is added."""
+        from flag_cleanup import key_proof, sdk_signatures
+
+        function = call.child_by_field_name("function")
+        receiver = function.child_by_field_name("object") if function is not None and function.type == "attribute" else None
+        found = self._resolve(receiver, declaration) if receiver is not None else None
+        kind = (found[0] or _constructed(found[1])) if found is not None else None
+        if not kind:
+            return False
+        reads = [r for r in sdk_signatures.python_reads(kind) if r.reads.get(name) == position]
+        if extensions and any(r.sdk in sdk_signatures.EXTENSIBLE for r in reads) and key_proof.repository_extends_sdk(repo_dir, "python", (".py",)):
+            reads = [r for r in reads if r.sdk not in sdk_signatures.EXTENSIBLE]
+        module = _read(declaration.path) or ""
+        if not reads or key_proof.repository_declares_type(repo_dir, (".py",), kind, r"^[ \t]*class[ \t]+{name}\b"):
+            return False
+        root = parse(module)
+        if not any(_last_binding_imports(root, kind, r.origins) for r in reads):
+            return False
+        items = self.arguments(call)
+        reads = [
+            r for r in reads
+            if r.boolean_argument is None or (r.boolean_argument < len(items) and items[r.boolean_argument].type in ("true", "false"))
+        ]
+        if not reads:
+            return False
+        others = [a for i, a in enumerate(self.arguments(call)) if i != position]
+        return all(self.inert_sibling(a, declaration, repo_dir) or _sdk_context(a, module) for a in others)
+
+    def inert_sibling(self, argument: Node, declaration, repo_dir: str) -> bool:
+        while argument.type == "parenthesized_expression" and argument.named_children:
+            argument = argument.named_children[0]
+        if argument.type in _KEY_LITERALS:
+            return True
+        if argument.type == "unary_operator" and argument.named_children and argument.named_children[-1].type in _KEY_LITERALS:
+            return True
+        found = self._resolve(argument, declaration) if argument.type in ("identifier", "attribute") else None
+        if found is None:
+            return False
+        kind, value = found
+        if kind is not None:
+            return kind not in _KEY_STRING_TYPES and kind != "str"
+        if value is not None and value.type in _KEY_LITERALS:
+            return True
+        built = _constructed(value)
+        return built is not None and built not in _KEY_STRING_TYPES
+
+    def describe(self, node: Node) -> str:
+        parent = node.parent
+        kind = parent.type if parent is not None else ""
+        if kind == "binary_operator":
+            op = _text(parent.child_by_field_name("operator")) if parent.child_by_field_name("operator") is not None else "?"
+            return "builds another string from the key (`+`)" if op == "+" else f"uses the key as an operand of `{op}`"
+        if kind in ("comparison_operator", "boolean_operator", "not_operator"):
+            return "compares the key"
+        if kind == "interpolation":
+            return "interpolates the key into a string"
+        if kind == "attribute":
+            called = parent.parent is not None and parent.parent.type == "call"
+            attr = parent.child_by_field_name("attribute")
+            return f"calls `{_text(attr)}` on the key" if called and attr is not None else "reads an attribute of the key"
+        if kind in ("match_statement", "case_clause", "case_pattern"):
+            return "branches on the key (`match`)"
+        if kind == "subscript":
+            return "indexes into the key"
+        if kind in ("assignment", "expression_list", "pattern_list"):
+            return "binds the key to another name"
+        if kind in ("argument_list", "keyword_argument"):
+            return "hands the key to a call this cannot follow (by keyword, or beside a splat)"
+        return f"uses the key in a `{kind}`" if kind else "uses the key where this cannot follow"
+
+    def key_calls(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], opaque: list | None = None):
+        text = _read(path)
+        if text is None:
+            return None
+        root = parse(text)
+        if root.has_error:
+            return None
+        found: dict[int, set[int]] = {}
+        for node in _walk(root):
+            if node.type != "call":
+                continue
+            function = node.child_by_field_name("function")
+            if function is None or function.type not in ("identifier", "attribute"):
+                continue
+            name = _text(function) if function.type == "identifier" else _text(function.child_by_field_name("attribute"))
+            if name != accessor:
+                continue
+            arguments = node.child_by_field_name("arguments")
+            items = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+            positional = [c for c in items if c.type != "keyword_argument"]
+            for position in positions:
+                if position >= len(positional):
+                    continue
+                if opaque is not None:
+                    opaque.extend(_last_identifier_py(positional[position]))
+                if _spells_key_py(positional[position], key, constants):
+                    found.setdefault(position, set()).add(len(items))
+            for item in items:
+                value = item.child_by_field_name("value") if item.type == "keyword_argument" else None
+                if value is not None and opaque is not None:
+                    opaque.extend(_last_identifier_py(value))
+                if value is not None and _spells_key_py(value, key, constants):
+                    for position in range(8):  # by keyword: whichever parameter it names
+                        found.setdefault(position, set()).add(len(items))
+        return found
+
+
+def _walk(node: Node):
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        stack.extend(reversed(current.children))
+
+
+def _class_body(definition: Node) -> Node | None:
+    """The class a function is directly a method of, or None."""
+    parent = definition.parent
+    if parent is not None and parent.type == "decorated_definition":
+        parent = parent.parent
+    if parent is not None and parent.type == "block" and parent.parent is not None and parent.parent.type == "class_definition":
+        return parent.parent
+    return None
+
+
+def _bound_method(definition: Node) -> bool:
+    """Whether a method's first parameter is its receiver (not a ``@staticmethod``)."""
+    if _class_body(definition) is None:
+        return False
+    parent = definition.parent
+    return "staticmethod" not in {d.rsplit(".", 1)[-1] for d in _decorator_names(definition)}
+
+
+#: Decorators that leave what a function does with its arguments alone.
+_NEUTRAL_DECORATORS = frozenset(
+    {"staticmethod", "classmethod", "property", "cache", "lru_cache", "wraps", "overload",
+     "abstractmethod", "functools.cache", "functools.lru_cache", "functools.wraps",
+     "typing.overload", "abc.abstractmethod", "builtins.staticmethod", "builtins.classmethod", "builtins.property"}
+)
+
+
+def _decorator_names(definition: Node) -> list[str]:
+    """Each decorator of a function, as written without ``@`` and without its call's arguments."""
+    parent = definition.parent
+    if parent is None or parent.type != "decorated_definition":
+        return []
+    names = []
+    for decorator in (c for c in parent.named_children if c.type == "decorator"):
+        expression = decorator.named_children[0] if decorator.named_children else decorator
+        if expression.type == "call":
+            expression = expression.child_by_field_name("function") or expression
+        names.append(_text(expression).strip())
+    return names
+
+
+def _class_or_module_level(node: Node) -> bool:
+    """Whether an assignment binds at module level or directly in a class body."""
+    statement = node.parent
+    holder = statement.parent if statement is not None else None
+    if holder is None:
+        return False
+    if holder.type == "module":
+        return True
+    return holder.type == "block" and holder.parent is not None and holder.parent.type == "class_definition"
+
+
+def _class_bases(owner: Node) -> bool:
+    supers = owner.child_by_field_name("superclasses")
+    return supers is not None and any(_text(c) not in ("object",) for c in supers.named_children)
+
+
+_PY_LOG_LEVELS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical"})
+
+
+_PY_BINDING_FIELDS = frozenset(
+    {("assignment", "left"), ("augmented_assignment", "left"), ("for_statement", "left"), ("for_in_clause", "left"),
+     ("named_expression", "name"), ("function_definition", "name"), ("class_definition", "name"), ("as_pattern", "alias")}
+)
+_PY_BINDING_ANCESTORS = frozenset(
+    {"parameters", "lambda_parameters", "global_statement", "nonlocal_statement", "delete_statement", "case_pattern", "except_clause"}
+)
+
+
+def _py_binding_holder(identifier: Node) -> Node | None:
+    """The node that binds ``identifier`` when it is (or may be) a binding, else None."""
+    ancestor = identifier.parent
+    while ancestor is not None:
+        if ancestor.type in _PY_BINDING_ANCESTORS:
+            return ancestor
+        ancestor = ancestor.parent
+    node = identifier
+    while node.parent is not None:
+        parent = node.parent
+        index = next(i for i, c in enumerate(parent.children) if c.id == node.id)
+        field_name = parent.field_name_for_child(index)
+        if (parent.type, field_name) in _PY_BINDING_FIELDS:
+            return parent
+        if parent.type in ("pattern_list", "tuple_pattern", "list_pattern", "tuple", "list", "parenthesized_expression", "expression_list", "list_splat_pattern"):
+            node = parent
+            continue
+        return None
+    return None
+
+
+def _py_binds(root: Node, name: str) -> list[Node]:
+    """Every node of the module that may bind ``name`` anywhere in it: an import naming it,
+    a ``*`` import, an assignment, a ``def``/``class``, a parameter list, a loop target."""
+    found: list[Node] = []
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    for node in _walk(root):
+        if node.type in ("import_statement", "import_from_statement"):
+            if word.search(_text(node)) or any(c.type == "wildcard_import" for c in node.named_children):
+                found.append(node)
+            continue
+        if node.type == "identifier" and _text(node) == name:
+            parent = node.parent
+            while parent is not None and parent.type not in ("import_statement", "import_from_statement"):
+                parent = parent.parent
+            if parent is not None:
+                continue
+            holder = _py_binding_holder(node)
+            if holder is not None:
+                found.append(holder)
+    return found
+
+
+def _logging_rewired(repo_dir: str) -> bool:
+    """Whether a Python file of the repository assigns to one of ``logging``'s names
+    (``logging.info = …``) or subclasses its ``Handler``: a log call may then run its code."""
+    from flag_cleanup import source_index
+
+    memo = source_index.run_memo("wrapper_python.logging_rewired")
+    key = source_index.checkout_root(repo_dir)
+    if memo is not None and key in memo:
+        return memo[key]
+    pattern = re.compile(r"^\s*logging\.[\w.]+\s*=(?!=)|\(\s*(?:logging\.)?(?:Stream|File|Null|Buffering|Memory|Queue)?Handler\s*[,)]", re.M)
+    found = False
+    for source in source_index.files(repo_dir, (".py",), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "logging" in text or "Handler" in text:
+            if pattern.search(text):
+                found = True
+                break
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _last_binding_imports(root: Node, name: str, origins: tuple[str, ...]) -> bool:
+    """Whether the module's LAST top-level binding of ``name`` (an import, an assignment, a
+    class or a function) is ``from <origin> import name`` for one of ``origins``."""
+    last = None
+    for node in root.named_children:
+        target = node
+        if node.type == "decorated_definition" and node.named_children:
+            target = node.named_children[-1]
+        if target.type in ("import_from_statement", "import_statement"):
+            for child in target.named_children:
+                if child.type == "aliased_import":
+                    alias = child.child_by_field_name("alias")
+                    if alias is not None and _text(alias) == name:
+                        last = ("alias", target)
+                elif child.type == "dotted_name" and child != target.child_by_field_name("module_name") and _text(child).split(".")[-1] == name:
+                    last = ("import", target) if target.type == "import_from_statement" else ("other", target)
+        elif target.type in ("class_definition", "function_definition"):
+            named = target.child_by_field_name("name")
+            if named is not None and _text(named) == name:
+                last = ("other", target)
+        elif target.type == "expression_statement" and target.named_children and target.named_children[0].type == "assignment":
+            left = target.named_children[0].child_by_field_name("left")
+            if left is not None and name in {_text(n) for n in _walk(left) if n.type == "identifier"}:
+                last = ("other", target)
+    if last is None or last[0] != "import":
+        return False
+    module = last[1].child_by_field_name("module_name")
+    return module is not None and _text(module) in origins
+
+
+def _imports_from(module: str, name: str, origins: tuple[str, ...]) -> bool:
+    """Whether a module's text imports ``name`` from one of the ``origins`` modules
+    (``from ldclient import LDClient``, ``from ldclient.client import LDClient``)."""
+    return any(
+        re.search(rf"^[ \t]*from[ \t]+{re.escape(origin)}[ \t]+import[ \t]+(?:\([^)]*|[^\n]*)\b{re.escape(name)}\b(?![ \t]+as\b)", module, re.M)
+        for origin in origins
+    )
+
+
+def _sdk_context(argument: Node, module: str) -> bool:
+    """Whether ``argument`` is a call of an SDK's context constructor the module imports:
+    ``Context.create("k")``, ``Context.builder("k").build()``, ``EvaluationContext(…)``."""
+    from flag_cleanup import sdk_signatures
+
+    node = argument
+    while node.type == "call":
+        function = node.child_by_field_name("function")
+        if function is None:
+            return False
+        if function.type == "identifier":
+            head = _text(function)
+            break
+        if function.type != "attribute":
+            return False
+        node = function.child_by_field_name("object")
+        if node is None:
+            return False
+        if node.type == "identifier":
+            head = _text(node)
+            break
+    else:
+        return False
+    origins = sdk_signatures.PYTHON_CONTEXTS.get(head)
+    return origins is not None and _imports_from(module, head, origins)
+
+
+def _imported(scope: Node, name: str) -> bool:
+    """Whether the module around ``scope`` imports something bound to ``name``."""
+    module = scope
+    while module.parent is not None:
+        module = module.parent
+    for node in module.named_children:
+        if node.type in ("import_statement", "import_from_statement", "future_import_statement"):
+            for child in _walk(node):
+                if child.type in ("dotted_name", "identifier") and _text(child).split(".")[0] == name:
+                    return True
+    return False
+
+
+def _assigned(scope: Node, name: str, before: int | None, top_only: bool = False) -> tuple[str | None, Node | None] | None:
+    """The one assignment of ``name`` in ``scope`` (before byte ``before``): ``(annotated
+    class, value)``; None when there is none or more than one."""
+    hits: list[tuple[str | None, Node | None]] = []
+    nodes = scope.named_children if top_only else _walk(scope)
+    for node in nodes:
+        statement = node
+        if top_only and node.type == "expression_statement" and node.named_children:
+            statement = node.named_children[0]
+        if statement.type != "assignment":
+            continue
+        left = statement.child_by_field_name("left")
+        if left is None or left.type != "identifier" or _text(left) != name:
+            continue
+        if before is not None and statement.start_byte >= before:
+            continue
+        hits.append((_annotation_name(statement.child_by_field_name("type")), statement.child_by_field_name("right")))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _instance_attribute(owner: Node, name: str) -> tuple[str | None, Node | None] | None:
+    """What ``self.<name>`` is bound to in a class: its class-level annotation, or its one
+    assignment in ``__init__`` (a constructor call, or an annotated parameter of it)."""
+    body = owner.child_by_field_name("body")
+    hits: list[tuple[str | None, Node | None]] = []
+    for member in [] if body is None else body.named_children:
+        if member.type == "expression_statement" and member.named_children and member.named_children[0].type == "assignment":
+            assignment = member.named_children[0]
+            left = assignment.child_by_field_name("left")
+            if left is not None and left.type == "identifier" and _text(left) == name:
+                hits.append((_annotation_name(assignment.child_by_field_name("type")), assignment.child_by_field_name("right")))
+    for definition in [] if body is None else body.named_children:
+        if definition.type == "decorated_definition":
+            definition = definition.child_by_field_name("definition") or definition
+        if definition.type != "function_definition":
+            continue
+        for node in _walk(definition):
+            if node.type != "assignment":
+                continue
+            left = node.child_by_field_name("left")
+            if not (left is not None and left.type == "attribute" and _text(left) == f"self.{name}"):
+                continue
+            right = node.child_by_field_name("right")
+            kind = _annotation_name(node.child_by_field_name("type"))
+            if kind is None and right is not None and right.type == "identifier":
+                parameters = definition.child_by_field_name("parameters")
+                for parameter in [] if parameters is None else parameters.named_children:
+                    ident = parameter.child_by_field_name("name") or next(
+                        (c for c in parameter.named_children if c.type == "identifier"), None
+                    ) if parameter.type != "identifier" else parameter
+                    if ident is not None and _text(ident) == _text(right):
+                        kind = _annotation_name(parameter.child_by_field_name("type"))
+                        right = None
+                        if kind is None:
+                            return None  # an unannotated parameter: anything
+            hits.append((kind, right))
+    if len(hits) != 1:
+        return None
+    if _class_bases(owner) and hits[0] == (None, None):
+        return None
+    return hits[0]
+
+
+def _last_identifier_py(argument: Node) -> list[str]:
+    last = argument
+    if last.type == "attribute":
+        last = last.child_by_field_name("attribute") or last
+    return [_text(last)] if last.type == "identifier" else []
+
+
+def _spells_key_py(argument: Node, key: str, constants: frozenset[str]) -> bool:
+    if argument.type == "string":
+        parts = [c for c in argument.named_children if c.type not in ("string_start", "string_end")]
+        return len(parts) == 1 and parts[0].type == "string_content" and _text(parts[0]) == key
+    last = argument
+    if last.type == "attribute":
+        last = last.child_by_field_name("attribute") or last
+    return last.type == "identifier" and _text(last) in constants

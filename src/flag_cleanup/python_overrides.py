@@ -18,9 +18,19 @@ decorator's line goes, and a ``with`` hands its body back to the block around
 it. A test holding a pin of the REMOVED value is about code this removal
 deletes, so the whole test goes, the same thing the fold did to the branch.
 
+A test CLASS decorated with a pin of the removed value runs every test in it
+on that value, so the whole class goes, the way a TypeScript ``describe`` or a
+Kotlin ``context`` that runs the removed value does. Only a module-level class
+the repository spells nowhere else (no subclass, import or other mention: the
+class decorator is inherited, so a subclass would run the removed value too and
+lose its base), in which no other pin of the flag sets another value (a test
+pinning the kept value refuses the class), and, when it holds the module's
+only tests, whose module no other file names; any other class pin of the
+removed value is left.
+
 A pin this cannot settle is left: one whose value is not a literal, one on a
-class or in a function that is not a test (a pytest fixture), and one in a
-shape this does not read. :func:`refusal_reason` finds what is left after the
+class this does not delete or in a function that is not a test (a pytest
+fixture), and one in a shape this does not read. :func:`refusal_reason` finds what is left after the
 transform, and a removed or unknown value there refuses the flag, because a
 test still pinned to the removed branch fails once it is gone. A kept-value pin
 left over does nothing and is only a remaining mention of the key.
@@ -28,12 +38,16 @@ left over does nothing and is only a remaining mention of the key.
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, python_patches, syntax
+from flag_cleanup import mock_stubs, python_patches, source_index, syntax
 from flag_cleanup.mock_stubs import STUB, TEST, Removal
 
 #: The pins ``waffle.testutils`` provides, all ``(name, active)``.
@@ -139,10 +153,177 @@ def _kept_edit(pin: _Pin, data: bytes) -> tuple[int, int, bytes] | None:
     return python_patches._with_edit(pin.node, data)
 
 
+def _mentions(text: str, name: str, word: re.Pattern[str], skip: tuple[int, int] | None) -> int:
+    """How many times ``text``'s code mentions ``name``: as an identifier, or
+    inside a string that is not a docstring. Comments and docstrings only
+    describe it; ``skip`` is a byte span not to count (the class itself)."""
+    root = syntax._parse(text, "python")
+    if root.has_error:
+        return len(word.findall(text))
+    count = 0
+    for node in mock_stubs._walk(root):
+        if skip is not None and skip[0] <= node.start_byte < skip[1]:
+            continue
+        if node.type == "identifier" and _text(node) == name:
+            count += 1
+        elif node.type == "string" and word.search(_text(node)):
+            parent = node.parent
+            docstring = parent is not None and parent.type == "expression_statement" and len(parent.named_children) == 1
+            count += 0 if docstring else 1
+    return count
+
+
+#: Text files bigger than this are not read for a class's name.
+_MAX_TEXT_BYTES = 1 << 20
+_SKIPPED_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".nox"})
+_MARKDOWN = (".md", ".markdown")
+
+
+def _other_text_files(repo_dir: str) -> list[Path]:
+    """Every file of the checkout that is not ignored, not Python and not
+    Markdown: anything may name a test class to run (a test selection, a CI
+    job, a Dockerfile, a list of labels). git's list, or the directory tree
+    when it is not a git checkout. Binaries are skipped by the reader."""
+    root = Path(source_index.checkout_root(repo_dir))
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True, check=True,
+        ).stdout
+        names = [root / n for n in set(listed.decode("utf-8", "surrogateescape").split("\0")) if n]
+    except (OSError, subprocess.CalledProcessError):
+        names = []
+        for directory, subdirectories, files in os.walk(root):
+            subdirectories[:] = [d for d in subdirectories if d not in _SKIPPED_DIRS]
+            names += [Path(directory) / f for f in files]
+    return sorted(p for p in names if p.suffix not in (".py", ".pyi", *_MARKDOWN))
+
+
+def _read_text(file: Path) -> str | None:
+    """``file``'s text, or ``None`` for a binary or one over
+    :data:`_MAX_TEXT_BYTES`. Raises ``OSError`` when it cannot be read."""
+    if file.stat().st_size > _MAX_TEXT_BYTES:
+        return None
+    raw = file.read_bytes()
+    if b"\0" in raw[:8192]:
+        return None
+    return raw.decode("utf-8", "replace")
+
+
+def _spelled_elsewhere(repo_dir: str, name: str, path: str | None, span: tuple[int, int]) -> bool:
+    """Whether anything in the checkout names class ``name`` outside ``span``
+    of ``path`` (the class, decorators included): a Python file's code (a
+    subclass, an import, a string), or any other text file at all
+    (:func:`_other_text_files`). A file that cannot be read counts as one."""
+    word = re.compile(rf"(?<![\w]){re.escape(name)}(?![\w])")
+    own = str(Path(path).resolve()) if path is not None else None
+    try:
+        python = [Path(f.path) for f in source_index.files(repo_dir, (".py", ".pyi"), with_ignored=True)]
+    except ValueError:
+        python = [Path(f.path) for f in source_index.files(repo_dir, (".py",), with_ignored=True)]
+    for file in python:
+        try:
+            text = file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue  # listed but gone from the worktree
+        except (OSError, UnicodeDecodeError):
+            return True
+        if not word.search(text):
+            continue
+        mine = own is not None and str(file.resolve()) == own
+        if _mentions(text, name, word, span if mine else None):
+            return True
+    for file in _other_text_files(repo_dir):
+        try:
+            text = _read_text(file)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if text is not None and word.search(text):
+            return True
+    return own is None
+
+
+def _module_named_elsewhere(repo_dir: str, path: str) -> bool:
+    """Whether a non-Python text file of the checkout names test module
+    ``path``: by its path from the checkout root (``tests/test_checkout.py``),
+    its dotted module (``tests.test_checkout``) or its bare name
+    (``test_checkout``). A runner handed a module with no test left fails."""
+    root = Path(source_index.checkout_root(repo_dir))
+    try:
+        relative = Path(path).resolve().relative_to(root.resolve())
+    except ValueError:
+        return True
+    dotted = ".".join(relative.with_suffix("").parts)
+    spellings = {relative.as_posix(), dotted, relative.stem}
+    word = re.compile(
+        r"(?<![\w.])(?:" + "|".join(re.escape(s) for s in sorted(spellings, key=len, reverse=True)) + r")(?![\w])"
+    )
+    for file in _other_text_files(repo_dir):
+        try:
+            text = _read_text(file)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if text is not None and word.search(text):
+            return True
+    return False
+
+
+def _removed_value_class(
+    pin: _Pin, calls: list[Node], tests: dict[int, _Test], treatment: bool, repo_dir: str | None, path: str | None
+) -> _Test | None:
+    """The test class ``pin`` decorates, when it pins the removed value and
+    goes whole (see the module docstring); ``None`` leaves it."""
+    if repo_dir is None or pin.node.type != "decorator" or pin.value is None or pin.value is treatment:  # identity: bools
+        return None
+    outer = pin.node.parent
+    if outer is None or outer.type != "decorated_definition" or outer.parent is None or outer.parent.type != "module":
+        return None
+    definition = outer.child_by_field_name("definition")
+    if definition is None or definition.type != "class_definition":
+        return None
+    inside = [t for t in tests.values() if outer.start_byte <= t.outer.start_byte < outer.end_byte]
+    pinned = {p.call.id for t in inside for p in t.pins}
+    for call in calls:
+        if call.id == pin.call.id or not outer.start_byte <= call.start_byte < outer.end_byte:
+            continue
+        # A pin of the flag outside its tests (a fixture, `setUp`): left, as anywhere.
+        if call.id not in pinned:
+            return None
+    # Every other pin in it must be the removed value too: a test pinning the
+    # kept value (or one this cannot read) is about the branch that stays, and
+    # part of it ran the class's removed value, so the class is left.
+    if any(p.value is not pin.value for t in inside for p in t.pins):  # identity: bools
+        return None
+    name = _text(definition.child_by_field_name("name"))
+    if not name or _spelled_elsewhere(repo_dir, name, path, (outer.start_byte, outer.end_byte)):
+        return None
+    # A module whose only tests these are is left with none: a runner told to
+    # run it by name (a CI job, a label list) would fail.
+    if path is None or (
+        all(outer.start_byte <= t.outer.start_byte < outer.end_byte for t in tests.values())
+        and _module_named_elsewhere(repo_dir, path)
+    ):
+        return None
+    return _Test(definition, name, outer)
+
+
 def resolve(
-    source: str, flag_key: str, treatment: bool, key_texts: Iterable[str] = ()
+    source: str,
+    flag_key: str,
+    treatment: bool,
+    key_texts: Iterable[str] = (),
+    repo_dir: str | None = None,
+    path: str | None = None,
 ) -> tuple[str, list[Removal]]:
-    """``source`` with every decidable waffle pin of ``flag_key`` resolved; what went."""
+    """``source`` with every decidable waffle pin of ``flag_key`` resolved; what went.
+
+    ``repo_dir`` is the checkout, and ``path`` this file in it: a test class
+    pinned to the removed value is looked up there before it is deleted, and
+    without them none is."""
     if not any(name in source for name in _PINS) or flag_key not in source and not key_texts:
         return source, []
     texts = frozenset(key_texts)
@@ -182,6 +363,12 @@ def resolve(
         if any(edit is None for edit in kept) or python_patches._overlap(kept):
             continue
         stubs += [(edit, Removal(STUB, " ".join(_text(pin.node).split()))) for edit, pin in zip(kept, test.pins)]
+    # A class pinned to the removed value runs every test in it on that value,
+    # so it goes whole, its tests with it.
+    for pin in loose:
+        whole = _removed_value_class(pin, calls, tests, treatment, repo_dir, path)
+        if whole is not None and not any(t.outer.id == whole.outer.id for t in deleted):
+            deleted.append(whole)
     # A test inside another deleted test goes with it, and so does any edit
     # there: overlapping spans would cut the text twice.
     deleted = [

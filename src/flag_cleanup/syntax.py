@@ -85,11 +85,13 @@ parses as intended, and a wrong rewrite can pass that. It is a net, not a proof
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import bisect
 import difflib
+import os
 import re
 import sys
 import warnings
@@ -347,10 +349,16 @@ _PROFILES: dict[str, _Profile] = {
         # a `while true` loop is shipped as a documented residue. A `switch`
         # whose subject was the read is left as `switch true`, every arm
         # comparing against the literal.
+        #
+        # A ternary joined with engine 0.70.0. The grammar reads a trailing
+        # closure after the last arm (`<read> ? xs.first : xs.last { … }`) as a
+        # call of the whole ternary, where swiftc hangs it on `xs.last`, so the
+        # engine withholds that fold and leaves `true ? xs.first : …`.
         literal_residues=(
             ("if_statement", "condition"),
             ("guard_statement", "condition"),
             ("switch_statement", "expr"),
+            ("ternary_expression", "condition"),
         ),
         boolean_nodes=frozenset({"boolean_literal"}),
     ),
@@ -379,7 +387,12 @@ _PROFILES: dict[str, _Profile] = {
         # elsewhere: it can no longer see a boolean landing in a binding
         # position. The differential ERROR count carries that weight instead —
         # measured, the stranded-`val` case this grammar rejects outright.
-        frozenset({"null", "fun", "return", "if", "else", "val",
+        # `null` also parses as an `identifier` here (`x != null` ->
+        # identifier 'null'), so it is listed but not counted as an operand of
+        # `==` or `!=` (`_kotlin_null_compared`): the receiver test an
+        # optional-chained read folds to (`x?.read("k") == true` -> `x != null`).
+        # Anywhere else a new `null` identifier is still a stranded keyword.
+        frozenset({"fun", "return", "if", "else", "val", "null",
                    "var", "class", "object", "import", "package", "this", "when"}),
         # Swift's residue, for Swift's reason: a folded `if` whose surviving
         # branch declares a name is left standing as `if (true) { … }`, because
@@ -665,6 +678,16 @@ _PROFILES: dict[str, _Profile] = {
         # A pattern-matching `case <read> in …` is a different node, and the
         # engine leaves it the same way: `case true`, every `in` matching
         # against the literal.
+        #
+        # The modifier forms, the ternary and a literal LEFT operand joined
+        # with engine 0.69.0, which withholds a fold that would delete the only
+        # binding a later read of a local needs (`y = 1 if <read>` then `y`),
+        # or lower a block's highest implicit parameter (`{ <read> ? _1 : _2 }`).
+        # What it leaves is valid Ruby that behaves as before, but with the
+        # read already a literal: `y = 1 if false`, `false && (y = 1)`,
+        # `true ? _1 : _2`. A literal RIGHT operand is not counted: the fold
+        # writes `user && false` itself when it must keep the left operand,
+        # and that is a finished fold.
         literal_residues=(
             ("when", "pattern"),
             ("case", "value"),
@@ -672,6 +695,10 @@ _PROFILES: dict[str, _Profile] = {
             ("if", "condition"),
             ("unless", "condition"),
             ("elsif", "condition"),
+            ("if_modifier", "condition"),
+            ("unless_modifier", "condition"),
+            ("conditional", "condition"),
+            ("binary", "left"),
         ),
         transparent_nodes=frozenset({"pattern", "parenthesized_statements"}),
         # Unreachable code after a folded `if`/`else` is not fatal in Ruby
@@ -1461,9 +1488,18 @@ def _stranded_keywords(source: str, language: str) -> int:
         1
         for node in _walk(_parse(source, language))
         if node.type in profile.identifier_nodes
-        and source_bytes[node.start_byte : node.end_byte].decode("utf-8", "replace")
-        in profile.keywords
+        and (word := source_bytes[node.start_byte : node.end_byte].decode("utf-8", "replace")) in profile.keywords
+        and not (language == "kt" and word == "null" and _kotlin_null_compared(node))
     )
+
+
+def _kotlin_null_compared(node) -> bool:
+    """Whether a Kotlin ``null`` (an ``identifier`` in this grammar) is the
+    right operand of ``==`` or ``!=``, where it is the literal it looks like."""
+    parent = node.parent
+    if parent is None or parent.type != "binary_expression" or parent.named_children[-1:] != [node]:
+        return False
+    return any(not c.is_named and c.type in ("==", "!=") for c in parent.children)
 
 
 #: Ruby's statement modifiers: each is a STATEMENT, which an expression
@@ -1843,7 +1879,9 @@ def _native_parse_fails(source: str, language: str) -> bool:
     return False
 
 
-def _literal_residues(source: str, language: str) -> int:
+def _literal_residues(
+    source: str, language: str, settled: frozenset[tuple[int, int]] = frozenset()
+) -> int:
     """How many boolean literals in ``source`` sit where a fold stopped short.
 
     A residue measure, not a syntax check: the source parses perfectly well.
@@ -1857,6 +1895,9 @@ def _literal_residues(source: str, language: str) -> int:
 
     This is the residue the metamorphic suite already measures per case, raised
     to a gate for the one language whose rules can produce it.
+
+    ``settled`` holds the ``(line, column)`` of Python assignments that are a
+    finished fold (``python_fold.new_settled_bindings``), which are not counted.
     """
     profile = _PROFILES[language]
     # The one dispatch of the three that is load-bearing rather than tidy. A
@@ -1887,6 +1928,10 @@ def _literal_residues(source: str, language: str) -> int:
     for node in _walk(_parse(source, language)):
         if node.type in _ENTRY_ASSIGNMENTS and _assigns_an_entry(node):
             continue
+        if settled and node.type == "assignment" and (
+            node.start_point[0] + 1, node.start_point[1]
+        ) in settled:
+            continue
         if node.type in wanted:
             count += sum(
                 1 for condition in node.children_by_field_name(wanted[node.type])
@@ -1895,6 +1940,20 @@ def _literal_residues(source: str, language: str) -> int:
         elif node.type in unfielded and node.named_child_count and is_literal(
             node.named_children[0]
         ):
+            count += 1
+    return count
+
+
+def _swift_literal_ternaries(source: str) -> int:
+    """How many Swift ternaries test a boolean literal (through parentheses)."""
+    count = 0
+    for node in _walk(_parse(source, "swift")):
+        if node.type != "ternary_expression":
+            continue
+        condition = node.child_by_field_name("condition")
+        while condition is not None and condition.type == "tuple_expression" and condition.named_child_count == 1:
+            condition = condition.named_children[0]
+        if condition is not None and condition.type == "boolean_literal":
             count += 1
     return count
 
@@ -3303,7 +3362,8 @@ def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 _MOCK_STUBBING_PAREN_NAMES = ("whenever", "when", "given")
 
 #: The brace form is MockK's, where the read is the sole expression of a
-#: trailing lambda (`every { <read> } returns true`). It is a separate list
+#: trailing lambda (`every { <read> } returns true`). mockito-kotlin's
+#: `on { <read> }` is counted separately, below. It is a separate list
 #: because the two spellings are not interchangeable in any of these libraries,
 #: and accepting either bracket for either name would widen the match for no
 #: gain.
@@ -3326,12 +3386,32 @@ _MOCK_STUBBING_ARROW_NAMES = ("verifyNever", "verify", "when")
 #: never reaches the DSL. Swift has no such library surface in the rules.
 _MOCK_STUBBING_DSL_LANGUAGES = frozenset({"java", "kt", "dart", "ts", "tsx", "js"})
 
+#: What may sit between two tokens of a stub: whitespace and comments
+#: (`` when(/* flag */ true) ``, a ``// why`` line inside the parentheses).
+_STUB_GAP = r"(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\n]*)*"
+
+#: mockito-kotlin's ``on { <read> }`` exists only inside a ``mock { }`` or
+#: ``stub { }`` lambda from ``org.mockito.kotlin``, which a file using it must
+#: import. ``on { … }`` is also an ordinary name for a DSL callback in
+#: production code (``rule("x").on { … }``), where a folded literal is correct
+#: output, so this form is counted only in a Kotlin source that names the
+#: package.
+_KOTLIN_ON_STUBBED_LITERAL = re.compile(
+    r"\bon\s*\{" + _STUB_GAP + r"(?:true|false)" + _STUB_GAP + r"\}"
+)
+
+
 def _stubbed_literal_pattern(paren_names: str) -> re.Pattern[str]:
+    # Kotlin may give the entry point explicit type arguments
+    # (`` `when`<Boolean>(true) ``); Java puts them before the name, which the
+    # bare-name match already reads past. A trailing comma is Kotlin's
+    # (`whenever(\n    <read>,\n)`, the default ktlint layout).
+    gap = _STUB_GAP
     return re.compile(
-        paren_names + r"\s*\(\s*(?:true|false)\s*\)"
-        r"|\b(?:" + "|".join(_MOCK_STUBBING_BRACE_NAMES) + r")\s*\{\s*(?:true|false)\s*\}"
-        r"|\b(?:" + "|".join(_MOCK_STUBBING_ARROW_NAMES) + r")\s*\(\s*\(\s*\)\s*(?:async\s*)?=>"
-        r"\s*(?:true|false)\s*\)"
+        paren_names + rf"(?:{gap}<[^<>()]*(?:<[^<>()]*>[^<>()]*)*>)?{gap}\({gap}(?:true|false){gap},?{gap}\)"
+        r"|\b(?:" + "|".join(_MOCK_STUBBING_BRACE_NAMES) + rf")\s*\{{{gap}(?:true|false){gap}\}}"
+        r"|\b(?:" + "|".join(_MOCK_STUBBING_ARROW_NAMES) + rf")\s*\({gap}\(\s*\)\s*(?:async\s*)?=>"
+        rf"{gap}(?:true|false){gap},?{gap}\)"
     )
 
 
@@ -3401,8 +3481,72 @@ def _mock_stubbed_literals(source: str, language: str) -> int:
     """
     if language not in _MOCK_STUBBING_DSL_LANGUAGES:
         return 0
-    pattern = _KOTLIN_MOCK_STUBBED_LITERAL if language == "kt" else _MOCK_STUBBED_LITERAL
-    return len(pattern.findall(source))
+    if language == "kt":
+        count = len(_KOTLIN_MOCK_STUBBED_LITERAL.findall(source))
+        if "org.mockito.kotlin" in source:
+            count += len(_KOTLIN_ON_STUBBED_LITERAL.findall(source))
+        return count
+    return len(_MOCK_STUBBED_LITERAL.findall(source))
+
+
+#: Mockito's stubber form, ``doReturn(true).`when`(mock).read("k")``: the read
+#: stands as its own statement, on what the stubber's ``when`` returns. The
+#: openers (Mockito's ``do…`` and BDDMockito's ``will…``) and the names of
+#: their ``when``.
+_KOTLIN_STUBBER_OPENERS = frozenset(
+    {"doReturn", "doThrow", "doAnswer", "doNothing", "doCallRealMethod",
+     "willReturn", "willThrow", "willAnswer", "willDoNothing", "willCallRealMethod"}
+)
+_KOTLIN_STUBBER_WHENS = frozenset({"`when`", "whenever", "given"})
+
+
+def _kotlin_callee_name(call: Node) -> str | None:
+    if call.type != "call_expression" or not call.named_children:
+        return None
+    callee = call.named_children[0]
+    if callee.type == "navigation_expression" and callee.named_children:
+        callee = callee.named_children[-1]
+    return callee.text.decode("utf-8", "replace") if callee.type == "identifier" else None
+
+
+def _kotlin_stubber_reads(source: str, read_markers: tuple[str, ...] = ()) -> int:
+    """How many Mockito stubber-form stubs in Kotlin ``source`` stub a read of the flag.
+
+    One is a call ``<opener>(…).<when>(…).<member>(…)`` (:data:`_KOTLIN_STUBBER_OPENERS`,
+    :data:`_KOTLIN_STUBBER_WHENS`, any qualifier or ``lenient()`` before the
+    opener) whose member and arguments read the flag (:func:`reads_flag`;
+    every one, with no ``read_markers``). The rule that deletes a discarded
+    read deletes such a stub with its read, and nothing is left for
+    :func:`_mock_stubbed_literals` to count. The test-double pre-pass has
+    already resolved every stub its literal decides, so one the rewrite still
+    deletes is one it left undecided: a setup method's stub of the removed
+    value, or a test that stubs both values. Counted on the tree, so a comment
+    or a string spelling one does not count, and nothing else named ``when``
+    or ``given`` does (a RestAssured chain, a Kotest container).
+    """
+    if not any(opener in source for opener in ("doReturn", "doThrow", "doAnswer", "doNothing", "doCallReal", "will")):
+        return 0
+    root = _parse(source, "kt")
+    data = source.encode("utf-8")
+    count = 0
+    for node in _walk(root):
+        if node.type != "call_expression" or not node.named_children:
+            continue
+        callee = node.named_children[0]
+        if callee.type != "navigation_expression" or len(callee.named_children) != 2:
+            continue
+        stubber, member = callee.named_children
+        if member.type != "identifier" or _kotlin_callee_name(stubber) not in _KOTLIN_STUBBER_WHENS:
+            continue
+        when_callee = stubber.named_children[0]
+        if when_callee.type != "navigation_expression" or len(when_callee.named_children) != 2:
+            continue
+        if _kotlin_callee_name(when_callee.named_children[0]) not in _KOTLIN_STUBBER_OPENERS:
+            continue
+        if read_markers and not reads_flag(data[member.start_byte : node.end_byte].decode("utf-8", "replace"), read_markers):
+            continue
+        count += 1
+    return count
 
 
 #: Annotations that make a Java method run around the tests rather than as one.
@@ -3831,6 +3975,7 @@ def _erb_trim_hazard(before: str, after: str) -> str | None:
 def refusal_reason(
     before: str, after: str, language: str, *, excused_initializers: int = 0,
     read_markers: tuple[str, ...] = (), blade_directives: Mapping[str, str | None] | None = None,
+    engine_views: Sequence[tuple[str, str]] | None = None,
 ) -> str | None:
     """Which of :func:`transform_broke_syntax`'s checks refused; ``None`` if none.
 
@@ -3848,6 +3993,11 @@ def refusal_reason(
     each compiles to, ``None`` for one registered unreadably
     (:mod:`flag_cleanup.blade_directives`); the Blade checks decide each use of
     one themselves (:func:`blade_code.custom_kind`).
+
+    ``engine_views`` are the ``(input, output)`` of each engine run over this
+    file (:func:`engine_views_for`). A C# test the grammar misgroups is judged
+    against them, the trees the engine folded along, rather than against
+    ``before``: a pass may already have put it in parentheses.
     """
     # Ahead of the ts delegation, which returns wholesale: these checks cover
     # the TS family too, and putting either after the branch would silently
@@ -3882,6 +4032,12 @@ def refusal_reason(
             return "the engine left one of its own markers in the rewritten file"
     if _mock_stubbed_literals(after, language) > _mock_stubbed_literals(before, language):
         return _stub_refusal(before, after, language)
+    if language == "kt" and _kotlin_stubber_reads(after, read_markers) < _kotlin_stubber_reads(before, read_markers):
+        return (
+            "a test double's stub was deleted with the flag read it stubs, and the test-double "
+            "pass could not decide it: a setup method stubs the value the flag no longer has, "
+            "or one test stubs both values"
+        )
     if _literal_members(after, language) > _literal_members(before, language):
         return "the flag read's result is used as an object, so it is not a boolean read"
     if _structural_literal_uses(after, language) > _structural_literal_uses(before, language):
@@ -3944,6 +4100,14 @@ def refusal_reason(
         return None
     if language not in _PROFILES:
         raise ValueError(f"unsupported language {language!r}")
+    misread = _misgrouping_changed(before, after, language, read_markers, engine_views)
+    if misread is not None:
+        return (
+            f"the rewrite changed `{' '.join(misread[0].split())[:80]}` (line {misread[1]}), which the C# "
+            "parser groups differently from the compiler (it reads `x is null && y` as "
+            "`x is (null && y)` and `a && b?.c` as `(a && b)?.c`), so a fold there "
+            "follows a grouping the compiler does not use"
+        )
     if count_syntax_errors(after, language) > count_syntax_errors(before, language):
         return "the result has a syntax error the original did not"
     if _stranded_keywords(after, language) > _stranded_keywords(before, language):
@@ -4038,7 +4202,28 @@ def refusal_reason(
             "`if let x = lookup(), false`): Swift runs that clause before it reaches "
             "the `false`, so the statement could not be removed without dropping it"
         )
-    if _literal_residues(after, language) > _literal_residues(before, language):
+    if language == "swift" and _swift_literal_ternaries(after) > _swift_literal_ternaries(before):
+        # The engine leaves `true ? a : b` standing where keeping one branch
+        # would change the expression's type (`true ? 1 : 2.5` is a Double,
+        # `1` an Int) or leave an untyped `nil`, and where a trailing closure
+        # follows the ternary. Said in those words, not as a binding.
+        return (
+            "the removal stopped part-way: a ternary on the flag was left standing, because "
+            "keeping one branch alone would change the expression's type (a literal, `nil`, "
+            "tuple or closure takes its type from the other branch) or move a trailing "
+            "closure; give the value a declared type, or rewrite the ternary"
+        )
+    residues = _literal_residues(after, language)
+    if language == "python" and residues > _literal_residues(before, language):
+        # A literal bound in one arm while another arm binds the name is a
+        # finished fold; asked only once the count would refuse, since it
+        # parses the file again.
+        from flag_cleanup import python_fold
+
+        settled = python_fold.new_settled_bindings(before, after)
+        if settled:
+            residues = _literal_residues(after, language, settled)
+    if residues > _literal_residues(before, language):
         if language == "python":
             # Name the binding the inliner declined, and why: "still bound to
             # a name" alone reads as a defect in the fold when the cause is a
@@ -4117,6 +4302,402 @@ def refusal_reason(
     if _stranded_template_reads(before, after, language):
         return "a string template still reads a variable the rewrite deleted"
     return None
+
+
+#: ``(input, output)`` of every C# engine run in the transform in progress, by
+#: resolved path; ``None`` outside one. A plain module global, not a
+#: ``ContextVar``: a run on a worker thread must land here too.
+_ENGINE_VIEWS: dict[str, list[tuple[str, str]]] | None = None
+
+
+def start_engine_views() -> None:
+    """Start recording engine runs for the transform about to run."""
+    global _ENGINE_VIEWS
+    _ENGINE_VIEWS = {}
+
+
+def stop_engine_views() -> None:
+    """Stop recording engine runs."""
+    global _ENGINE_VIEWS
+    _ENGINE_VIEWS = None
+
+
+def record_engine_view(path: str, seen: str, folded: str) -> None:
+    """Note that an engine run turned ``seen`` into ``folded`` in ``path``.
+
+    Gate 1 judges a test the grammar misgroups (:func:`_misread_patterns`) by
+    the tree the engine folded along. A pass that puts such a test in
+    parentheses first (``(x is not null) && y``) hands the engine a tree that
+    groups it as C# does, and that run is no hazard: the parentheses are
+    re-parsed here, never taken on trust.
+    """
+    views = _ENGINE_VIEWS
+    if views is not None and path.endswith(".cs") and seen != folded:
+        views.setdefault(os.path.realpath(path), []).append((seen, folded))
+
+
+def engine_views_for(path: str) -> list[tuple[str, str]] | None:
+    """The engine runs over ``path`` in the transform in progress, or
+    ``None`` when none is being recorded."""
+    views = _ENGINE_VIEWS
+    return None if views is None else list(views.get(os.path.realpath(path), ()))
+
+
+def _misgrouping_changed(
+    before: str,
+    after: str,
+    language: str,
+    read_markers: tuple[str, ...],
+    engine_views: Sequence[tuple[str, str]] | None,
+) -> tuple[str, int] | None:
+    """A misgrouped C# expression some step of the run changed, or ``None``.
+
+    The steps are every engine run over the file (judged against the tree
+    it folded along) and every stretch between them, from ``before`` to the
+    first run and from the last run to ``after``, which the run's own Python
+    passes wrote. With no engine run recorded, ``before`` to ``after`` is one
+    such stretch. A stretch may put parentheses around an ``is`` test where
+    C# groups it (:func:`_is_regrouping`); an engine run may not, since the
+    engine regroups by the tree it was given.
+    """
+    if language != "csharp":
+        return None
+    texts = [before]
+    for seen, folded in engine_views or ():
+        texts += [seen, folded]
+    texts.append(after)
+    for step, (start, end) in enumerate(zip(texts, texts[1:])):
+        if start == end:
+            continue
+        by_engine = step % 2 == 1
+        found = _misread_pattern_touched(start, end, language, read_markers, regroup=not by_engine)
+        if found is not None:
+            return found
+    return None
+
+
+#: C#'s operator precedence, tighter higher (C# spec, "Operator precedence
+#: and associativity"). A node not listed is primary.
+_PRIMARY = 20
+_BINARY_LEVELS = {
+    "*": 13, "/": 13, "%": 13,
+    "+": 12, "-": 12,
+    "<<": 11, ">>": 11, ">>>": 11,
+    "<": 10, ">": 10, "<=": 10, ">=": 10,
+    "==": 9, "!=": 9,
+    "&": 8, "^": 7, "|": 6, "&&": 5, "||": 4, "??": 3,
+}
+_NODE_LEVELS = {
+    "prefix_unary_expression": 17, "cast_expression": 17, "await_expression": 17,
+    "range_expression": 16, "switch_expression": 15, "with_expression": 14,
+    "is_pattern_expression": 10, "is_expression": 10, "as_expression": 10,
+    "conditional_expression": 2, "assignment_expression": 1, "lambda_expression": 1,
+}
+#: The ordering operators, and the tests whose `bool` they cannot order.
+_ORDERING = frozenset({"<", "<=", ">", ">="})
+_IS_TESTS = frozenset({"is_pattern_expression", "is_expression"})
+
+#: The relational level, at which `is` binds: a pattern's constant binds tighter.
+_RELATIONAL = 10
+
+#: Where a node holds an operand C# requires at a given level: (field or
+#: ``None`` for the first or last named child, the lowest level allowed).
+#: A postfix operator, a member access, a call, an element access and
+#: ``?.`` take a primary operand; a unary one at least a unary operand.
+_OPERAND_RULES = {
+    "member_access_expression": (("expression", _PRIMARY),),
+    "invocation_expression": (("function", _PRIMARY),),
+    "element_access_expression": (("expression", _PRIMARY),),
+    "conditional_access_expression": (("condition", _PRIMARY),),
+    "postfix_unary_expression": ((0, _PRIMARY),),
+    "prefix_unary_expression": ((-1, 17),),
+    "cast_expression": (("value", 17),),
+    "await_expression": ((-1, 17),),
+    "is_pattern_expression": (("expression", _RELATIONAL),),
+    "is_expression": (("left", _RELATIONAL),),
+    "as_expression": (("left", _RELATIONAL),),
+    "conditional_expression": (("condition", 3),),
+    # `x switch { … }` and `x with { … }` take a range or tighter, or one
+    # another (`x with { … } switch { … }`); an assignment's target is a
+    # unary expression.
+    "switch_expression": ((0, 14),),
+    "with_expression": ((0, 14),),
+    "assignment_expression": (("left", 17),),
+}
+
+#: The pattern kinds whose operand is an expression that must bind tighter
+#: than ``is`` when an ``is`` holds the pattern.
+_ABSORBING_PATTERNS = frozenset({"constant_pattern", "relational_pattern"})
+
+#: Beyond this many tokens of difference the diff is not refined: the whole
+#: changed stretch counts as one edit, which can only refuse more.
+_TOKEN_DIFF_CAP = 4_000_000
+
+
+def _level(node: Node) -> int:
+    if node.type == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        return _BINARY_LEVELS.get(operator.type if operator is not None else "", _PRIMARY)
+    return _NODE_LEVELS.get(node.type, _PRIMARY)
+
+
+def _operand(node: Node, where: str | int) -> Node | None:
+    if isinstance(where, str):
+        return node.child_by_field_name(where)
+    named = [c for c in node.named_children if c.type != "comment"]
+    return named[where] if named else None
+
+
+def _misgrouped(node: Node) -> bool:
+    """Whether the grammar gave ``node`` an operand C# would not group there:
+    ``(a && b)?.c`` for ``a && b?.c``, ``x is (null && y)`` for
+    ``x is null && y``, a looser operator on the left of a tighter one."""
+    kind = node.type
+    if kind == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        level = _level(node)
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        # Left-associative but `??`, which is right-associative.
+        right_assoc = operator is not None and operator.type == "??"
+        if left is not None and (_level(left) < level or (right_assoc and _level(left) == level)):
+            return True
+        # C# never orders the `bool` an `is` test gives: an `is` test on the
+        # left of `<`, `<=`, `>` or `>=` is a generic type read as comparisons
+        # (`x is A<B>(1)` as `((x is A) < B) > (1)`). `as` may be ordered.
+        if operator is not None and operator.type in _ORDERING and left is not None and left.type in _IS_TESTS:
+            return True
+        return right is not None and (_level(right) < level or (not right_assoc and _level(right) == level))
+    if kind in _ABSORBING_PATTERNS and node.named_children:
+        host = node.parent
+        while host is not None and host.type.endswith("_pattern"):
+            host = host.parent
+        # A switch arm or a `case` label is read at a looser level, where
+        # `A | B` IS the constant: only an `is` test binds its constant tightly.
+        return host is not None and host.type == "is_pattern_expression" and _level(
+            node.named_children[-1]
+        ) <= _RELATIONAL
+    if kind == "range_expression":
+        # Either operand of `..` is a unary expression or tighter.
+        return any(_level(c) < 17 for c in node.named_children if c.type != "comment")
+    for where, lowest in _OPERAND_RULES.get(kind, ()):
+        operand = _operand(node, where)
+        # `x switch { … }.ToString()` is a member access C# allows.
+        if kind == "member_access_expression" and operand is not None and operand.type == "switch_expression":
+            continue
+        if operand is not None and _level(operand) < lowest:
+            return True
+    return False
+
+
+def _misread_patterns(root: Node) -> list[tuple[int, int, Node, int | None]]:
+    """Byte spans of the C# expressions the grammar groups as C# does not.
+
+    Each node is re-checked against C#'s precedence (:func:`_misgrouped`).
+    The grammar lets a constant or relational pattern take a looser operator
+    and its right operand (``x is not null && y`` as ``x is not (null &&
+    y)``), and ``?.`` take a whole ``&&`` as its receiver (``a && b?.c`` as
+    ``(a && b)?.c``). Each span is the misgrouped node's text, the ``is``
+    test for a pattern; the node is the whole expression around it
+    (:data:`_GROUPING_PARENTS`). For a pattern the last item is where C#'s
+    own ``is`` test ends, after the leftmost operand of the operators the
+    pattern absorbed (``x is not null`` in ``x is not null && y``), and
+    ``None`` otherwise.
+    """
+    spans = []
+    for node in _walk(root):
+        if not _misgrouped(node):
+            continue
+        at = node
+        close = None
+        if node.type in _ABSORBING_PATTERNS:
+            while at.parent is not None and at.parent.type.endswith("_pattern"):
+                at = at.parent
+            at = at.parent
+            leftmost = node.named_children[-1]
+            while leftmost.type == "binary_expression" and _level(leftmost) <= _RELATIONAL:
+                left = leftmost.child_by_field_name("left")
+                if left is None:
+                    break
+                leftmost = left
+            close = leftmost.end_byte
+        whole = at
+        while whole.parent is not None and whole.parent.type in _GROUPING_PARENTS:
+            whole = whole.parent
+        spans.append((at.start_byte, at.end_byte, whole, close))
+    return spans
+
+
+#: The expressions a misread test can regroup with: climbing through them
+#: reaches the whole expression whose reading is in doubt. An argument, a
+#: statement, an initializer or a lambda body ends it.
+_GROUPING_PARENTS = frozenset(
+    {
+        "binary_expression",
+        "prefix_unary_expression",
+        "postfix_unary_expression",
+        "is_pattern_expression",
+        "is_expression",
+        "as_expression",
+        "conditional_expression",
+        "cast_expression",
+        "member_access_expression",
+        "conditional_access_expression",
+        "invocation_expression",
+        "element_access_expression",
+        "await_expression",
+        "range_expression",
+        "assignment_expression",
+        "parenthesized_expression",
+    }
+)
+
+#: What can run code, or stand for a flag read the run does not name: a call
+#: (a constant method, a wrapper), a construction.
+_CALLING = frozenset(
+    {"invocation_expression", "object_creation_expression", "implicit_object_creation_expression"}
+)
+
+
+def _inert(whole: Node, data: bytes, read_markers: tuple[str, ...], bound: frozenset[bytes]) -> bool:
+    """Whether no fold can start inside ``whole``: it calls nothing, names no
+    read marker and no local bound to a call or a read."""
+    if not read_markers or reads_flag(data[whole.start_byte : whole.end_byte].decode("utf-8", "replace"), read_markers):
+        return False
+    for node in _walk(whole):
+        if node.type in _CALLING:
+            return False
+        if node.type == "identifier" and data[node.start_byte : node.end_byte] in bound:
+            return False
+    return True
+
+
+def _bound_to_reads(root: Node, data: bytes, read_markers: tuple[str, ...]) -> frozenset[bytes]:
+    """Names declared with an initializer that calls something or reads the
+    flag: a fold that inlines one starts where the name is used."""
+    names = set()
+    for node in _walk(root):
+        if node.type != "variable_declarator":
+            continue
+        name = node.child_by_field_name("name")
+        if name is None:
+            continue
+        if any(child.type in _CALLING for child in _walk(node)) or reads_flag(
+            data[node.start_byte : node.end_byte].decode("utf-8", "replace"), read_markers
+        ):
+            names.add(data[name.start_byte : name.end_byte])
+    return frozenset(names)
+
+
+def _tokens(root: Node, data: bytes) -> tuple[list[int], list[int], list[bytes]]:
+    """Every leaf's start and end byte and its text, in source order."""
+    leaves = sorted(
+        (node.start_byte, node.end_byte) for node in _walk(root) if node.child_count == 0
+    )
+    return [s for s, _ in leaves], [e for _, e in leaves], [data[s:e] for s, e in leaves]
+
+
+def _misread_pattern_touched(
+    before: str, after: str, language: str, read_markers: tuple[str, ...] = (), *, regroup: bool = False
+) -> tuple[str, int] | None:
+    """The text and line of a misread C# pattern test (:func:`_misread_patterns`)
+    the rewrite changed, or ``None``.
+
+    The engine folds along the tree it is given, so inside such a test it
+    folds ``null && false`` and writes ``x is not false``, and around one it
+    can drop a whole condition that the compiler reads differently
+    (``<read> && x is null || y``). Compared token by token, so re-indenting a
+    spliced branch is not a change. An edit counts when it deletes a token of
+    the test, or writes anything inside it or against either end of it
+    (``!(x is null && y)`` regroups it). Deleting the tokens just in front of
+    it does not: what is left is the same text with an operand gone, and the
+    compiler reads that text by its own rules.
+
+    The one exemption: a test whose whole expression is deleted outright
+    (:func:`_inert`), as when the ``if`` or the call holding it goes. Every
+    fold starts at a read, so one that cannot start inside that expression
+    takes it whole, and its grouping decided nothing. Being inside a deleted
+    block is not enough: a misread fold inside the block can be what emptied it.
+    """
+    if language != "csharp" or before == after:
+        return None
+    root = _root_node(before, language)
+    spans = _misread_patterns(root)
+    if not spans:
+        return None
+    data = before.encode("utf-8")
+    starts, ends, old = _tokens(root, data)
+    _, _, new = _tokens(_root_node(after, language), after.encode("utf-8"))
+    # The common ends first, so the matcher only sees the changed stretch.
+    head = 0
+    while head < min(len(old), len(new)) and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < min(len(old), len(new)) - head and old[-1 - tail] == new[-1 - tail]:
+        tail += 1
+    old_mid, new_mid = old[head : len(old) - tail], new[head : len(new) - tail]
+    if len(old_mid) * len(new_mid) > _TOKEN_DIFF_CAP:
+        opcodes = [("replace", 0, len(old_mid), 0, len(new_mid))]
+    else:
+        opcodes = difflib.SequenceMatcher(None, old_mid, new_mid, autojunk=False).get_opcodes()
+    deleted = [False] * len(old)
+    for tag, i1, i2, _, _ in opcodes:
+        if tag == "delete":
+            deleted[i1 + head : i2 + head] = [True] * (i2 - i1)
+    bound = None
+    for start, end, whole, close in spans:
+        first = bisect.bisect_left(starts, start)
+        last = bisect.bisect_left(ends, end)
+        if regroup and close is not None and _is_regrouping(
+            opcodes, head, new_mid, first, last, bisect.bisect_left(ends, close) + 1
+        ):
+            continue
+        whole_first = bisect.bisect_left(starts, whole.start_byte)
+        whole_last = bisect.bisect_left(ends, whole.end_byte)
+        if all(deleted[whole_first : whole_last + 1]):
+            if bound is None:
+                bound = _bound_to_reads(root, data, read_markers)
+            if _inert(whole, data, read_markers, bound):
+                continue
+        for tag, i1, i2, _, _ in opcodes:
+            if tag == "equal":
+                continue
+            i1, i2 = i1 + head, i2 + head
+            # A deletion must take one of the test's own tokens; anything
+            # written counts against either end too.
+            if i1 <= last and i2 > first if tag == "delete" else i1 <= last + 1 and i2 >= first:
+                line = data[:start].count(b"\n") + 1
+                return data[start:end].decode("utf-8", "replace"), line
+    return None
+
+
+def _touching(opcodes, head: int, first: int, last: int) -> list:
+    touched = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        a1, a2 = i1 + head, i2 + head
+        if a1 <= last and a2 > first if tag == "delete" else a1 <= last + 1 and a2 >= first:
+            touched.append((tag, a1, a2, j1, j2))
+    return touched
+
+
+def _is_regrouping(opcodes, head: int, new_mid: list[bytes], first: int, last: int, close_at: int) -> bool:
+    """Whether a stretch writes a misread ``is`` test out the way C# groups
+    it: a ``(`` before it and a ``)`` where C#'s own test ends (``(x is not
+    null) && y``), with comments beside them, and nothing else inside that
+    test. Edits after it are to operands C# reads outside the test, which the
+    parentheses now put outside it in the tree too. Parentheses anywhere else
+    (``x is not (null && y)``) change the reading."""
+    opened = closed = False
+    for tag, a1, a2, j1, j2 in _touching(opcodes, head, first, last):
+        written = [t for t in new_mid[j1:j2] if not t.startswith((b"//", b"/*"))]
+        if tag == "insert" and a1 == first and written == [b"("] and not opened:
+            opened = True
+        elif tag == "insert" and a1 == close_at and written == [b")"] and not closed:
+            closed = True
+        elif a1 < close_at:
+            return False
+    return opened and closed
 
 
 #: The statements whose parts a preprocessor directive can stand between or

@@ -89,6 +89,7 @@ import os
 import re
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -1455,7 +1456,7 @@ def resolve_specifier(
 _ANY_CONFIG = re.compile(r"^[tj]sconfig.*\.jsonc?$", re.IGNORECASE)
 
 
-def names_package(reader_path: str, specifier: str, repo_dir: str) -> bool:
+def names_package(reader_path: str, specifier: str, repo_dir: str, *, every_reading: bool = False) -> bool:
     """Whether no compiler config can read bare ``specifier`` as anything but
     a package.
 
@@ -1470,27 +1471,41 @@ def names_package(reader_path: str, specifier: str, repo_dir: str) -> bool:
     it extends, cannot be read for certain: unparseable, extending a package
     or a file outside the checkout, or delegating (``references``) to configs
     that cannot be read, that sit outside the checkout, or that read
-    differently for the reader (:func:`_solution_options`). Also False when a
+    differently for the reader (:func:`_solution_options`). A config extending
+    a package is read from the ``node_modules`` that holds it
+    (:func:`_package_extended`); not installed, it cannot be read. Also False when a
     file answers the name in the reader's directory or one above it, which is
     where classic module resolution looks.
+
+    ``every_reading``: a solution config whose references cannot pin the
+    reader to one set of options (none of them compiles it, or several do
+    and disagree) is asked under each of them and its own instead, and
+    answers file when any one does. Only a test runner's question takes
+    this (:func:`package_outside` with ``runner_scoped``): a test helper
+    under no reference still runs, so some reading applies to it.
     """
     if not specifier or specifier.startswith((".", "/", "#")):
         return False
     reader = Path(reader_path)
     current = reader.parent
     stop = _stop_for(repo_dir)
+    following = _PACKAGE_EXTENDS.set(True)
     try:
         while True:
             if _candidates(os.path.normpath(current / specifier)):
                 return False
             for config in sorted(current.iterdir()):
-                if _ANY_CONFIG.match(config.name) and config.is_file() and _answers(config, specifier, stop, reader):
+                if _ANY_CONFIG.match(config.name) and config.is_file() and _answers(
+                    config, specifier, stop, reader, every_reading
+                ):
                     return False
             if current == stop or current.parent == current:
                 return True
             current = current.parent
     except (_Unknown, OSError, UnicodeDecodeError, ValueError):
         return False
+    finally:
+        _PACKAGE_EXTENDS.reset(following)
 
 
 def package_scope(reader_path: str, specifier: str, repo_dir: str) -> str | None:
@@ -1530,20 +1545,59 @@ def package_scope(reader_path: str, specifier: str, repo_dir: str) -> str | None
         return None
 
 
-def _answers(config: Path, specifier: str, stop: Path, reader: Path) -> bool:
+def _answers(config: Path, specifier: str, stop: Path, reader: Path, every_reading: bool = False) -> bool:
     """Whether ``config`` can read ``specifier`` as a file; raises
     :class:`_Unknown` when that cannot be told.
 
     A solution config (``references``) is read through the configs it names
     for ``reader`` (:func:`_solution_options`), the way :func:`resolve_specifier`
     reads it with ``solution``, so the two cannot disagree about it.
+
+    ``every_reading`` (see :func:`names_package`): when that cannot pin the
+    reader to one reading, ask every reading the solution can apply.
     """
-    options = _solution_options(config, reader, stop)
-    if options is None:
-        options = _options(config, stop)
-    if options.targets(specifier) is not None:
-        return True
-    return options.base_url is not None and bool(_candidates(os.path.normpath(options.base_url / specifier)))
+    try:
+        options = _solution_options(config, reader, stop)
+        readings = [options if options is not None else _options(config, stop)]
+    except _Unknown:
+        if not every_reading:
+            raise
+        # Which config compiles the reader cannot be told: none of the
+        # references includes it (a test or script directory beside a Vite
+        # app's `src`), or several do and read differently. This question
+        # only asks whether SOME reading makes the name a file, so ask every
+        # reading the solution can apply, its own options and each
+        # reference's, and answer yes when any one does. A reference that
+        # cannot be read, or lies outside the checkout, still raises.
+        readings = _every_reading(config, stop)
+    for options in readings:
+        if options.targets(specifier) is not None:
+            return True
+        if options.base_url is not None and _candidates(os.path.normpath(options.base_url / specifier)):
+            return True
+    return False
+
+
+def _every_reading(config: Path, stop: Path) -> list[_Options]:
+    """``config``'s own options and those of every config its ``references``
+    name, for :func:`_answers`. Raises :class:`_Unknown` for whatever
+    :func:`_referencing_options` would refuse about a reference itself."""
+    data = _strict_config(config)
+    references = data.get("references")
+    if not isinstance(references, list):
+        raise _Unknown(str(config))
+    readings = [_options(config, stop, referencing=True)]
+    for reference in references:
+        written = reference.get("path") if isinstance(reference, dict) else None
+        if not isinstance(written, str):
+            raise _Unknown(str(config))
+        target = Path(os.path.normpath(config.parent / written))
+        if target.is_dir():
+            target = target / "tsconfig.json"
+        if not target.is_file() or not target.resolve().is_relative_to(stop):
+            raise _Unknown(str(config))
+        readings.append(_options(target, stop))
+    return readings
 
 
 #: The options naming what a classic-runtime JSX element and fragment call.
@@ -1843,6 +1897,8 @@ def _extended(config: Path, name: str, stop: Path) -> Path:
     """
     spec = name.replace("\\", "/")
     if not spec.startswith(("./", "../")):
+        if _PACKAGE_EXTENDS.get():
+            return _package_extended(config, spec, stop)
         raise _Unknown(name)
     target = Path(os.path.normpath(config.parent / spec))
     if not target.is_file() and not spec.endswith(".json"):
@@ -1850,6 +1906,71 @@ def _extended(config: Path, name: str, stop: Path) -> Path:
     if not target.is_file() or not target.resolve().is_relative_to(stop):
         raise _Unknown(name)
     return target
+
+
+#: Set while :func:`names_package` asks: an ``extends`` naming a package is
+#: read from the ``node_modules`` that holds it (:func:`_package_extended`).
+_PACKAGE_EXTENDS: ContextVar[bool] = ContextVar("package_extends", default=False)
+
+
+def _package_extended(config: Path, spec: str, stop: Path) -> Path:
+    """The installed config an ``extends`` of a package (``astro/tsconfigs/strict``)
+    names, looked up as the compiler does: the nearest ``node_modules`` above
+    ``config`` holding the package, through its ``exports`` when it has them
+    (an exact key, or one ``*`` pattern, to a string target), else the
+    subpath as a file, then with ``.json``. A package named alone needs no
+    ``tsconfig`` field and reads its ``tsconfig.json``. Raises
+    :class:`_Unknown` when the package is not installed, cannot be read, or
+    lands outside the checkout: a checkout with no install holds."""
+    parts = spec.split("/")
+    if not spec or spec.startswith(("/", "#")) or ":" in spec or any(p in ("", ".", "..") for p in parts):
+        raise _Unknown(spec)
+    count = 2 if spec.startswith("@") else 1
+    if len(parts) < count:
+        raise _Unknown(spec)
+    package, subpath = "/".join(parts[:count]), "/".join(parts[count:])
+    directory = config.parent.resolve()
+    while True:
+        home = directory / "node_modules" / package
+        if (home / "package.json").is_file():
+            break
+        if directory == stop or directory.parent == directory or not directory.is_relative_to(stop):
+            raise _Unknown(spec)
+        directory = directory.parent
+    try:
+        manifest = json.loads((home / "package.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise _Unknown(spec) from None
+    if not isinstance(manifest, dict):
+        raise _Unknown(spec)
+    exports = manifest.get("exports")
+    if exports is not None:
+        if not isinstance(exports, dict) or not all(isinstance(k, str) and k.startswith(".") for k in exports):
+            raise _Unknown(spec)
+        key = "./" + subpath if subpath else "."
+        target: object = exports.get(key)
+        if target is None:
+            fits = [k for k in exports if k.count("*") == 1 and key.startswith(k.split("*")[0]) and key.endswith(k.split("*")[1])
+                    and len(key) >= len(k) - 1]
+            if len(fits) != 1:
+                raise _Unknown(spec)
+            star = key[len(fits[0].split("*")[0]): len(key) - len(fits[0].split("*")[1])]
+            pattern = exports[fits[0]]
+            target = pattern.replace("*", star) if isinstance(pattern, str) and pattern.count("*") == 1 else None
+        if not isinstance(target, str) or not target.startswith("./") or ".." in target.split("/"):
+            raise _Unknown(spec)
+        found = Path(os.path.normpath(home / target))
+    elif subpath:
+        found = Path(os.path.normpath(home / subpath))
+        if not found.is_file() and not subpath.endswith(".json"):
+            found = found.with_name(f"{found.name}.json")
+    else:
+        if "tsconfig" in manifest:
+            raise _Unknown(spec)
+        found = home / "tsconfig.json"
+    if not found.is_file() or not found.resolve().is_relative_to(stop) or not found.resolve().is_relative_to(home.resolve()):
+        raise _Unknown(spec)
+    return found
 
 
 def _in_force(chain: list[tuple[Path, dict]], option: str, default: object) -> tuple[object, Path | None]:
@@ -2425,13 +2546,17 @@ class _AliasReader:
         self.repo_dir = repo_dir
 
 
-def package_outside(reader_path: str, specifier: str, repo_dir: str, *, declared_only: bool = False) -> bool:
+def package_outside(
+    reader_path: str, specifier: str, repo_dir: str, *, declared_only: bool = False,
+    runner_scoped: bool = False, aliases_apply: bool = True, third_party: bool = False,
+) -> bool:
     """Whether bare ``specifier``, which resolves to no file, names a package
     that cannot be a file of the checkout, so an ``export *`` from it supplies
     none of this run's constants.
 
     All of these must hold, and any doubt is a no:
 
+    * no segment is ``..`` (a package name followed by ``..`` is a path);
     * no ``tsconfig``/``jsconfig`` ``paths`` pattern or ``baseUrl`` can read it
       as a file (:func:`names_package`);
     * no ``package.json`` of the checkout (outside ``node_modules``) is named
@@ -2444,29 +2569,60 @@ def package_outside(reader_path: str, specifier: str, repo_dir: str, *, declared
       into the checkout is a workspace link). ``declared_only=True`` keeps
       only the declaration: an install alone proves nothing, since a bundler
       config nobody here reads can alias an installed name.
+
+    ``aliases_apply=False``: the reader is loaded only while a runner or
+    bundler reads its own config, by Node's resolution, before any alias or
+    plugin of that config applies; the config alias scan is skipped.
+
+    ``runner_scoped``: the question is a test runner's resolution of
+    ``reader_path``, and the caller has applied that runner's own alias
+    entries itself; the alias scan is then the precise one
+    ``ts_constant_params._aliased_package`` documents, and a same-named
+    package of the checkout is set aside when :func:`_installs_alone`.
+
+    ``third_party=True`` replaces the declaration above the reader: the name
+    may be undeclared (a hoisted install) when it is installed from the
+    registry in a ``node_modules`` above the reader (:func:`_registry_install`:
+    not a link into the checkout's code, nothing under it tracked; not
+    installed is unknown), no ``package.json`` anywhere in the checkout is
+    named for it (no exception) or declares, overrides or resolves it by
+    anything but a registry version (:data:`_LINKED_SPECS`, ``portal:``), no
+    ``pnpm-workspace.yaml`` spells it, no bundler config dedupes it, and the
+    checkout shows no way of redirecting bare names (:func:`_redirect_signal`).
+    Such a name resolves only to that install, never to the checkout's code.
     """
     if specifier.startswith("node:"):
         return True
     if not specifier or specifier.startswith((".", "/", "#")):
         return False
+    if any(part.lower().replace("%2e", ".") == ".." for part in specifier.split("/")):
+        # `pkg/../../app/flags`: Node joins it onto `node_modules/pkg` and
+        # lands in the checkout, whether or not `pkg` is installed.
+        return False
     if not _KEPT_ANSWERS:
-        return _package_outside(reader_path, specifier, repo_dir, declared_only, _AliasReader(repo_dir))
+        return _package_outside(
+            reader_path, specifier, repo_dir, declared_only, _AliasReader(repo_dir), runner_scoped, aliases_apply,
+            third_party,
+        )
     store = _KEPT_ANSWERS[-1]
-    asked = (reader_path, specifier, declared_only, repo_dir)
+    asked = (reader_path, specifier, declared_only, repo_dir, runner_scoped, aliases_apply, third_party)
     if asked not in store:
         reader = store.setdefault(("aliases", repo_dir), _AliasReader(repo_dir))
-        store[asked] = _package_outside(reader_path, specifier, repo_dir, declared_only, reader)
+        store[asked] = _package_outside(
+            reader_path, specifier, repo_dir, declared_only, reader, runner_scoped, aliases_apply, third_party
+        )
     return store[asked]
 
 
 def _package_outside(
-    reader_path: str, specifier: str, repo_dir: str, declared_only: bool, aliases: _AliasReader
+    reader_path: str, specifier: str, repo_dir: str, declared_only: bool, aliases: _AliasReader,
+    runner_scoped: bool = False, aliases_apply: bool = True, third_party: bool = False,
 ) -> bool:
     import json
 
     from flag_cleanup import ts_constant_params
 
-    if not names_package(reader_path, specifier, repo_dir):
+    if not names_package(reader_path, specifier, repo_dir, every_reading=runner_scoped):
         return False
     parts = specifier.split("/")
     package = "/".join(parts[:2]) if specifier.startswith("@") else parts[0]
@@ -2477,25 +2633,45 @@ def _package_outside(
         return False
     if babel:
         return False  # a Babel module resolver can map any package anywhere
+    alone: bool | None = None
     for data in manifests:
-        if not isinstance(data, dict) or data.get("name") == package:
+        if not isinstance(data, dict):
             return False
+        if data.get("name") == package:
+            if third_party:
+                return False
+            if alone is None:
+                alone = runner_scoped and _installs_alone(Path(reader_path).resolve().parent, package, root)
+            if not alone:
+                return False
         jest = data.get("jest")
         if (isinstance(jest, dict) and "moduleNameMapper" in jest) or "babel" in data or _linked_override(data, package):
             return False
+        if third_party and _declares_linked(data, package):
+            return False
+    if third_party and (_pnpm_names(root, package) or _redirect_signal(root) is not None or _dedupes(root, package)):
+        return False
 
-    if ts_constant_params._aliased_package(aliases, specifier):
+    if aliases_apply and ts_constant_params._aliased_package(aliases, specifier, runner_scoped):
         return False
     directory = Path(reader_path).resolve().parent
     installed = False
     declared = False
+    #: A registry install of the package in a `node_modules` above the reader.
+    from_registry = False
     while True:
         linked = directory / "node_modules" / package
-        if linked.exists():
+        if linked.exists() or linked.is_symlink():
+            if not linked.exists():
+                return False  # a dangling link: what an install makes of it is unknown
             resolved = linked.resolve()
             if resolved.is_relative_to(root) and "node_modules" not in resolved.relative_to(root).parts:
                 return False  # a workspace link into the checkout
             installed = True
+            if third_party:
+                if not _registry_install(linked, root, package):
+                    return False
+                from_registry = True
         manifest = directory / "package.json"
         if manifest.is_file():
             try:
@@ -2513,8 +2689,377 @@ def _package_outside(
                         installed = True
                         declared = True
         if directory == root or directory.parent == directory or not directory.is_relative_to(root):
+            if third_party:
+                return from_registry  # not installed: what it will be is unknown
             return declared if declared_only else installed
         directory = directory.parent
+
+
+#: Fields of a ``package.json`` that declare a dependency by name.
+_DEPENDENCY_SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+
+
+def _declares_linked(manifest: dict, package: str) -> bool:
+    """Whether ``manifest`` declares ``package`` by anything but a registry
+    version: a path, a link, a workspace, a portal, an ``npm:`` alias, a git
+    or tarball URL, or a value that is not a string."""
+    for field in _DEPENDENCY_SECTIONS:
+        section = manifest.get(field)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            return True
+        if package in section:
+            wanted = section[package]
+            if not isinstance(wanted, str) or wanted.startswith((*_LINKED_SPECS, "portal:")) or ":" in wanted:
+                return True
+    return False
+
+
+def _pnpm_names(root: Path, package: str) -> bool:
+    """Whether a ``pnpm-workspace.yaml`` of the checkout (outside
+    ``node_modules``) spells ``package``: its ``overrides``, ``catalog`` and
+    ``packageExtensions`` can link a name to the checkout."""
+    memo = source_index.run_memo("ts_pnpm_workspaces")
+    cache = memo if memo is not None else _PNPM_WORKSPACES
+    if root not in cache:
+        texts: list[str | None] = []
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git")]
+            for name in filenames:
+                if name in ("pnpm-workspace.yaml", "pnpm-workspace.yml"):
+                    try:
+                        texts.append((Path(directory) / name).read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError):
+                        texts.append(None)
+        cache[root] = texts
+    return any(text is None or package in text for text in cache[root])
+
+
+_PNPM_WORKSPACES: dict = {}
+
+
+def _registry_install(linked: Path, root: Path, package: str) -> bool:
+    """Whether ``linked`` (``node_modules/<name>``) is a package a package
+    manager installed from the registry: its ``package.json`` exists and is
+    named ``package`` (a directory an install helper copied in is named for
+    whatever it was), it resolves to a path inside a ``node_modules`` (a
+    symlink into pnpm's store does; one into the checkout's own code does
+    not), and git tracks nothing under it (a committed
+    ``node_modules/<name>`` is the checkout's own code)."""
+    import subprocess
+
+    try:
+        manifest = json.loads((linked / "package.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(manifest, dict) or manifest.get("name") != package:
+        return False
+    resolved = linked.resolve()
+    if not resolved.is_relative_to(root) or "node_modules" not in resolved.relative_to(root).parts:
+        return False
+    try:
+        relative = linked.relative_to(root).as_posix()
+        return not source_index._ls_files(str(root), "--", relative)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+#: Extensions of files whose text can configure how a bare name resolves:
+#: code, config, JSON, shell and YAML. A file with no extension (`Dockerfile`,
+#: `.npmrc`, an env file, a script) is read too.
+_SIGNAL_SUFFIXES = frozenset(
+    {
+        ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".vue", ".svelte", ".astro",
+        ".json", ".jsonc", ".json5", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties",
+        ".sh", ".bash", ".zsh", ".fish", ".ps1", ".cmd", ".bat", ".mk", ".env", ".local", ".dockerfile",
+        # deployment config that sets a process environment
+        ".service", ".socket", ".tf", ".tfvars", ".hcl", ".nomad", ".tpl", ".j2", ".jinja", ".jinja2",
+    }
+)
+#: Text that adds a place bare names resolve from, wherever it is written:
+#: `NODE_PATH`, a loader or preload a Node process starts with, Jest's or a
+#: bundler's module directories, webpack's `resolve.modules` (also changed in
+#: place: `config.resolve.modules.unshift(…)`), esbuild's `nodePaths`, and
+#: module-alias's `_moduleAliases`.
+_REDIRECT_TEXT = re.compile(
+    r"NODE_PATH"
+    r"|\bmoduleDirectories\b|\bmodulePaths\b|\bnodePaths\b|_moduleAliases"
+    r"|\.\s*modules\s*\.\s*(?:unshift|push|splice|concat)\b"
+)
+#: webpack's `resolve.modules`, in any spelling (`resolve: { modules }`,
+#: `Object.assign(config.resolve, { modules })`, a spread of an object that
+#: holds it): a file that says `resolve` and has a `modules` token.
+_RESOLVE_WORD = re.compile(r"\bresolve\b")
+_MODULES_WORD = re.compile(r"\bmodules\b")
+#: `NODE_OPTIONS`, and the value assigned to it on the same line
+#: (`NODE_OPTIONS=…`, `NODE_OPTIONS: …`, `"NODE_OPTIONS": "…"`,
+#: `env.NODE_OPTIONS = '…'`).
+_NODE_OPTIONS = re.compile(r"NODE_OPTIONS")
+_ASSIGNED = re.compile(r"""^["'`]?\s*(?::|=|\+=)\s*""")
+#: An option `NODE_OPTIONS` may carry that changes no resolution.
+_PLAIN_OPTION = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]*(?:=[A-Za-z0-9._,:/+-]*)?$")
+_LOADER_OPTIONS = frozenset({"--require", "--import", "--loader", "--experimental-loader"})
+#: A Node flag that starts a process with a loader or preload of its own,
+#: read only in a file that can launch node (:func:`_launches_node`): a
+#: Ruby `.rspec` takes `--require` too.
+_LOADER_FLAGS = re.compile(r"--(?:experimental-)?loader\b|--import\b|--require\b")
+#: Files that can launch node: manifests (their scripts), shell scripts, CI
+#: configs, Dockerfiles, make and Procfiles, npm config, env files, and
+#: JavaScript or TypeScript (comments included).
+_LAUNCHER_FILE = re.compile(
+    r"(?:^|/)(?:package\.json|Dockerfile[^/]*|[^/]*\.dockerfile|Makefile|GNUmakefile|[^/]*\.mk|Procfile|\.npmrc|\.env[^/]*"
+    r"|[^/]*\.(?:sh|bash|zsh|fish|ps1|cmd|bat|js|mjs|cjs|jsx|ts|mts|cts|tsx)"
+    r"|\.gitlab-ci\.ya?ml|azure-pipelines[^/]*\.ya?ml|bitbucket-pipelines\.ya?ml|Jenkinsfile|\.travis\.ya?ml)$"
+    r"|(?:^|/)\.(?:github/workflows|circleci|buildkite)/[^/]+$"
+)
+#: An import map: Deno's config, or any file named like one.
+_IMPORT_MAP_NAME = re.compile(r"^(?:deno\.jsonc?|.*import.*map.*)$", re.IGNORECASE)
+#: Jest's `roots`, read where Jest reads it.
+_JEST_ROOTS = re.compile(r"\broots\b")
+#: Scripts a package manager runs on install, and what in one may put the
+#: checkout's own code where a bare name resolves: a mention of
+#: `node_modules`, a link or copy, or a script of the checkout run
+#: (`node scripts/link.js`), whose effect is not read.
+_INSTALL_SCRIPTS = ("preinstall", "install", "postinstall", "prepare", "postprepare")
+_INSTALL_REDIRECT = re.compile(
+    r"node_modules|\bln\b|symlink|\bcp\b|\bnode\b|\bsh\b|\bbash\b|\btsx\b|\bts-node\b|\bnpx\b|(?:^|[\s;&|])\.{0,2}/"
+)
+
+
+def _redirect_signal(root: Path) -> str | None:
+    """Why bare names in this checkout may resolve somewhere other than a
+    registry install, or ``None``. Every file git lists (tracked, or
+    untracked and not ignored) outside ``node_modules`` with a code, config,
+    JSON, shell or YAML extension, or none, is read, a symlink through its
+    target (one that leaves the checkout, or cannot be read, counts): any
+    :data:`_REDIRECT_TEXT`, a Node loader flag (:data:`_LOADER_FLAGS`) in a
+    file that can launch node (:data:`_LAUNCHER_FILE`), a ``NODE_OPTIONS``
+    that may load code (:func:`_node_options_redirect`), a ``modules`` token
+    in a file that says ``resolve``, or
+    ``"imports"`` in an import map (``deno.json``, ``import_map.json``)
+    turns the narrowing off. So do an install script that touches
+    ``node_modules`` or links or copies files, Yarn ``packageExtensions``,
+    Plug'n'Play (``.pnp.cjs``, ``.pnp.loader.mjs``), and Jest ``roots`` in a
+    Jest config or a manifest's ``jest``. Read once per checkout."""
+    memo = source_index.run_memo("ts_redirect_signal")
+    cache = memo if memo is not None else _REDIRECT_SIGNALS
+    if root not in cache:
+        cache[root] = _find_redirect_signal(root)
+    return cache[root]
+
+
+_REDIRECT_SIGNALS: dict = {}
+
+
+def _listed_with_links(root: Path) -> list[str]:
+    """Every path git lists under ``root`` (tracked, or untracked and not
+    ignored), symlinks included; a walk outside git."""
+    import subprocess
+
+    try:
+        return sorted(source_index._ls_files(str(root), "-co", "--exclude-standard"))
+    except (OSError, subprocess.SubprocessError):
+        found: list[str] = []
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", ".git"))
+            found.extend((Path(directory) / n).relative_to(root).as_posix() for n in sorted(filenames))
+        return found
+
+
+def _node_options_redirect(text: str) -> bool:
+    """Whether some ``NODE_OPTIONS`` in ``text`` may preload or load code: its
+    value carries a loader flag (``--require``, ``-r``, ``--import``,
+    ``--loader``, ``--experimental-loader``), or it is not a value this can
+    read (a variable, a substitution, a read of ``process.env.NODE_OPTIONS``,
+    anything but plain ``--option[=value]`` words)."""
+    for found in _NODE_OPTIONS.finditer(text):
+        rest = text[found.end():].split("\n", 1)[0]
+        assigned = _ASSIGNED.match(rest)
+        if assigned is None:
+            return True
+        rest = rest[assigned.end():]
+        if rest[:1] in ("'", '"', "`"):
+            end = rest.find(rest[0], 1)
+            if end < 0:
+                return True
+            value = rest[1:end]
+        else:
+            value = rest.split(None, 1)[0] if rest.strip() else ""
+            value = value.rstrip(",;")
+        words = value.split()
+        if not words:
+            return True
+        for word in words:
+            if _PLAIN_OPTION.match(word) is None or word.split("=", 1)[0] in _LOADER_OPTIONS:
+                return True
+    return False
+
+
+def _signal_file(name: str) -> bool:
+    suffix = Path(name).suffix.lower()
+    return not suffix or suffix in _SIGNAL_SUFFIXES or name.lower().startswith(".env")
+
+
+def _find_redirect_signal(root: Path) -> str | None:
+    for relative in _listed_with_links(root):
+        parts = relative.split("/")
+        if "node_modules" in parts:
+            continue
+        path = root / relative
+        name = parts[-1]
+        lower = name.lower()
+        if lower.startswith(".pnp."):
+            return f"{relative} (Plug'n'Play)"
+        if not _signal_file(name):
+            continue
+        if path.is_symlink():
+            target = path.resolve()
+            if not target.is_relative_to(root):
+                return f"{relative} links outside the checkout"
+        elif not path.is_file():
+            continue  # a submodule's gitlink, a directory
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return f"{relative} cannot be read"
+        found = _REDIRECT_TEXT.search(text)
+        if found is None and _LAUNCHER_FILE.search(relative):
+            found = _LOADER_FLAGS.search(text)
+        if found is not None:
+            return f"{relative} ({found.group(0)})"
+        if _node_options_redirect(text):
+            return f"{relative} (NODE_OPTIONS)"
+        if _RESOLVE_WORD.search(text) and _MODULES_WORD.search(text):
+            return f"{relative} (resolve and modules)"
+        if _IMPORT_MAP_NAME.match(name) and '"imports"' in text:
+            return f"{relative} (import map)"
+        if lower.startswith(".yarnrc") and "packageExtensions" in text:
+            return f"{relative} (packageExtensions)"
+        if lower.startswith(("jest.config", "jest-config", "jest-preset")) and _JEST_ROOTS.search(text):
+            return f"{relative} (Jest roots)"
+        if name != "package.json":
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return f"{relative} cannot be read"
+        if not isinstance(data, dict):
+            return f"{relative} cannot be read"
+        jest_options = data.get("jest")
+        if jest_options is not None and (not isinstance(jest_options, dict) or _JEST_ROOTS.search(json.dumps(jest_options))):
+            return f"{relative} (Jest roots)"
+        scripts = data.get("scripts")
+        if scripts is not None and not isinstance(scripts, dict):
+            return f"{relative} cannot be read"
+        for key in _INSTALL_SCRIPTS:
+            value = (scripts or {}).get(key)
+            if value is not None and (not isinstance(value, str) or _INSTALL_REDIRECT.search(value)):
+                return f"{relative} ({key} script)"
+    return None
+
+
+def _dedupes(root: Path, package: str) -> bool:
+    """Whether a tool config of the checkout spells ``dedupe`` and the quoted
+    name: the bundler then resolves the package from a root of its own."""
+    quoted = re.compile(r"""['"`]""" + re.escape(package) + r"""['"`/]""")
+    for path in _config_scripts(root):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return True
+        if "dedupe" in text and quoted.search(text):
+            return True
+    return False
+
+
+def _config_scripts(root: Path) -> list[Path]:
+    """Every script of the checkout named like a tool's config
+    (``vite.config.ts``, ``vitest.workspace.mjs``), outside ``node_modules``."""
+    memo = source_index.run_memo("ts_config_scripts")
+    cache = memo if memo is not None else _CONFIG_SCRIPTS
+    if root not in cache:
+        found: list[Path] = []
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", ".git"))
+            for name in sorted(filenames):
+                if re.search(r"(?:^|[.\-_])(?:config|workspace)(?:[.\-_]|$)", name.lower()) and name.endswith(
+                    (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+                ):
+                    found.append(Path(directory) / name)
+        cache[root] = found
+    return cache[root]
+
+
+_CONFIG_SCRIPTS: dict = {}
+
+
+#: Files that make a directory part of a workspace other than by ``workspaces``.
+_WORKSPACE_FILES = ("pnpm-workspace.yaml", "pnpm-workspace.yml", "lerna.json", "rush.json")
+#: Lockfiles that show a package scope is installed on its own.
+_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
+#: Version specs that install from somewhere other than the registry.
+_LINKED_SPECS = ("file:", "link:", "portal:", "workspace:", ".", "/", "~/", "npm:", "git", "github:", "http:", "https:")
+
+
+def _installs_alone(directory: Path, package: str, root: Path) -> bool:
+    """Whether the package scope holding ``directory`` (its nearest
+    ``package.json``) installs ``package`` from the registry into its own
+    ``node_modules``, so Node finds that copy before any workspace link an
+    ancestor's ``node_modules`` holds: the manifest declares it by a plain
+    version range in ``dependencies``, ``devDependencies`` or
+    ``optionalDependencies``, holds a lockfile of its own, has no
+    ``workspaces`` of its own, and no ``workspaces`` glob of a
+    ``package.json`` above it (a glob with braces, classes or extglob
+    syntax is taken to match), nor any pnpm, Lerna or Rush workspace file
+    at or above it, can make it a member. Any doubt is a no."""
+    import fnmatch
+    import json
+
+    scope = directory
+    while not (scope / "package.json").is_file():
+        if scope == root or scope.parent == scope or not scope.is_relative_to(root):
+            return False
+        scope = scope.parent
+    try:
+        own = json.loads((scope / "package.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(own, dict) or "workspaces" in own:
+        return False
+    declared = [
+        wanted[package] for field in ("dependencies", "devDependencies", "optionalDependencies")
+        if isinstance(wanted := own.get(field), dict) and package in wanted
+    ]
+    if not declared or not all(isinstance(v, str) and v and not v.startswith(_LINKED_SPECS) for v in declared):
+        return False
+    if not any((scope / lock).is_file() for lock in _LOCKFILES):
+        return False  # nothing shows the scope is installed on its own
+    current = scope
+    while True:
+        if any((current / name).exists() for name in _WORKSPACE_FILES):
+            return False
+        if current != scope and (current / "package.json").is_file():
+            try:
+                data = json.loads((current / "package.json").read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                return False
+            globs = data.get("workspaces") if isinstance(data, dict) else None
+            if isinstance(globs, dict):
+                globs = globs.get("packages")
+            if globs is not None:
+                if not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
+                    return False
+                rel = scope.relative_to(current).as_posix()
+                for glob in globs:
+                    pattern = glob.strip().removeprefix("./").rstrip("/")
+                    if re.search(r"[{}()\[\]!+@?]", pattern) or fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern + "/**") or (
+                        "**" in pattern and fnmatch.fnmatch(rel, pattern.replace("/**", "*"))
+                    ):
+                        return False
+        if current == root or current.parent == current:
+            return True
+        current = current.parent
 
 
 _MANIFESTS: dict[Path, tuple[bool, list]] = {}
@@ -3971,6 +4516,12 @@ def _script_regions(path: str, source: str) -> list[tuple[int, int, int]] | None
             start = closer.end()
     while (opened := _SCRIPT_OPEN.search(source, start)) is not None:
         tag = _SCRIPT_TAG.match(source, opened.start())
+        if tag is not None and path.endswith(".astro") and tag.group(0)[:-1].rstrip().endswith("/"):
+            # `<script type="application/ld+json" set:html={...} />`: Astro
+            # closes a self-closing tag (HTML would not), so it holds no code.
+            regions.append((tag.start(), tag.end(), tag.end()))
+            start = tag.end()
+            continue
         close = _SCRIPT_CLOSE.search(source, tag.end()) if tag is not None else None
         if tag is None or close is None:
             return None

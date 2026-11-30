@@ -208,6 +208,11 @@ class Config:
     #: removed is resolved like a test double's stub; see
     #: :mod:`flag_cleanup.go_setters`.
     test_setters: tuple[str, ...] = ()
+    #: Accessors the customer declares return the flag's value for the key they are
+    #: handed, by qualified name (``sentry.features.has``): a call that resolves to
+    #: exactly one of them is not judged by the key proof. Their word, not a proof;
+    #: see :mod:`flag_cleanup.trusted_accessors`.
+    trusted_accessors: tuple[str, ...] = ()
     #: Most pull requests one run may propose; ``0`` means no limit. A bound on
     #: blast radius rather than on correctness — see :data:`DEFAULT_MAX_PRS`.
     max_prs: int = DEFAULT_MAX_PRS
@@ -312,7 +317,7 @@ class Config:
             raise ConfigError(
                 f"FEATUREFLIP_ACCESSORS value(s) "
                 f"{', '.join(repr(f'{name}[{index}]') for name, index in key_positions if isinstance(index, int))} "
-                "name the position of the key, which only a Python, TypeScript or "
+                "name the position of the key, which only a Python, Go, TypeScript or "
                 "JavaScript run reads, but FEATUREFLIP_LANGUAGES includes none of them"
             )
         suffixed = [
@@ -385,6 +390,9 @@ class Config:
             ),
             test_setters=_parse_call_names(
                 _get(env, "FEATUREFLIP_TEST_SETTERS", ""), "FEATUREFLIP_TEST_SETTERS"
+            ),
+            trusted_accessors=_parse_trusted_accessors(
+                _get(env, "FEATUREFLIP_TRUSTED_ACCESSORS", ""), accessors
             ),
             gates=gates,
             ignore=frozenset(_split_csv(_get(env, "FEATUREFLIP_IGNORE", ""), default=())),
@@ -608,6 +616,35 @@ def _parse_call_names(value: str, variable: str = "FEATUREFLIP_SIDE_EFFECT_FREE_
             "or method name in your source, matching [A-Za-z_][A-Za-z0-9_]* with at "
             "most one trailing ? or ! (Ruby only). A call is matched by the name it "
             "ends in, so anything else would match nothing"
+        )
+    return tuple(dict.fromkeys(names))
+
+
+#: A qualified callable: dotted segments (a Python module path), the last one the
+#: accessor's own name.
+_TRUSTED_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z")
+
+
+def _parse_trusted_accessors(value: str, accessors: tuple[str, ...]) -> tuple[str, ...]:
+    """Split and validate ``FEATUREFLIP_TRUSTED_ACCESSORS``: qualified callables
+    (``sentry.features.has``) whose last segment is one of ``accessors``. A name that is
+    not qualified, or that names no accessor, would trust nothing, silently."""
+    names = _split_csv(value, default=())
+    invalid = [name for name in names if not _TRUSTED_RE.match(name)]
+    if invalid:
+        raise ConfigError(
+            "unsupported FEATUREFLIP_TRUSTED_ACCESSORS value(s): "
+            f"{', '.join(repr(name) for name in invalid)}; each must be a qualified "
+            "name, the module path and the accessor's name joined by dots "
+            "(`myapp.features.has`)"
+        )
+    plain = {a.split("[", 1)[0].split("{", 1)[0] for a in accessors}
+    unknown = [name for name in names if name.rsplit(".", 1)[1] not in plain]
+    if unknown:
+        raise ConfigError(
+            "FEATUREFLIP_TRUSTED_ACCESSORS value(s) "
+            f"{', '.join(repr(name) for name in unknown)} end in a name that is not "
+            "among FEATUREFLIP_ACCESSORS; a trusted accessor must also be an accessor"
         )
     return tuple(dict.fromkeys(names))
 

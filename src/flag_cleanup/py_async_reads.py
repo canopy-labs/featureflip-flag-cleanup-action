@@ -34,6 +34,9 @@ class Site:
     line: int
     accessor: str
     why: str
+    #: The adapter the accessor was handed to (``sync_to_async``,
+    #: ``to_thread``), or ``None`` for a direct call.
+    adapter: str | None = None
 
 
 def _text(node: Node) -> str:
@@ -241,9 +244,16 @@ def _kinds(defs: list[Node]) -> tuple[bool, bool]:
     return any(_is_async(d) for d in defs), any(not _is_async(d) for d in defs)
 
 
-def _decide(repo: _Repo, path: str, root: Node, imports: _Imports, call: Node, name: str) -> str | None:
-    """Why this un-awaited call may be a coroutine, or ``None`` when it provably is not."""
-    callee = call.child_by_field_name("function")
+def _decide(
+    repo: _Repo, path: str, root: Node, imports: _Imports, call: Node, name: str,
+    callee: Node | None = None,
+) -> str | None:
+    """Why this un-awaited call may be a coroutine, or ``None`` when it provably is not.
+
+    ``callee`` is the accessor's reference when it is not ``call``'s own
+    function: the argument an adapter is handed (see :func:`_adapted`)."""
+    if callee is None:
+        callee = call.child_by_field_name("function")
     if callee is None:
         return None
     own_async = any(_is_async(d) for d in _definitions(root, name))
@@ -331,6 +341,50 @@ def _decide(repo: _Repo, path: str, root: Node, imports: _Imports, call: Node, n
     return None
 
 
+#: Adapters that run a synchronous function for async code: the curried
+#: ``sync_to_async(f)(args)`` pair and ``to_thread(f, args)``.
+_CURRIED_ADAPTERS = frozenset({"sync_to_async", "database_sync_to_async"})
+_THREAD_ADAPTER = "to_thread"
+
+
+def _adapter_name(callee: Node) -> str | None:
+    tail = callee if callee.type == "identifier" else callee.child_by_field_name("attribute")
+    return _text(tail) if tail is not None and tail.type == "identifier" else None
+
+
+def _first_positional(call: Node) -> Node | None:
+    args = call.child_by_field_name("arguments")
+    if args is None or args.type != "argument_list":
+        return None
+    positional = [a for a in args.named_children if a.type not in ("keyword_argument", "comment")]
+    return positional[0] if positional else None
+
+
+def _adapted(call: Node) -> tuple[Node, int, str] | None:
+    """The accessor reference an adapter call is handed, and how many slots
+    the adapter's own arguments shift the key by; ``None`` for any other call.
+
+    ``await sync_to_async(is_on)(ctx, "k")`` and ``await to_thread(is_on,
+    ctx, "k")`` are folded as reads of ``is_on``. Handed an ``async def``,
+    neither is a boolean read: ``to_thread`` returns the coroutine (always
+    truthy) and asgiref raises ``TypeError``, so such a read refuses too.
+    """
+    callee = call.child_by_field_name("function")
+    if callee is None:
+        return None
+    if callee.type == "call":
+        inner = callee.child_by_field_name("function")
+        adapter = _adapter_name(inner) if inner is not None else None
+        if adapter in _CURRIED_ADAPTERS:
+            reference = _first_positional(callee)
+            return (reference, 0, adapter) if reference is not None else None
+        return None
+    if _adapter_name(callee) == _THREAD_ADAPTER:
+        reference = _first_positional(call)
+        return (reference, 1, _THREAD_ADAPTER) if reference is not None else None
+    return None
+
+
 def plan(
     repo_dir: str,
     paths: list[str],
@@ -361,6 +415,25 @@ def plan(
             callee = node.child_by_field_name("function")
             if callee is None:
                 continue
+            adapted = _adapted(node)
+            if adapted is not None:
+                reference, shift, adapter = adapted
+                tail = (
+                    reference
+                    if reference.type == "identifier"
+                    else reference.child_by_field_name("attribute")
+                    if reference.type == "attribute"
+                    else None
+                )
+                if tail is None or tail.type != "identifier" or _text(tail) not in names:
+                    continue
+                name = _text(tail)
+                if not _is_read_of(node, flag_key, positions.get(name, 0) + shift):
+                    continue
+                why = _decide(repo, path, root, imports, node, name, callee=reference)
+                if why is not None:
+                    sites.append(Site(path, node.start_point[0] + 1, name, why, adapter))
+                continue
             tail = callee if callee.type == "identifier" else callee.child_by_field_name("attribute")
             if tail is None or tail.type != "identifier" or _text(tail) not in names:
                 continue
@@ -379,6 +452,13 @@ def refusal(sites: list[Site]) -> tuple[str, list[str]] | None:
         return None
     first = sites[0]
     count = f"({len(sites)} such read{'s' if len(sites) != 1 else ''})"
+    if first.adapter is not None:
+        reason = (
+            f"a read of {first.accessor} through {first.adapter} (line {first.line} of "
+            f"{Path(first.path).name}) hands it an async def, so the call is not a boolean "
+            f"read: {first.why} {count}"
+        )
+        return reason, sorted({s.path for s in sites})
     reason = (
         f"an un-awaited read of {first.accessor} (line {first.line} of {Path(first.path).name}) "
         f"whose result may be a coroutine, which is always truthy: {first.why}; "

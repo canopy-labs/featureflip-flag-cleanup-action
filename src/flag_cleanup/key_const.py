@@ -470,20 +470,35 @@ def _dead_blocks(
 ) -> list[tuple[int, int]]:
     """The blocks the fold of a removable read of one of ``consts`` deletes:
     the read must be the call that is an ``if``'s whole condition, not one
-    nested inside it."""
+    nested inside it.
 
-    def is_read(call: Node) -> bool:
-        for node in _walk(call):
-            if (
-                any(profile.is_reference(node, source_bytes, const.name) for const in consts)
-                and profile.is_removable_read(node, accessor_names)
-                and dead_branches.nearest_call(node, language) is not None
-                and dead_branches.nearest_call(node, language).id == call.id
-            ):
-                return True
-        return False
+    A read through a NEGATED accessor (:func:`rule_synthesis.negating`)
+    returns the served value's opposite, so its blocks are the ones the
+    OTHER treatment deletes. A read is negated when only the negated names
+    make it removable: an SDK callee never is (``with_accessors`` refuses a
+    negated name equal to one)."""
+    negated = frozenset(name for name in accessor_names if rule_synthesis.is_negated(name))
+    positive = accessor_names - negated
 
-    return dead_branches.dead_blocks(root, language, treatment, is_read)
+    def reads(names: frozenset[str], exclude: frozenset[str] | None) -> Callable[[Node], bool]:
+        def is_read(call: Node) -> bool:
+            for node in _walk(call):
+                if (
+                    any(profile.is_reference(node, source_bytes, const.name) for const in consts)
+                    and profile.is_removable_read(node, names)
+                    and (exclude is None or not profile.is_removable_read(node, exclude))
+                    and dead_branches.nearest_call(node, language) is not None
+                    and dead_branches.nearest_call(node, language).id == call.id
+                ):
+                    return True
+            return False
+
+        return is_read
+
+    blocks = dead_branches.dead_blocks(root, language, treatment, reads(positive, None))
+    if negated:
+        blocks = blocks + dead_branches.dead_blocks(root, language, not treatment, reads(accessor_names, positive))
+    return blocks
 
 
 def _text(node: Node, source_bytes: bytes) -> str:
@@ -1263,13 +1278,36 @@ def _go_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bool:
     ``accessors`` are the run's own wrapper names, matched on the same terms:
     the const rules are cloned for each of them from both templates, so a
     wrapper's read with the key in either position is one this file removes.
-    See :func:`path_is_safe`.
+    One named with its key's index (``GetFlagEnabled[2]``) is cloned from the
+    positioned templates alone, so only that argument counts
+    (:func:`_go_positioned_read`). See :func:`path_is_safe`.
     """
     first = _first_argument_of(identifier, "identifier", "argument_list")
     if first is not None:
         return _go_callee_in(first, _GO_FLAG_READ_CALLEES | accessors)
     second = _go_second_argument_of(identifier)
-    return second is not None and _go_callee_in(second, _GO_SECOND_ARGUMENT_READ_CALLEES | accessors)
+    if second is not None and _go_callee_in(second, _GO_SECOND_ARGUMENT_READ_CALLEES | accessors):
+        return True
+    return _go_positioned_read(identifier, accessors)
+
+
+def _go_positioned_read(identifier: Node, accessors) -> bool:
+    """``identifier`` is the argument at the index a positioned accessor
+    (``GetFlagEnabled[2]``) names, in a call holding no comment: what
+    ``go_const_key_positions.toml``'s clones remove, and nothing else."""
+    arguments = identifier.parent
+    if arguments is None or arguments.type != "argument_list":
+        return False
+    call = arguments.parent
+    if call is None or call.type != "call_expression" or any(n.type == "comment" for n in _walk(call)):
+        return False
+    index = next((i for i, c in enumerate(arguments.named_children) if c.id == identifier.id), None)
+    function = call.child_by_field_name("function")
+    if function is not None and function.type == "selector_expression":
+        function = function.child_by_field_name("field")
+    if not index or function is None or function.type not in ("identifier", "field_identifier"):
+        return False
+    return rule_synthesis.positions_of(accessors).get(function.text.decode("utf-8")) == index
 
 
 def _go_second_argument_of(identifier: Node) -> Node | None:

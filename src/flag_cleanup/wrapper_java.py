@@ -510,6 +510,8 @@ def occurrences(
         call = parent
         receiver = call.child_by_field_name("object")
         double = mock_stubs.in_test_double(call, data, "java")
+        # `doReturn(v).when(mock).name()`: a stub of the call on `mock`.
+        receiver = mock_stubs.stubber_mock(receiver, "java") or receiver
         reason: str | None = None
         name: str | None = None
         if receiver is None or receiver.type == "this":

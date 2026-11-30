@@ -25,6 +25,7 @@ source, where the names are still there to resolve.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 
 from tree_sitter import Node
@@ -33,14 +34,25 @@ from flag_cleanup import go_scope
 from flag_cleanup.syntax import _parse, _walk
 from flag_cleanup.wrapper_go import _is_read
 
-#: The scope the engine rewrites an inlined local's identifiers in. A function
-#: literal is not one: its identifiers are rewritten with its enclosing
-#: function's.
-_FUNCTIONS = frozenset({"function_declaration", "method_declaration"})
+def _scope(node: Node) -> Node | None:
+    """The top-level declaration holding ``node``, the scope the engine
+    rewrites an inlined local's identifiers in: its function or method (a
+    function literal is not one: its identifiers are rewritten with its
+    enclosing function's), or
+    the package-level ``var`` whose function literal declares it (``var h =
+    func() bool { … }``), which has no enclosing function to judge it by and
+    used to be skipped. A superset of what the engine rewrites either way."""
+    scope = node
+    while scope.parent is not None and scope.parent.type != "source_file":
+        scope = scope.parent
+    return scope if scope.parent is not None else None
 
 
 def refusal_reason(
-    source: str, names: Iterable[str], folded_calls: Iterable[str] = ()
+    source: str,
+    names: Iterable[str],
+    folded_calls: Iterable[str] = (),
+    result: str | None = None,
 ) -> str | None:
     """Why inlining the locals ``names`` in ``source`` would rewrite something else.
 
@@ -50,12 +62,20 @@ def refusal_reason(
     replaced with a literal: a spelling inside one (``&fallback`` in the
     arguments of the flag read) goes with the call, so it is neither rewritten
     nor read.
+
+    ``result`` is the file as the run leaves it. The rules report the inlined
+    NAME, not which declaration of it they deleted, so without it every
+    function declaring a local of that name is judged. With it, a function
+    that comes out byte-identical is skipped: the engine rewrites identifiers
+    only inside the function that held the declaration it deleted, so an
+    unchanged function had nothing rewritten in it, whatever it spells.
     """
     folded = frozenset(folded_calls)
     names = frozenset(names)
     if not names:
         return None
     root = _parse(source, "go")
+    untouched = _untouched_functions(root, result)
     gone = [
         (n.start_byte, n.end_byte)
         for n in _walk(root)
@@ -69,10 +89,8 @@ def refusal_reason(
             name = binder.text.decode("utf-8", "replace")
             if binder.type != "identifier" or name not in names:
                 continue
-            function = node.parent
-            while function is not None and function.type not in _FUNCTIONS:
-                function = function.parent
-            if function is None:
+            function = _scope(node)
+            if function is None or function.id in untouched:
                 continue
             other = _other_mention(function, binder, name, gone)
             if other is not None:
@@ -83,6 +101,24 @@ def refusal_reason(
                     "other than a read of it, which inlining would rewrite too"
                 )
     return None
+
+
+def _untouched_functions(root: Node, result: str | None) -> frozenset[int]:
+    """The node ids of ``root``'s top-level declarations whose text ``result``
+    holds unchanged.
+
+    Counted as a multiset, so of two declarations with the same text only as
+    many are excused as ``result`` still holds.
+    """
+    if result is None:
+        return frozenset()
+    kept = Counter(n.text for n in _parse(result, "go").named_children)
+    untouched = set()
+    for node in root.named_children:
+        if kept[node.text] > 0:
+            kept[node.text] -= 1
+            untouched.add(node.id)
+    return frozenset(untouched)
 
 
 def _other_mention(

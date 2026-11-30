@@ -157,3 +157,196 @@ not_enclosing_node = """(
                      (identifier) @adapter_fn])) @adapted
   (#eq? @adapter_fn "method_decorator")
 )"""
+
+# --- await <adapter>(<callee>)("KEY", ...) and await to_thread(<callee>, "KEY", ...)
+#
+# Async Django code cannot call a synchronous read directly, so it hands the
+# function to an adapter and awaits the result: asgiref's
+# `sync_to_async(<callee>)(...)` (and Channels' `database_sync_to_async`),
+# or `asyncio.to_thread(<callee>, ...)`. The adapter calls the accessor with
+# exactly those arguments, so it is the same read, and its key sits where the
+# accessor's own does (one slot later for `to_thread`, whose first argument
+# is the function).
+#
+# Matched at the `await` and nowhere else: without it the call returns a
+# coroutine, which is always truthy, so folding an un-awaited one would invert
+# the false treatment. The `await` goes with the read, as it does for an
+# awaited SDK read. Only the adapter's own positional argument is the
+# function: `sync_to_async` takes everything else by keyword.
+#
+# The adapter is matched by name, so the file has to prove the name is the
+# library's, and the proof is the Action's (`py_adapters`): a file gets the
+# `python_adapter` fact for a name (`python_adapter_module` for `asyncio`)
+# only when its one binding is an unconditional top-level import from
+# `asgiref.sync`, `channels.db` or `asyncio` and no other token in the file
+# binds it. A file-local `sync_to_async` could do anything with the result,
+# so without the fact the call is left as written, like any adapter not named
+# here. The fact filter's value is the rule's own capture. The predicates are
+# `#match?`: these files do not use `#any-of?`, and the read-marker scan takes
+# every `#eq?` value for an SDK read's name.
+
+[[rules]]
+name = "accessor_template__adapted_key_first"
+query = """(
+  (await
+    (call
+      function: (call
+        function: (identifier) @adapter
+        arguments: (argument_list . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]))
+      arguments: (argument_list
+        . (string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @adapter "^(database_)?sync_to_async$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter = "@adapter" }
+
+[[rules]]
+name = "accessor_template__threaded_key_first"
+query = """(
+  (await
+    (call
+      function: (attribute object: (identifier) @module_name attribute: (identifier) @adapter)
+      arguments: (argument_list
+        . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]
+        . (string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @module_name "^asyncio$")
+  (#match? @adapter "^to_thread$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter_module = "@module_name" }
+
+[[rules]]
+name = "accessor_template__bare_threaded_key_first"
+query = """(
+  (await
+    (call
+      function: (identifier) @adapter
+      arguments: (argument_list
+        . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]
+        . (string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @adapter "^to_thread$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter = "@adapter" }
+
+[[rules]]
+name = "accessor_template__adapted_key_at_position"
+# accessor-template: key-position
+query = """(
+  (await
+    (call
+      function: (call
+        function: (identifier) @adapter
+        arguments: (argument_list . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]))
+      arguments: (argument_list
+        . __KEY_POSITION__(string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @adapter "^(database_)?sync_to_async$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter = "@adapter" }
+
+[[rules.filters]]
+not_contains = ["""((list_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((dictionary_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+name = "accessor_template__threaded_key_at_position"
+# accessor-template: key-position
+query = """(
+  (await
+    (call
+      function: (attribute object: (identifier) @module_name attribute: (identifier) @adapter)
+      arguments: (argument_list
+        . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]
+        . __KEY_POSITION__(string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @module_name "^asyncio$")
+  (#match? @adapter "^to_thread$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter_module = "@module_name" }
+
+[[rules.filters]]
+not_contains = ["""((list_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((dictionary_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+name = "accessor_template__bare_threaded_key_at_position"
+# accessor-template: key-position
+query = """(
+  (await
+    (call
+      function: (identifier) @adapter
+      arguments: (argument_list
+        . [(attribute attribute: (identifier) @sdk_fn) (identifier) @sdk_fn]
+        . __KEY_POSITION__(string (string_start) . (string_content) @flag_name . (string_end))))
+  ) @read
+  (#match? @adapter "^to_thread$")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+fact_filter = { python_adapter = "@adapter" }
+
+[[rules.filters]]
+not_contains = ["""((list_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((dictionary_splat) @spread)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]

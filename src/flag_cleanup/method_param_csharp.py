@@ -397,6 +397,96 @@ def _string_spells(repo_dir: str, word: str) -> bool:
     return False
 
 
+def _mock_creation(value: Node | None) -> bool:
+    """``new Mock<T>(<inert>…)`` (``Moq.Mock<T>`` too), no initializer: it
+    builds a double and runs no code of the repository's."""
+    if value is None or value.type != "object_creation_expression" or value.child_by_field_name("initializer") is not None:
+        return False
+    type_node = value.child_by_field_name("type")
+    if type_node is None or not re.fullmatch(r"(?:global::)?(?:Moq\.)?Mock<.+>", re.sub(r"\s+", "", _text(type_node))):
+        return False
+    arguments = value.child_by_field_name("arguments")
+    return all(
+        (e := ctor_param_csharp._expression(a)) is not None and ctor_param_csharp._inert(e)
+        for a in (ctor_param_csharp._items(arguments) if arguments is not None else [])
+    )
+
+
+def _double_helper_call(value: Node, owner: Node) -> bool:
+    """``H(<inert>…)`` or ``H(<inert>…).Object``, for a private static
+    method ``H`` of ``owner`` (the only member of its name, no attribute,
+    type parameter or parameter modifier) whose whole body builds a Moq
+    double and returns it: ``=> new Mock<T>()``, or ``var g = new
+    Mock<T>(); return g;``. Dropping the call drops only that double."""
+    call = value
+    if call.type == "member_access_expression":
+        name = call.child_by_field_name("name")
+        if name is None or _text(name) != "Object":
+            return False
+        call = call.child_by_field_name("expression")
+    if call is None or call.type != "invocation_expression":
+        return False
+    function = call.child_by_field_name("function")
+    arguments = call.child_by_field_name("arguments")
+    if function is None or function.type != "identifier" or arguments is None:
+        return False
+    if not all(
+        (e := ctor_param_csharp._expression(a)) is not None and ctor_param_csharp._inert(e)
+        for a in ctor_param_csharp._items(arguments)
+    ):
+        return False
+    body = owner.child_by_field_name("body")
+    members = [
+        m for m in (body.named_children if body is not None else ())
+        if (n := m.child_by_field_name("name")) is not None and _text(n) == _text(function)
+    ]
+    if len(members) != 1 or members[0].type != "method_declaration":
+        return False
+    return double_helper(members[0])
+
+
+def double_helper(helper: Node) -> bool:
+    """Whether the method ``helper`` is a private static one (no attribute,
+    type parameter or parameter modifier) whose whole body builds a Moq
+    double and returns it (see :func:`_double_helper_call`)."""
+    modifiers = ctor_param_csharp._modifiers(helper)
+    if (modifiers & _ACCESS) - {"private"} or "static" not in modifiers or modifiers & _OPAQUE:
+        return False
+    if any(c.type in ("attribute_list", "type_parameter_list") for c in helper.children):
+        return False
+    parameters = helper.child_by_field_name("parameters")
+    if parameters is not None and any(
+        c.type == "parameter" and any(m.type == "modifier" for m in c.children) for c in parameters.named_children
+    ):
+        return False
+    block = helper.child_by_field_name("body")
+    if block is None:
+        arrow = next((c for c in helper.children if c.type == "arrow_expression_clause"), None)
+        parts = [c for c in arrow.named_children if c.type != "comment"] if arrow is not None else []
+        return len(parts) == 1 and _mock_creation(parts[0])
+    if block.type == "arrow_expression_clause":
+        parts = [c for c in block.named_children if c.type != "comment"]
+        return len(parts) == 1 and _mock_creation(parts[0])
+    statements = [c for c in block.named_children if c.type != "comment"]
+    if len(statements) != 2 or statements[0].type != "local_declaration_statement" or statements[1].type != "return_statement":
+        return False
+    declaration = next((c for c in statements[0].named_children if c.type == "variable_declaration"), None)
+    declarators = [d for d in (declaration.named_children if declaration is not None else ()) if d.type == "variable_declarator"]
+    if len(declarators) != 1:
+        return False
+    name = declarators[0].child_by_field_name("name")
+    values = [c for c in declarators[0].named_children if name is None or c.id != name.id]
+    returned = [c for c in statements[1].named_children if c.type != "comment"]
+    return (
+        name is not None
+        and len(values) == 1
+        and _mock_creation(values[0])
+        and len(returned) == 1
+        and returned[0].type == "identifier"
+        and _text(returned[0]) == _text(name)
+    )
+
+
 def plan_private(
     path: str, content: str, owner_name: str, method_name: str, param_name: str, repo_dir: str, types: frozenset[str]
 ) -> tuple[Removal, list[tuple[int, int]]] | Refusal:
@@ -506,7 +596,7 @@ def plan_private(
         if isinstance(bound, str):
             return Refusal(label, f"line {call.start_point[0] + 1}: {bound}")
         value = ctor_param_csharp._expression(bound)
-        if value is None or not ctor_param_csharp._inert(value):
+        if value is None or not (ctor_param_csharp._inert(value) or _double_helper_call(value, owner)):
             return Refusal(label, f"line {call.start_point[0] + 1}: an argument that may do work")
         sites.append(Site(path, value.start_byte + offset, value.end_byte + offset))
     sites.append(Site(path, parameter.start_byte + offset, parameter.end_byte + offset, "parameter"))

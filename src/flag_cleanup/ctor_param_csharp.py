@@ -33,6 +33,7 @@ from __future__ import annotations
 import itertools
 import re
 import unicodedata
+from dataclasses import replace
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -126,6 +127,9 @@ _PLAIN_LITERALS = _LITERALS - {"interpolated_string_expression"}
 #: literal converts to.
 INTERFACE = "interface"
 CLASS = "class"
+#: A ``bool`` parameter (:mod:`flag_cleanup.constant_args_csharp` passes it):
+#: a literal of any other kind rules the constructor out.
+BOOL = "bool"
 
 
 def _literal_for_an_interface(arguments: Node, interfaces: dict[int, str]) -> str | None:
@@ -148,6 +152,12 @@ def _literal_for_an_interface(arguments: Node, interfaces: dict[int, str]) -> st
         if value is not None and value.type == "prefix_unary_expression" and _text(value).startswith("-") and value.named_children:
             value = value.named_children[-1]
         if value is None:
+            continue
+        if kind == BOOL:
+            # `bool` is a keyword, so no alias redefines it, and only a
+            # `true`/`false` literal (or a constant) converts to it.
+            if value.type in _LITERALS and value.type != "boolean_literal":
+                return ""
             continue
         literals = _LITERALS if kind == INTERFACE else _PLAIN_LITERALS
         if value.type in literals or _builtin_constant(value):
@@ -715,6 +725,9 @@ def _classify(
         return f"a file that cannot see {namespace or 'the global namespace'}"
     if named and kind in _TYPES:
         return None if parent.start_byte == decl_start else "another type of the same name"
+    if named and kind == "record_declaration" and parent.start_byte == decl_start:
+        # A positional record planned by `constant_args_csharp`: its own name.
+        return None
     if kind == "constructor_declaration" and named:
         if decl_start is None or not _inside(parent, decl_start):
             return "a constructor of another type of the same name"
@@ -1305,6 +1318,35 @@ def _typeof_reason(node: Node, root: Node, repo_dir: str, path: str | None = Non
 
 _NOT_AN_ATTRIBUTE = "not an attribute's positional argument"
 
+#: ASP.NET Core's ``[ServiceFilter(typeof(F))]`` resolves ``F`` from the
+#: container (``GetRequiredService``), which picks a constructor by the
+#: services it can supply: no arity is passed. Only these named arguments
+#: change nothing about that.
+_SERVICE_FILTER_NAMES = frozenset({"ServiceFilter", "ServiceFilterAttribute"})
+_SERVICE_FILTER_PROPERTIES = frozenset({"Order", "IsReusable"})
+
+
+def _service_filter(attribute: Node, arguments: list[Node], argument: Node, repo_dir: str) -> bool:
+    """Whether ``argument`` is the type of an ASP.NET Core ``ServiceFilter``,
+    spelled bare or ``Microsoft.AspNetCore.Mvc.``-qualified, with no other
+    positional argument and only :data:`_SERVICE_FILTER_PROPERTIES` named,
+    while no type of the checkout (nor a file that does not parse) is called
+    ``ServiceFilter`` or ``ServiceFilterAttribute``."""
+    name = attribute.child_by_field_name("name")
+    if name is None:
+        return False
+    spelled = re.sub(r"\s+", "", _text(name)).removeprefix("global::").removeprefix("Microsoft.AspNetCore.Mvc.")
+    if spelled not in _SERVICE_FILTER_NAMES:
+        return False
+    if not arguments or arguments[0].id != argument.id:
+        return False
+    for other in arguments[1:]:
+        label = other.child_by_field_name("name")
+        if label is None or _text(label) not in _SERVICE_FILTER_PROPERTIES:
+            return False
+    index = _xcs().csharp_index(repo_dir)
+    return not index.unreadable and not any(index.may_declare_type(n) for n in _SERVICE_FILTER_NAMES)
+
 
 def _compared_type(node: Node, root: Node, repo_dir: str) -> str | None:
     """``None`` when the ``typeof(…)`` ``node`` (in a file parsed as
@@ -1318,6 +1360,8 @@ def _compared_type(node: Node, root: Node, repo_dir: str) -> str | None:
     if attribute is None or attribute.type != "attribute" or [c.id for c in argument.named_children] != [node.id]:
         return _NOT_AN_ATTRIBUTE
     positional = [c for c in arguments.named_children if c.type == "attribute_argument"]
+    if _service_filter(attribute, positional, argument, repo_dir):
+        return None
     if any(c.child_by_field_name("name") is not None for c in positional):
         return "the attribute names an argument"
     # Unqualified only: a qualifier may name another assembly's attribute.
@@ -2220,6 +2264,49 @@ def _modifiers(node: Node) -> set[str]:
     return {_text(c) for c in node.children if c.type == "modifier"}
 
 
+#: The .NET source generators whose half of a ``partial`` type is the body of
+#: a ``static`` partial method they are asked for by attribute, built from
+#: the attribute's arguments and the method's own parameters alone: a regex
+#: (``[GeneratedRegex]``) or an interop stub (``[LibraryImport]``,
+#: ``[JSImport]``). ``[LoggerMessage]`` is NOT one: on an instance method its
+#: body reads the class's ``ILogger`` field, so the field is never unread.
+_GENERATOR_ATTRIBUTES = frozenset({"GeneratedRegex", "LibraryImport", "JSImport"})
+
+
+def generator_partial(declaration: Node) -> bool:
+    """Whether ``declaration``, a ``partial`` type, is partial only for the
+    .NET generators of :data:`_GENERATOR_ATTRIBUTES`: the type carries no
+    attribute, and each of its partial members is a ``static`` method
+    carrying one of them. Its other half is then the generator's, which reads
+    no field."""
+    if any(c.type == "attribute_list" for c in declaration.children):
+        return False
+    body = declaration.child_by_field_name("body")
+    if body is None:
+        return False
+    partial = [m for m in body.named_children if "partial" in _modifiers(m)]
+    return bool(partial) and all(
+        m.type == "method_declaration" and "static" in _modifiers(m) and _attribute_names(m) & _GENERATOR_ATTRIBUTES
+        for m in partial
+    )
+
+
+def _other_part(declaration: Node, class_name: str, path: str, repo_dir: str) -> str | None:
+    """A ``.cs`` file of the checkout, other than ``path``, or ``path`` itself
+    more than once, that may declare another part of ``class_name``."""
+    pattern = re.compile(rb"\bpartial\s+(?:[A-Za-z]+\s+)*(?:class|struct|record)\s+" + re.escape(class_name.encode()) + rb"\b")
+    own = str(Path(path).resolve())
+    for file in source_index.files(repo_dir, (".cs",), with_ignored=True):
+        try:
+            data = file.path.read_bytes()
+        except OSError:
+            return f"{file.path} could not be read"
+        count = len(pattern.findall(data))
+        if count > (1 if str(Path(file.path).resolve()) == own else 0):
+            return f"{file.path} may declare another part of {class_name}"
+    return None
+
+
 def declaration_span(node: Node, data: bytes) -> tuple[int, int]:
     """``node``'s byte span widened to the doc comment directly above it and
     a line comment after it on its own last line: what deleting it must take
@@ -2611,7 +2698,7 @@ def _assignment_expression(expression: Node, param_name: str) -> str | None:
     right = expression.child_by_field_name("right")
     if operator is None or _text(operator) != "=" or right is None or left is None:
         return None
-    if right.type != "identifier" or _text(right) != param_name:
+    if not (right.type == "identifier" and _text(right) == param_name) and not _null_guarded(right, param_name):
         return None
     if left.type == "member_access_expression":
         receiver = left.child_by_field_name("expression")
@@ -2621,6 +2708,69 @@ def _assignment_expression(expression: Node, param_name: str) -> str | None:
     if left is None or left.type != "identifier":
         return None
     return _text(left)
+
+
+#: A caller's argument that is null by no path: an object creation, a mock's
+#: ``.Object``, or a test-double factory (``Mock.Of<T>()``,
+#: ``Substitute.For<T>()``, ``A.Fake<T>()``). A name is not: a local, a
+#: ``[Theory]`` parameter (``[InlineData(null)]``) or a derived type's
+#: ``: base(p)`` may hold the null the removed check rejects.
+_NON_NULL_ARGUMENT = re.compile(
+    r"new\b.*"
+    r"|(?:this\s*\.\s*)?[A-Za-z_]\w*\s*\.\s*Object"
+    r"|(?:Mock\s*\.\s*Of|Substitute\s*\.\s*For(?:PartsOf)?|A\s*\.\s*Fake)\s*<[^;()]*>\s*\(\s*\)",
+    re.S,
+)
+
+
+def _null_guarded(expression: Node, param_name: str) -> bool:
+    """``p ?? throw new ArgumentNullException(nameof(p))``, the argument being
+    ``nameof(p)``, ``"p"`` or nothing: a store of ``p`` that can only throw
+    besides, and only for a null the removed parameter can no longer be."""
+    if expression.type != "binary_expression":
+        return False
+    operator = expression.child_by_field_name("operator")
+    left = expression.child_by_field_name("left")
+    right = expression.child_by_field_name("right")
+    if operator is None or _text(operator) != "??" or left is None or right is None:
+        return False
+    if left.type != "identifier" or _text(left) != param_name or right.type != "throw_expression":
+        return False
+    return _argument_null_exception(right.named_children[0] if right.named_children else None, param_name)
+
+
+def _argument_null_exception(creation: Node | None, param_name: str) -> bool:
+    """``new ArgumentNullException(nameof(p))`` (or ``("p")``, or ``()``)."""
+    if creation is None or creation.type != "object_creation_expression":
+        return False
+    if _simple_type(creation.child_by_field_name("type")) != "ArgumentNullException":
+        return False
+    if creation.child_by_field_name("initializer") is not None:
+        return False
+    arguments = creation.child_by_field_name("arguments")
+    items = _items(arguments) if arguments is not None else []
+    if not items:
+        return True
+    if len(items) != 1:
+        return False
+    return _text(items[0]).replace(" ", "") in (f"nameof({param_name})", f'"{param_name}"')
+
+
+def _null_check(statement: Node, param_name: str) -> bool:
+    """``ArgumentNullException.ThrowIfNull(p);`` (or ``(p, nameof(p))``)."""
+    if statement.type != "expression_statement" or len(statement.named_children) != 1:
+        return False
+    call = statement.named_children[0]
+    if call.type != "invocation_expression":
+        return False
+    function = call.child_by_field_name("function")
+    arguments = call.child_by_field_name("arguments")
+    if function is None or arguments is None or _text(function).replace(" ", "") not in (
+        "ArgumentNullException.ThrowIfNull", "System.ArgumentNullException.ThrowIfNull"
+    ):
+        return False
+    items = [_text(i).replace(" ", "") for i in _items(arguments)]
+    return items in ([param_name], [param_name, f"nameof({param_name})"], [param_name, f'"{param_name}"'])
 
 
 def _field(body: Node, name: str) -> Node | None:
@@ -2664,6 +2814,64 @@ def _named_in_strings(name: str, repo_dir: str) -> str | None:
     return None
 
 
+def plan_field(path: str, source: str, label: str, repo_dir: str) -> Removal | Refusal:
+    """Prove that the private field ``label`` (``Class._field``) the fold left
+    unread can go with the explicit constructor's parameter stored in it, that
+    statement and every caller's argument (:func:`plan_classic`, its type the
+    one family). The removal's label is the field's."""
+    class_name, _, field_name = label.partition(".")
+    root = _parse(source.removeprefix("﻿"), "csharp")
+    declarations = [
+        n for n in _walk(root)
+        if n.type == "class_declaration"
+        and (cn := n.child_by_field_name("name")) is not None
+        and _text(cn) == class_name
+    ]
+    if len(declarations) != 1:
+        return Refusal(label, "not one class of that name in its file")
+    constructors = _constructors(declarations[0])
+    if len(constructors) != 1:
+        return Refusal(label, "not set by the one explicit constructor", quiet=True)
+    constructor = constructors[0]
+    body = constructor.child_by_field_name("body")
+    parameters = constructor.child_by_field_name("parameters")
+    stored = [
+        p for p in (_parameters(parameters) if parameters is not None else [])
+        if (n := p.child_by_field_name("name")) is not None
+        and body is not None
+        and body.type == "block"
+        and any(_assignment(st, _text(n)) == field_name for st in body.named_children)
+    ]
+    if len(stored) != 1:
+        return Refusal(label, "not stored from one constructor parameter", quiet=True)
+    parameter = stored[0]
+    kind = _simple_type(parameter.child_by_field_name("type"))
+    if kind is None:
+        return Refusal(label, "a parameter type this cannot name")
+    outcome = plan_classic(
+        path, source, class_name, _text(parameter.child_by_field_name("name")), repo_dir, frozenset({kind})
+    )
+    if isinstance(outcome, Refusal):
+        return Refusal(label, outcome.reason, quiet=outcome.quiet)
+    if outcome.field != field_name:
+        return Refusal(label, f"the parameter is stored in {outcome.field}, not {field_name}")
+    return replace(outcome, label=label)
+
+
+def has_field(source: str, class_name: str, field_name: str) -> bool:
+    """Whether a class ``class_name`` of ``source`` still declares ``field_name``."""
+    root = _parse(source.removeprefix("﻿"), "csharp")
+    for node in _walk(root):
+        if node.type == "class_declaration" and (cn := node.child_by_field_name("name")) is not None and _text(cn) == class_name:
+            body = node.child_by_field_name("body")
+            if body is not None and any(
+                m.type == "field_declaration" and re.search(rf"\b{re.escape(field_name)}\b", _text(m))
+                for m in body.named_children
+            ):
+                return True
+    return False
+
+
 def plan_classic(
     path: str,
     source: str,
@@ -2704,7 +2912,11 @@ def plan_classic(
     if declaration.type != "class_declaration":
         return Refusal(label, f"a {declaration.type.removesuffix('_declaration').replace('_', ' ')}, not a class")
     if "partial" in _modifiers(declaration):
-        return Refusal(label, "a partial class, whose other parts may read the field")
+        if not generator_partial(declaration):
+            return Refusal(label, "a partial class, whose other parts may read the field")
+        other = _other_part(declaration, class_name, path, repo_dir)
+        if other is not None:
+            return Refusal(label, other)
     if any(c.type == "type_parameter_list" for c in declaration.children):
         return Refusal(label, "a generic type")
     if _primary(declaration) is not None:
@@ -2763,14 +2975,29 @@ def plan_classic(
         and not any(c.type in ("constructor_initializer", "attribute_list") for c in constructor.children)
         and _modifiers(constructor) == {"public"}
     )
+    # The body's statements that only store or null-check the parameter go
+    # whole, with every use of it inside them.
+    claimed: list[Node] = []
+    guarded = False
+    if body is not None and body.type == "block":
+        for statement in body.named_children:
+            if _null_check(statement, param_name):
+                guarded = True
+                claimed.append(statement)
+                start, end = declaration_span(statement, data)
+                sites.append(Site(path, start, end, "statement"))
+            elif field_name is None and (stored := _assignment(statement, param_name)) is not None:
+                field_name = stored
+                guarded = guarded or "??" in _text(statement)
+                claimed.append(statement)
+                start, end = declaration_span(statement, data)
+                sites.append(Site(path, start, end, "statement"))
+        if field_name is None and claimed:
+            return Refusal(label, "the parameter is null-checked but not stored in one field")
     for use in uses:
-        statement = use.parent.parent if use.parent is not None else None
-        stored = _assignment(statement, param_name) if statement is not None and field_name is None else None
-        if body is not None and body.type == "block" and statement is not None and statement.parent == body and stored:
-            field_name = stored
-            start, end = declaration_span(statement, data)
-            sites.append(Site(path, start, end, "statement"))
+        if any(s.start_byte <= use.start_byte < s.end_byte for s in claimed):
             continue
+        stored = None
         if (
             whole
             and stored is None
@@ -2849,6 +3076,23 @@ def plan_classic(
     )
     if reason is not None:
         return Refusal(label, reason)
+    if guarded:
+        # The null check goes with the parameter: a caller that passes null,
+        # a test asserting the throw, would stop throwing.
+        for caller in callers:
+            if caller.form != "argument":
+                continue
+            try:
+                spelled = Path(caller.path).read_bytes()[caller.start : caller.end].decode("utf-8", "replace")
+            except OSError:
+                return Refusal(label, f"{caller.path} could not be read")
+            value = re.sub(rf"^\s*{re.escape(param_name)}\s*:", "", spelled).strip()
+            if not _NON_NULL_ARGUMENT.fullmatch(value):
+                return Refusal(
+                    label,
+                    f"{caller.path}: `{' '.join(value.split())}` is not provably non-null, and the removed "
+                    "null check may be what a caller relies on",
+                )
     # The declaring file's own sites were measured without its byte-order
     # mark; `_references` already adds it for the callers.
     offset = 3 if source.startswith("﻿") else 0

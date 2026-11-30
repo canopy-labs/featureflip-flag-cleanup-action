@@ -1309,6 +1309,82 @@ _PYTHON_NOQA = "  # noqa: F401"
 _PYTHON_HAS_NOQA = re.compile(r"#\s*noqa", re.IGNORECASE)
 
 
+#: What a stranded Python local that is kept running is marked with: F841
+#: is the code ruff and flake8 share for a local assigned and never used.
+_PYTHON_LOCAL_NOQA = "  # noqa: F841"
+
+#: The nodes a marked local's value may be made of: names, attribute reads,
+#: `and`/`or`/`not`, comparisons and parentheses, over plain literals at the
+#: leaves (a string without an interpolation is `string` + `string_start`/
+#: `string_content`/`string_end`).
+_PYTHON_MARKABLE_VALUES = frozenset({
+    "identifier", "attribute", "boolean_operator", "not_operator", "comparison_operator",
+    "parenthesized_expression", "true", "false", "none", "integer", "float",
+    "string", "string_start", "string_content", "string_end", "escape_sequence",
+})
+
+
+def _python_marked_local(source: str, candidate: Candidate) -> Candidate | None:
+    """``candidate`` as a mark of its statement with ``# noqa: F841``, or
+    ``None`` when it is not one this pass marks.
+
+    A stranded local this pass keeps (its value is not a literal) still fails
+    ruff's default rules. Deleting it is not sound when the value reads an
+    attribute: that can run a property or ``__getattr__`` (Django's lazy
+    ``settings`` configures itself on first read, and raises when it cannot),
+    and a name read can raise ``NameError``. So the statement keeps every byte
+    and its line says the local is unused on purpose, as a stranded import's
+    does.
+
+    Only a value made of names, attribute reads, ``and``/``or``/``not``,
+    comparisons and parentheses over plain literals (``settings.DEVELOPMENT
+    or settings.TESTING``, ``source is sources.SCOTUS``), reading at least
+    one name, on one line it has to
+    itself, that can end in a comment and holds no noqa yet. A call, subscript, operator, comparison,
+    f-string or conditional is left for the reviewer, as before.
+    """
+    if candidate.initializer is None:
+        return None
+    root = _parse(source, "python")
+    data = source.encode("utf-8")
+    value = root.descendant_for_byte_range(*candidate.initializer)
+    while value is not None and (value.start_byte, value.end_byte) != candidate.initializer:
+        value = value.parent
+    if value is None:
+        return None
+    nodes = [node for node in _walk(value) if node.is_named and node.type != "comment"]
+    if any(node.type not in _PYTHON_MARKABLE_VALUES for node in nodes) or not any(
+        node.type == "identifier" for node in nodes
+    ):
+        # A literal is the deletion's to judge: one it declined (a block's
+        # only statement, a would-be docstring) is left as it was.
+        return None
+    line_start = data.rfind(b"\n", 0, candidate.start) + 1
+    line_end = data.find(b"\n", candidate.start)
+    line_end = len(data) if line_end == -1 else line_end
+    if data[line_end - 1 : line_end] == b"\r":
+        line_end -= 1
+    line = data[line_start:line_end].decode("utf-8", "replace")
+    code = data[line_start:candidate.end].decode("utf-8", "replace")
+    rest = data[candidate.end:line_end].decode("utf-8", "replace")
+    if (
+        candidate.end > line_end
+        or "\r" in line
+        or code[: candidate.start - line_start].strip()
+        or (rest.strip() and not rest.lstrip().startswith("#"))
+        or _PYTHON_HAS_NOQA.search(line)
+        or not _python_line_can_end_in_a_comment(root, line_end)
+    ):
+        return None
+    return replace(
+        candidate,
+        start=line_start,
+        end=line_end,
+        text=line,
+        replacement=line + _PYTHON_LOCAL_NOQA,
+    )
+
+
 def _python_line_can_end_in_a_comment(root: Node, line_end: int) -> bool:
     """Whether a comment appended at ``line_end`` is a comment.
 
@@ -1322,7 +1398,9 @@ def _python_line_can_end_in_a_comment(root: Node, line_end: int) -> bool:
     return not any(
         node.start_byte < line_end < node.end_byte
         for node in _walk(root)
-        if not node.child_count or node.type == "string"
+        # A comment never runs on past its line, but in a CRLF file
+        # tree-sitter's comment takes in the `\r`, which `line_end` stops before.
+        if (not node.child_count or node.type == "string") and node.type != "comment"
     )
 
 
@@ -5466,6 +5544,45 @@ def _prose_mentions(source: str, name: str, language: str) -> int:
     return sum(len(word.findall(_prose_only(text))) for text in prose)
 
 
+def _python_import_scopes(
+    before: str, current: str, candidate: Candidate, language: str
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """The spans of the one ``def`` holding a Python import, before and after
+    the fold, or ``None`` when the import is not in a ``def`` or the function
+    cannot be paired.
+
+    An import inside a function binds a LOCAL of that function: no other
+    function can read it, so the file-wide count let another function's own
+    import and use of the same name keep a stranded one unmarked. Counted over
+    the function's whole span, a nested function that closes over the name
+    and a ``global`` statement spelling it still keep it. A class body's
+    import binds an attribute any code can read through the class, so only a
+    ``def`` qualifies; anything unpaired keeps the file-wide count, which can
+    only see more uses.
+    """
+    if language != "python":
+        return None
+    statement = _shared_parse(current, language).descendant_for_byte_range(
+        candidate.start, candidate.start
+    )
+    while statement is not None and statement.type not in {
+        "import_statement", "import_from_statement"
+    }:
+        statement = statement.parent
+    if statement is None or statement.start_byte != candidate.start:
+        return None
+    scope = _enclosing_scope(statement, language)
+    if scope is None or scope.type != "function_definition":
+        return None
+    key = _python_scope_key(scope)
+    if key is None:
+        return None
+    matches = _scopes_named(before, language, "function_definition").get(key, [])
+    if len(matches) != 1:
+        return None
+    return (matches[0].start_byte, matches[0].end_byte), (scope.start_byte, scope.end_byte)
+
+
 def _import_references(
     source: str,
     candidate: Candidate,
@@ -5843,7 +5960,19 @@ def remove_stranded_bindings(
                 and _declared_at_top_level(current, candidate, language)
             ):
                 continue
-            if candidate.kind == "import":
+            if candidate.kind == "import" and (
+                spans := _python_import_scopes(before, current, candidate, language)
+            ) is not None:
+                before_span, current_span = spans
+                before_count = sum(
+                    _references_in_scope(before, name, language, *before_span)
+                    for name in candidate.names or (candidate.name,)
+                )
+                current_count = sum(
+                    _references_in_scope(current, name, language, *current_span)
+                    for name in candidate.names or (candidate.name,)
+                )
+            elif candidate.kind == "import":
                 before_count = _import_references(
                     before, candidate, language, blind, prose_blind
                 )
@@ -5915,6 +6044,11 @@ def remove_stranded_bindings(
             ):
                 candidate = replace(candidate, replacement=MODULE_MARKER)
             updated = _apply(current, candidate, language)
+            if updated is None and language == "python" and candidate.kind == "variable":
+                marked = _python_marked_local(current, candidate)
+                if marked is not None:
+                    candidate = marked
+                    updated = _apply(current, candidate, language)
             if updated is None or updated == current:
                 continue
             kept = _kept_require(current, candidate, language)

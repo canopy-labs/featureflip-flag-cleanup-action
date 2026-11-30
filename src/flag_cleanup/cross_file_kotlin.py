@@ -30,8 +30,11 @@ A mention in another file is proven only when that file can mean nothing else:
 * ``Owner.NAME`` (or ``Owner.Companion.NAME``) -- ``Owner`` is bound once, by ``import <package>.Owner`` or
   by the reader being in the declaring package with no import of that simple
   name, and nothing else in the reader binds ``Owner`` (a class, object,
-  typealias, property, parameter, ...). No star import of another package may
-  be present, and no supertype the repository declares for a type in the
+  typealias, property, parameter, ...). Reached through the package, no star
+  import of another package may be present; imported by name, which outranks
+  any star import, no star import may name a package or class through which
+  the repository could supply ``Owner`` (see :func:`_star_may_supply`). No
+  supertype the repository declares for a type in the
   reader may have a member or nested type of that name;
 * ``NAME`` or an alias of it -- bound exactly once, by
   ``import <package>.Owner.NAME``, ``import <package>.Owner.Companion.NAME`` or
@@ -89,12 +92,13 @@ supertype, or a library receiver of a lambda) is not inspected.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import jvm_matchers, key_const, key_const_visibility, kotlin_sentinel
+from flag_cleanup import jvm_entry_accessors, jvm_matchers, key_const, key_const_visibility, kotlin_sentinel
 
 #: The callees the pre-pass marks, the same object. OpenFeature's
 #: `getBooleanValue` is a read here in EVERY file, on purpose: its per-file
@@ -404,11 +408,12 @@ def _enum_entries(
                 refused.append(xk.refusal(path, entry_node, xk.UNSUPPORTED_FORM, source, entry))
                 continue
             arguments = next(c for c in entry_node.named_children if c.type == "value_arguments")
-            spellings = {
-                properties[i]
+            holding_at = [
+                i
                 for i, argument in enumerate(_parts(arguments))
                 if i in properties and _plain_value(argument) == flag_key
-            }
+            ]
+            spellings = {properties[i] for i in holding_at}
             named = any(len(_parts(a)) != 1 for a in _parts(arguments) if a.type == "value_argument")
             has_body = any(c.type == "class_body" for c in entry_node.named_children)
             if root.has_error or named or has_body or not spellings or "`" in name:
@@ -416,7 +421,13 @@ def _enum_entries(
                 continue
             found.append(
                 xk.KeyDeclaration(
-                    path, name, owner, package, kind=xk.ENUM_ENTRY, accessors=frozenset(spellings)
+                    path,
+                    name,
+                    owner,
+                    package,
+                    kind=xk.ENUM_ENTRY,
+                    accessors=frozenset(spellings),
+                    whole_key=any(i == 0 or properties[i] in xk.WHOLE_KEY_PROPERTIES for i in holding_at),
                 )
             )
     return found, refused
@@ -585,29 +596,34 @@ def _equality_matcher(value: Node) -> Node | None:
 
 def _is_read(value: Node, accessors: frozenset[str]) -> bool:
     """``value`` is the whole first argument of a call the pre-pass marks."""
+    return _read_callee(value) in (_READ_CALLEES | accessors)
+
+
+def _read_callee(value: Node) -> str | None:
+    """The callee's name when ``value`` is the whole, unlabelled first argument of a call."""
     value = _equality_matcher(value) or value
     argument = value.parent
     if argument is None or argument.type != "value_argument":
-        return False
+        return None
     if [c.id for c in argument.named_children] != [value.id]:
-        return False  # a named argument, or a spread
+        return None  # a named argument, or a spread
     arguments = argument.parent
     if arguments is None or arguments.type != "value_arguments":
-        return False
+        return None
     if not arguments.named_children or arguments.named_children[0].id != argument.id:
-        return False
+        return None
     call = arguments.parent
     if call is None or call.type != "call_expression" or not call.named_children:
-        return False
+        return None
     first_arguments = next(
         (c for c in call.named_children if c.type == "value_arguments"), None
     )
     if first_arguments is None or first_arguments.id != arguments.id:
-        return False
+        return None
     callee = call.named_children[0]
     if kotlin_sentinel._is_optional_call(callee):
-        return False
-    return kotlin_sentinel._method_name(callee) in (_READ_CALLEES | accessors)
+        return None
+    return kotlin_sentinel._method_name(callee)
 
 
 def _labelled(value: Node) -> bool:
@@ -625,11 +641,25 @@ def _operator(navigation: Node) -> str:
 
 
 def _entry_read(
-    head: Node, decl: xk.KeyDeclaration, accessors: frozenset[str]
+    head: Node,
+    decl: xk.KeyDeclaration,
+    accessors: frozenset[str],
+    takes_entry: Callable[[str], bool] | None = None,
 ) -> tuple[bool, str]:
-    """Whether ``head.<property>`` is a proven accessor read used as a read's key."""
+    """Whether ``head.<property>`` is a proven accessor read used as a read's key.
+
+    Or ``head`` itself, the entry passed whole to a configured accessor (never
+    an SDK call, which takes the key), when the entry's key can be read that
+    way (:attr:`~flag_cleanup.cross_file_keys.KeyDeclaration.whole_key`) and
+    ``takes_entry`` proves the accessor takes the enum. The accessor spelling
+    is then ``""``.
+    """
     outer = head.parent
     if outer is None or outer.type != "navigation_expression":
+        if decl.whole_key and takes_entry is not None and not _labelled(head):
+            callee = _read_callee(head)
+            if callee is not None and callee in accessors and takes_entry(callee):
+                return True, ""
         return False, ""
     named = _parts(outer)
     if len(named) != 2 or named[0].id != head.id or named[1].type != "identifier":
@@ -1071,6 +1101,42 @@ class _ReceiverNames:
 _refusal = xk.refusal
 
 
+def _star_may_supply(target: str, name: str, repo_dir: str) -> bool:
+    """Whether ``import <target>.*`` may bring a repository declaration ``name`` in.
+
+    Asked only when ``name`` is also imported by name, which outranks a star
+    import of a type of that name. A star import is still refused when the
+    repository could supply something called ``name`` through it: a type of
+    that package or nested in a class ``target`` names (Kotlin, or a Java
+    class's member type or static field), or a top-level property or typealias
+    of that name in ANY package, since a value may stand for an object and
+    which of the two Kotlin picks across import levels is not settled here.
+    A file neither index saw whole that may spell ``name`` refuses too. A
+    library package is not inspected: what it could hold under ``name`` is the
+    same residue the implicit ``kotlin.*`` and ``java.lang.*`` star imports
+    already carry for every file.
+    """
+    from flag_cleanup import cross_file_java
+
+    kotlin = _kotlin_index(repo_dir)
+    java = cross_file_java._type_index(repo_dir)
+    if (
+        kotlin.may_declare_name(name)
+        or java.spelled_where_unparsed(name)
+        or name in kotlin.values
+        or name in kotlin.aliases
+    ):
+        return True
+    holder = target.rsplit(".", 1)[-1]
+    if any(i.top_level and i.package == target for i in kotlin.by_name.get(name, ())):
+        return True
+    if any(name in i.names for i in kotlin.by_name.get(holder, ())):
+        return True
+    if any(i.top_level and i.package == target for i in java.by_name.get(name, ())):
+        return True
+    return any(name in i.fields or name in i.member_types for i in java.by_name.get(holder, ()))
+
+
 def _member_target(decl: xk.KeyDeclaration) -> str:
     """What a member import of ``decl`` names.
 
@@ -1155,6 +1221,11 @@ def references(
         foreign_star = any(imp.star and imp.target != decl.module for imp in imports)
         is_entry = decl.kind == xk.ENUM_ENTRY
 
+        def takes_entry(accessor: str, decl: xk.KeyDeclaration = decl) -> bool:
+            return jvm_entry_accessors.takes_entry(
+                repo_dir, accessor, decl.owner or "", decl.module, decl.accessors, True
+            )
+
         owner_ok = False
         if decl.owner is not None:
             owner_imports = [imp.target for imp in by_local.get(decl.owner, [])]
@@ -1164,11 +1235,25 @@ def references(
                 imp.target == _owner_target(decl) and imp.local != decl.owner
                 for imp in imports
             )
+            explicit = owner_imports == [_owner_target(decl)]
+            # An explicit import outranks every star import, so a star import
+            # can only compete with an owner reached through its package. With
+            # the owner imported by name, the star imports are asked only
+            # whether the repository could supply that name through them.
+            star_competes = (
+                any(
+                    _star_may_supply(imp.target, decl.owner, repo_dir)
+                    for imp in imports
+                    if imp.star and imp.target != decl.module
+                )
+                if explicit
+                else foreign_star
+            )
             owner_ok = (
-                owner_imports == [_owner_target(decl)]
+                explicit
                 or (not owner_imports and not renamed and package == decl.module)
             ) and not (
-                foreign_star
+                star_competes
                 or decl.owner in inherited
                 or inherits_unknown
                 or any(
@@ -1301,7 +1386,7 @@ def references(
                         continue  # `x.Alias`: a member of something else
                     left = parts[0]
                     operator = _operator(parent)
-                    read, accessor = _entry_read(parent, decl, accessors)
+                    read, accessor = _entry_read(parent, decl, accessors, takes_entry)
                     if (
                         left.type == "identifier"
                         and _text(left) != decl.owner
@@ -1335,7 +1420,7 @@ def references(
                         reason = xk.REBOUND if _is_binding(node) else xk.IMPORT_UNRESOLVED
                         refused.append(_refusal(path, node, reason, source, entry))
                     continue
-                read, accessor = _entry_read(node, decl, accessors)
+                read, accessor = _entry_read(node, decl, accessors, takes_entry)
                 if (
                     _is_binding(node)
                     or name in rebound

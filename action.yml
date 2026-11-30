@@ -212,9 +212,11 @@ inputs:
       run fails immediately (exit 2) otherwise, because these are substituted
       into the rewrite rules. Names are matched by callee name only — a wrapper
       whose flag key is not a literal at the call site still cannot be matched.
-      A Python accessor whose key is not its first argument is named with the
-      key's index, counting from 0: `flag_is_active[1]` matches
-      `flag_is_active(request, "my-flag")` and no other slot. In TypeScript and
+      A Python, Go, TypeScript or JavaScript accessor whose key is not its
+      first argument is named with the key's index, counting from 0:
+      `flag_is_active[1]` matches `flag_is_active(request, "my-flag")` and no
+      other slot, and `GetFlagEnabled[2]` matches
+      `GetFlagEnabled(ctx, store, "my-flag")`. In TypeScript and
       JavaScript, a key that is a property of an object argument is named with
       the property: `getFlag{key}` matches `await getFlag({ key: "my-flag", … })`.
       A JSX gate component is named with its key prop, `FlagGate[flag]`: on a
@@ -290,6 +292,20 @@ inputs:
       member read or a literal. A call it cannot prove is left in place and
       keeps the key constant. Names are plain function names, held to the same
       rules as `accessors`. Empty (the default) changes nothing.
+    required: false
+    default: ''
+  trusted-accessors:
+    description: >-
+      Python only, for now. Comma-separated qualified names of accessors you
+      declare return the flag's value for the key they are handed, such as
+      `myapp.features.has` for a `has = manager.has` this tool cannot read
+      through. Each must end in a name listed in `accessors`. A call that
+      resolves through the file's imports to exactly one of these names
+      (`from myapp import features` then `features.has("key", org)`) is
+      folded without judging the accessor's body; every other check still
+      runs. On your word, not a proof: if the accessor can return anything
+      but the flag's value, the removal is wrong. Empty (the default)
+      changes nothing.
     required: false
     default: ''
   key-aliases:
@@ -491,6 +507,7 @@ runs:
     FEATUREFLIP_SIDE_EFFECT_FREE_MODULES: ${{ inputs.side-effect-free-modules }}
     FEATUREFLIP_SIDE_EFFECT_FREE_CALLS: ${{ inputs.side-effect-free-calls }}
     FEATUREFLIP_TEST_SETTERS: ${{ inputs.test-setters }}
+    FEATUREFLIP_TRUSTED_ACCESSORS: ${{ inputs.trusted-accessors }}
     FEATUREFLIP_KEY_ALIASES: ${{ inputs.key-aliases }}
     FEATUREFLIP_FLAG_MAPS: ${{ inputs.flag-maps }}
     FEATUREFLIP_WORKSPACE_PACKAGES: ${{ inputs.workspace-packages }}

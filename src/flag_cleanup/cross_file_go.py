@@ -48,7 +48,7 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import go_handles, go_module, go_scope, go_setters, key_const, source_index, syntax
+from flag_cleanup import go_handles, go_module, go_scope, go_setters, key_const, rule_synthesis, source_index, syntax
 from flag_cleanup.unused import go_import_name
 
 #: The SDK reads ``go_const.toml`` folds; the run's accessors are added per call.
@@ -214,18 +214,22 @@ def _read_call(node: Node, accessors: frozenset[str]) -> Node | None:
     """The call ``node`` is the key of, when its callee is one the reader
     rules fold: ``node`` the FIRST argument of a ``BoolVariation`` or the
     SECOND of an OpenFeature ``Boolean``, or either of an accessor, written
-    ``f(...)`` or ``x.f(...)``. A comment or parentheses around the key, or
-    any other position, is not one."""
+    ``f(...)`` or ``x.f(...)``, or the argument at the index an accessor names
+    (``GetFlagEnabled[2]``) in a call holding no comment. A comment or
+    parentheses around the key, or any other position, is not one."""
     arguments = node.parent
     if arguments is None or arguments.type != "argument_list":
         return None
     named = arguments.named_children
-    if named and named[0].id == node.id:
+    index = next((i for i, c in enumerate(named) if c.id == node.id), None)
+    if index == 0:
         callees = _READ_CALLEES
-    elif len(named) > 1 and named[1].id == node.id:
+    elif index == 1:
         callees = _SECOND_ARGUMENT_CALLEES
-    else:
+    elif index is None:
         return None
+    else:
+        callees = frozenset()
     call = arguments.parent
     if call is None or call.type != "call_expression" or call.child_by_field_name("type_arguments") is not None:
         return None
@@ -235,6 +239,10 @@ def _read_call(node: Node, accessors: frozenset[str]) -> Node | None:
     if function is None or function.type not in ("identifier", "field_identifier"):
         return None
     name = _text(function)
+    if rule_synthesis.positions_of(accessors).get(name) == index:
+        return None if any(n.type == "comment" for n in syntax._walk(call)) else call
+    if index > 1:
+        return None
     return call if name in callees or name in accessors else None
 
 

@@ -954,7 +954,10 @@ def cross_file_key_rules(
                 f"enum-{'qualified' if owner is not None else 'bare'}"
                 f"-{'call' if accessor.endswith('()') else 'field'}"
             )
-            chosen = enum_blocks.get(shape)
+            # A template's blocks for this one accessor come first: C#'s generic
+            # call blocks are `nameof(Owner.Member)`, its `ToString()` is a
+            # method on the member (`# xconst: enum-qualified-call-tostring`).
+            chosen = enum_blocks.get(f"{shape}-{accessor.removesuffix('()').lower()}") or enum_blocks.get(shape)
             if not chosen:
                 raise SynthesisError(
                     f"a read through an enum accessor needs a `# xconst: {shape}` block"

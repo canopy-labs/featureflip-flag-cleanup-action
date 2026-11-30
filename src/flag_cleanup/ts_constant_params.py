@@ -37,7 +37,9 @@ produced before this pass existed.
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from tree_sitter import Node
@@ -855,23 +857,32 @@ def _literal_or_none(node: Node | None, data: bytes) -> tuple[str | None, bool] 
     return text, node.type == "regex"
 
 
-def _alias_keys(root: Node, data: bytes) -> list[tuple[str | None, bool]]:
+def _alias_keys(
+    root: Node, data: bytes, skip: Callable[[Node], bool] | None = None
+) -> list[tuple[str | None, bool]]:
     """Each pattern a config uses to redirect a module: the keys of
     ``moduleNameMapper`` (regular expressions), the keys of an ``alias`` object
     and the ``find`` of an alias entry (a plain name, or a regular expression
     when written as a regex literal). ``(text, is_regex)``; ``(None, True)``
-    stands for one this pass cannot read, which counts as a redirect."""
+    stands for one this pass cannot read, which counts as a redirect. An
+    entry ``skip`` holds is left out."""
     found: list[tuple[str | None, bool]] = []
+    skipped = skip or (lambda _node: False)
 
     def take(node: Node | None, regex: bool) -> None:
+        if node is not None and skipped(node):
+            return
         read = _literal_or_none(node, data)
         found.append((read[0], regex or read[1]) if read is not None else (None, True))
 
     def keys(obj: Node | None, regex: bool) -> None:
         if obj is None or obj.type != "object":
-            found.append((None, True))
+            if obj is None or not skipped(obj):
+                found.append((None, True))
             return
         for member in obj.named_children:
+            if skipped(member):
+                continue
             if member.type == "pair":
                 key = member.child_by_field_name("key")
                 if key is None:
@@ -902,7 +913,7 @@ def _alias_keys(root: Node, data: bytes) -> list[tuple[str | None, bool]]:
         elif name == "alias":
             if value.type == "array":
                 for entry in value.named_children:
-                    if entry.type == "comment":
+                    if entry.type == "comment" or skipped(entry):
                         continue
                     if entry.type != "object":
                         found.append((None, True))
@@ -959,6 +970,26 @@ def _redirects(patterns: list[tuple[str | None, bool]], package: str) -> bool:
     return False
 
 
+_OVERRIDE_REFERENCE = re.compile(r"\$(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*")
+
+
+def _plain_spec(value: str, manifest: object) -> bool:
+    """A registry version, or npm's ``"$name"`` override reference to one: the
+    spec the manifest's own dependency on ``name`` declares, which must then be
+    a plain version itself (not ``file:``, ``link:``, ``workspace:``, a path…)."""
+    if _PLAIN_VERSION.fullmatch(value):
+        return True
+    if not _OVERRIDE_REFERENCE.fullmatch(value) or not isinstance(manifest, dict):
+        return False
+    name = value[1:]
+    for field in _DEPENDENCY_FIELDS:
+        section = manifest.get(field)
+        if isinstance(section, dict) and name in section:
+            spec = section[name]
+            return isinstance(spec, str) and bool(_PLAIN_VERSION.fullmatch(spec))
+    return False
+
+
 def _vendored(text: str, package: str) -> bool:
     """Whether a ``package.json`` points ``package`` somewhere but the registry
     (a path, ``file:``, ``link:``, ``workspace:``, ``npm:``, a git URL) or
@@ -972,7 +1003,7 @@ def _vendored(text: str, package: str) -> bool:
         node = stack.pop()
         if isinstance(node, dict):
             for key, value in node.items():
-                if key.endswith(package) and isinstance(value, str) and not _PLAIN_VERSION.fullmatch(value):
+                if key.endswith(package) and isinstance(value, str) and not _plain_spec(value, manifest):
                     return True
                 if key == "patchedDependencies" and isinstance(value, dict) and any(package in k for k in value):
                     return True
@@ -982,7 +1013,15 @@ def _vendored(text: str, package: str) -> bool:
     return False
 
 
-def _aliased_package(resolver, package: str) -> bool:
+#: Config helpers a runner or bundler package exports that build a config
+#: object and resolve no module: a config loading only these redirects nothing.
+_CONFIG_HELPERS = frozenset({"defineConfig", "defineProject", "defineWorkspace", "mergeConfig", "configDefaults"})
+#: The packages whose config helpers those are. Another package's helper of
+#: the same name may build a config that carries its own plugins.
+_RUNNER_PACKAGES = frozenset({"vitest", "vite"})
+
+
+def _aliased_package(resolver, package: str, precise: bool = False) -> bool:
     """Whether the checkout can replace ``package`` by another module without
     a mock call: a ``moduleNameMapper`` or bundler alias (or a Babel
     ``module-resolver`` alias) in configuration, a ``tsconfig`` path, a
@@ -996,19 +1035,194 @@ def _aliased_package(resolver, package: str) -> bool:
     ``^@featureflip/(.*)$`` never spells the full name. A configuration file
     that is not named like a config and is loaded by ``--config``, and
     ``.storybook/main.*``, are not read.
+
+    ``precise`` asks the question for a test runner's resolution, whose
+    caller applies the alias entries of EVERY runner config of the checkout
+    as loads of their targets (``ts_driven_clients.every_alias``): a string
+    that is the key or the target of such an entry (``"@acme/browser":
+    resolve(__dirname, "../browser/src")`` in another project's
+    ``vite.config.ts``) is left to it and does not count here. Every config
+    of the checkout is still read (a runner applies its aliases to its whole
+    module graph, and a config may sit anywhere: ``config/jest.config.js``, a
+    base config another one merges), but only a script NAMED like a config
+    is one: its name, lowercased, has ``config`` or ``workspace`` as a
+    segment between dots, dashes or underscores (``vite.config.ts``,
+    ``vite.config.base.ts``, ``jest-config.js``, ``config.ts``), or it is a
+    ``.babelrc*`` or ``babel.config.*``; never a ``.tsx`` or ``.jsx`` file (a
+    component named ``…Config.tsx``), nor a module like
+    ``flagConfigApi.ts`` that product code imports. A script whose name
+    merely contains ``config`` counts unless product code (a module whose
+    name holds neither ``config`` nor ``workspace``, and no test file) loads
+    it by a static load (``ts_driven_clients.product_imported``) and no
+    strict config, nor any file a config's loads reach, spells its file stem
+    as a word (:func:`_named_by_configs`): a helper configs load, by whatever
+    loader (``tsImport``, ``jiti``, ``bundleRequire``), is read. Every script a config loads, directly or
+    through modules of any name (``vite.config.ts`` → ``./build`` →
+    ``./build/sharedViteConfig.ts``; :func:`_config_loaded`), counts too, and
+    when such a config makes a load this cannot follow (a computed one, one
+    naming no file) every package counts as aliased. A config module whose name holds no ``config``
+    (``aliases.ts``), whether loaded by ``--config`` or imported by a config,
+    is not read (the documented gap above). A string counts only when it BEGINS with the package's name (after an
+    optional ``^``): ``"react"``, ``"react/jsx-runtime"``, ``"^react$"``,
+    not ``"react-dom"``, ``"docs/sdks/react"`` or
+    ``"react-hooks/rules-of-hooks"``. A template string or regex literal
+    holding the name still counts. A string that is the specifier of a load
+    taking only config helpers or types (``import { defineConfig } from
+    "vitest/config"`` redirects nothing; a plugin import still counts),
+    or that sits under ``dedupe``, ``external`` or ``manualChunks`` (which
+    name packages without redirecting them) does not. Every other caller
+    gets the wider question: any string holding the name counts.
     """
     from flag_cleanup.ts_default_arguments import _grammar
     from flag_cleanup.ts_tests import is_test_file
 
     cached = resolver.__dict__.setdefault("_aliased_packages", {})
-    if package in cached:
-        return cached[package]
+    asked = (package, precise)
+    if asked in cached:
+        return cached[asked]
     needle = package.lstrip("@")
+    parts = package.split("/")
+    name = "/".join(parts[:2]) if package.startswith("@") else parts[0]
+    begins = re.compile(r"^\^?" + re.escape(name) + r"(?![A-Za-z0-9_\-])")
 
-    def spells(root: Node, data: bytes) -> bool:
+    loaded: frozenset[Path] = frozenset()
+    unfollowed = False
+    if precise and resolver.repo_dir is not None:
+        loaded, unfollowed = _config_loaded(resolver)
+
+    product: frozenset[Path] = frozenset()
+    if precise and resolver.repo_dir is not None:
+        from flag_cleanup import ts_driven_clients
+
+        product = ts_driven_clients.product_imported(resolver.repo_dir)
+
+    def in_scope(path: Path, kind: str) -> bool:
+        if not precise or kind != "code":
+            return True
+        if _LINT_CONFIG.match(path.name.lower()):
+            # A linter's or formatter's config resolves no module of the code
+            # it checks: its plugins lint, they never redirect a load.
+            return False
+        resolved = path.resolve()
+        if resolved in loaded:
+            return True
+        if path.suffix in (".tsx", ".jsx"):
+            return False
+        if _named_like_config(path.name):
+            return True
+        # Named with `config` in it, and no product module loads it, or a
+        # config names it: a helper a config loads by any loader (`tsImport`,
+        # `jiti`) that a test or a product module also imports.
+        return "config" in path.name.lower() and (resolved not in product or _named_by_configs(resolver, path))
+
+    applied: dict[str, tuple[str, list[tuple[int, int]]]] = {}
+    if precise and resolver.repo_dir is not None:
+        if "_applied_spans" not in resolver.__dict__:
+            from flag_cleanup import ts_driven_clients
+
+            resolver.__dict__["_applied_spans"] = ts_driven_clients.applied_spans(resolver.repo_dir)
+        applied = resolver.__dict__["_applied_spans"]
+
+    def skipper(path: Path, text: str) -> Callable[[Node], bool] | None:
+        """Whether a node lies in an alias entry the caller applies itself."""
+        kept = applied.get(str(path.resolve()))
+        if kept is None or kept[0] != text:
+            return None  # not a runner config the caller read, or not the same text
+        spans = kept[1]
+        return lambda node: any(start <= node.start_byte and node.end_byte <= end for start, end in spans)
+
+    def a_load(node: Node, data: bytes) -> bool:
+        """Whether ``node`` is the specifier of a load that takes only types,
+        or only config helpers (:data:`_CONFIG_HELPERS`) of the runner itself
+        (:data:`_RUNNER_PACKAGES`): ``import { defineConfig } from
+        "vitest/config"`` resolves nothing. Any other
+        load still counts, a package's own plugin above all (``import ui
+        from "acme-ui/vite"``), which may send its subpaths anywhere."""
+        def text(n: Node) -> str:
+            return data[n.start_byte : n.end_byte].decode("utf-8", "replace")
+
+        def helpers(names: list[Node]) -> bool:
+            return runner and bool(names) and all(text(n) in _CONFIG_HELPERS for n in names)
+
+        parent = node.parent
+        if parent is None or node.type != "string":
+            return False
+        spec = text(node)[1:-1]
+        # Only the runner's own helpers: a framework's `defineConfig`
+        # (`@solidjs/start/config`) returns a config with its plugins in it.
+        runner = spec.split("/")[0] in _RUNNER_PACKAGES
+        if parent.type in ("import_statement", "export_statement"):
+            if parent.child_by_field_name("source") != node:
+                return False
+            if parent.type == "import_statement" and any(c.type == "type" for c in parent.children):
+                return True
+            clause = next((c for c in parent.named_children if c.type in ("import_clause", "export_clause")), None)
+            if clause is None:
+                return False
+            if clause.type == "export_clause":
+                specifiers = clause
+            elif [c.type for c in clause.named_children] == ["named_imports"]:
+                specifiers = clause.named_children[0]
+            else:
+                return False  # a default or namespace import: anything may be called
+            names = [
+                c.child_by_field_name("name") for c in specifiers.named_children
+                if c.type in ("import_specifier", "export_specifier")
+            ]
+            if len(names) != len([c for c in specifiers.named_children if c.type != "comment"]) or None in names:
+                return False
+            return helpers(names)
+        if parent.type == "arguments" and parent.named_children[:1] == [node]:
+            call = parent.parent
+            callee = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+            if callee is None or not (callee.type == "import" or text(callee) == "require"):
+                return False
+            holder = call.parent
+            if holder is not None and holder.type == "await_expression":
+                holder = holder.parent
+            if holder is not None and holder.type == "member_expression":
+                prop = holder.child_by_field_name("property")
+                return runner and prop is not None and text(prop) in _CONFIG_HELPERS
+            if holder is not None and holder.type == "variable_declarator":
+                pattern = holder.child_by_field_name("name")
+                if pattern is None or pattern.type != "object_pattern":
+                    return False
+                keys: list[Node] = []
+                for c in pattern.named_children:
+                    if c.type == "shorthand_property_identifier_pattern":
+                        keys.append(c)
+                    elif c.type == "pair_pattern" and c.child_by_field_name("key") is not None:
+                        keys.append(c.child_by_field_name("key"))
+                    elif c.type != "comment":
+                        return False
+                return helpers(keys)
+            return False
+        return False
+
+    def under_listing(node: Node, data: bytes) -> bool:
+        current = node.parent
+        while current is not None:
+            if current.type in ("pair", "method_definition"):
+                name = current.child_by_field_name("key" if current.type == "pair" else "name")
+                if name is not None and data[name.start_byte : name.end_byte].decode("utf-8", "replace").strip("\"'") in (
+                    "dedupe", "external", "manualChunks"
+                ):
+                    return True
+            current = current.parent
+        return False
+
+    def spells(root: Node, data: bytes, skip: Callable[[Node], bool] | None = None) -> bool:
         for node in _walk(root):
             if node.type in ("string", "template_string", "regex"):
-                if needle in data[node.start_byte : node.end_byte].decode("utf-8", "replace").replace("\\", ""):
+                if skip is not None and skip(node):
+                    continue
+                text = data[node.start_byte : node.end_byte].decode("utf-8", "replace").replace("\\", "")
+                if not precise:
+                    if needle in text:
+                        return True
+                elif (begins.search(text[1:-1]) if node.type == "string" else name.lstrip("@") in text) and not (
+                    a_load(node, data) or under_listing(node, data)
+                ):
                     return True
         return False
 
@@ -1031,16 +1245,19 @@ def _aliased_package(resolver, package: str) -> bool:
     aliased = False
     if resolver.repo_dir is not None:
         patched, candidates = _alias_candidates(resolver)
-        aliased = patched
+        # A config loading what this cannot follow may load an alias of anything.
+        aliased = patched or unfollowed
         parsed: dict[Path, tuple[str, Node | None, bytes]] = resolver.__dict__.setdefault("_alias_parsed", {})
         for path, kind, text in [] if aliased else candidates:
+            if not in_scope(path, kind):
+                continue
             if kind == "jest" and _vendored(text, package):
                 aliased = True
                 break
             lowered = text.lower()
             if "featureflip" not in lowered and not (
                 kind != "paths" and any(w in text for w in ("moduleNameMapper", "alias", "find"))
-            ):
+            ) and not (precise and name.lstrip("@").lower() in lowered.replace("\\", "")):
                 continue
             if path not in parsed:
                 json_like = path.suffix == ".json" or path.suffix == ""
@@ -1056,14 +1273,73 @@ def _aliased_package(resolver, package: str) -> bool:
             if tree.has_error:
                 aliased = True  # cannot read it, and it names the package
             elif kind in ("code", "all"):
-                aliased = spells(tree, body) or _redirects(_alias_keys(tree, body), package)
+                skip = skipper(path, text) if precise else None
+                aliased = spells(tree, body, skip) or _redirects(_alias_keys(tree, body, skip), package)
             else:
                 aliased = below(tree, body, kind)
             if aliased:
                 break
-    cached[package] = aliased
+    cached[asked] = aliased
     return aliased
 
+
+
+#: Configs of linters and formatters (ESLint, Prettier, Stylelint, commitlint,
+#: lint-staged): read in precise mode as no redirect of any package.
+_LINT_CONFIG = re.compile(
+    r"(?:eslint\.config|\.eslintrc|prettier\.config|\.prettierrc|stylelint\.config|\.stylelintrc"
+    r"|commitlint\.config|\.commitlintrc|lint-staged\.config|\.lintstagedrc)(?:\.[a-z]+)*$"
+)
+
+
+#: ``config`` or ``workspace`` as a segment of a lowercased file name.
+_CONFIG_SEGMENT = re.compile(r"(?:^|[._-])(?:config|workspace)(?:[._-]|$)")
+
+
+def _named_like_config(name: str) -> bool:
+    """Whether a script's file name is a config's (see :func:`_aliased_package`)."""
+    lowered = name.lower()
+    return bool(_CONFIG_SEGMENT.search(lowered)) or lowered.startswith((".babelrc", "babel.config"))
+
+
+def _config_loaded(resolver) -> tuple[frozenset[Path], bool]:
+    """``(the scripts, resolved, whose lowercased name contains ``config`` and
+    that a config named like one (:func:`_named_like_config`, not a ``.tsx``
+    or ``.jsx`` file) loads, directly or through modules of any name, whether
+    some load on the way could not be followed)``: a helper a runner config
+    merges (``vite.config.ts`` → ``./build`` → ``./build/sharedViteConfig.ts``).
+    See ``ts_driven_clients.config_closure``. Kept per ``resolver``."""
+    from flag_cleanup import ts_driven_clients
+
+    kept = resolver.__dict__.get("_config_loaded")
+    if kept is not None:
+        return kept
+    _patched, candidates = _alias_candidates(resolver)
+    starts = [
+        path.resolve() for path, kind, _text in candidates
+        if kind == "code" and path.suffix not in (".tsx", ".jsx") and _named_like_config(path.name)
+    ]
+    reached, unknown = ts_driven_clients.config_closure(resolver.repo_dir, starts)
+    found = frozenset(p for p in reached if "config" in p.name.lower())
+    texts = []
+    for path in sorted(reached):
+        text = ts_driven_clients._read(str(path))
+        if text is not None:
+            texts.append(text)
+    resolver.__dict__["_config_texts"] = texts
+    kept = resolver.__dict__["_config_loaded"] = (found, unknown)
+    return kept
+
+
+def _named_by_configs(resolver, path: Path) -> bool:
+    """Whether a strict config, or a file a config's loads reach, spells
+    ``path``'s file stem as a whole word (``sharedViteConfig`` in
+    ``tsImport("./build/sharedViteConfig.ts")``): a loader no list names
+    must still name the file. Case-sensitive, as a path on most runners."""
+    _config_loaded(resolver)
+    stem = path.name.rsplit(".", 1)[0]
+    word = re.compile(r"(?<![\w$-])" + re.escape(stem) + r"(?![\w$-])")
+    return any(word.search(text) for text in resolver.__dict__.get("_config_texts", ()))
 
 
 def _alias_candidates(resolver) -> tuple[bool, list[tuple[Path, str, str]]]:
@@ -1071,7 +1347,6 @@ def _alias_candidates(resolver) -> tuple[bool, list[tuple[Path, str, str]]]:
     :func:`_aliased_package`: the checkout is walked once per ``resolver``,
     whatever package is asked about."""
     from flag_cleanup import source_index
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
 
     kept = resolver.__dict__.get("_alias_candidates")
     if kept is not None:
@@ -1083,8 +1358,26 @@ def _alias_candidates(resolver) -> tuple[bool, list[tuple[Path, str, str]]]:
         name = found.path.name.lower()
         if "config" in name or "workspace" in name or name.startswith(".babelrc"):
             listed.append((found.path, "code"))
+    # What git lists, tracked or not ignored, symlinks included (a runner
+    # reads a linked config like any other): an ignored file (a tool's cache,
+    # build output) is no config a runner reads. Outside git, the walk.
+    import subprocess
+
     root_dir = Path(source_index.checkout_root(resolver.repo_dir))
-    for found in source_files(root_dir, {".json", ".patch", ""}, _SKIP_DIRS):
+    try:
+        names = [root_dir / rel for rel in source_index._ls_files(str(root_dir), "--cached", "--others", "--exclude-standard")]
+    except (OSError, subprocess.CalledProcessError):
+        names = [root_dir]
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+
+    # A directory git names as one entry (a submodule, a nested repository,
+    # the checkout itself outside git) is walked.
+    names = [n for listed in names for n in (
+        source_files(listed, {".json", ".patch", ""}, _SKIP_DIRS) if listed.is_dir() and not listed.is_symlink() else [listed]
+    )]
+    for found in names:
+        if found.suffix not in (".json", ".patch", "") or any(p in ("node_modules", ".git") for p in found.relative_to(root_dir).parts):
+            continue
         name = found.name.lower()
         if name.endswith(".patch"):
             if name.startswith(("@featureflip+react", "@featureflip__react")):

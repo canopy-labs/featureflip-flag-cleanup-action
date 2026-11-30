@@ -47,12 +47,13 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import jvm_matchers, key_const, key_const_visibility, syntax
+from flag_cleanup import jvm_entry_accessors, jvm_matchers, key_const, key_const_visibility, syntax
 
 _READ_CALLEES = frozenset({"boolVariation"})
 _TYPE_DECLS = (
@@ -298,9 +299,14 @@ def _enum_entries(
                 continue
             args = constant.child_by_field_name("arguments")
             spellings: set[str] = set()
+            whole = False
             for position, arg in enumerate(args.named_children):
                 if _plain_string(arg) == flag_key:
-                    spellings |= positions.get(position, frozenset())
+                    held_by = positions.get(position, frozenset())
+                    spellings |= held_by
+                    whole = whole or (
+                        bool(held_by) and (position == 0 or bool(_WHOLE_KEY_SPELLINGS & held_by))
+                    )
             if (
                 root.has_error
                 or not proven
@@ -317,9 +323,18 @@ def _enum_entries(
                     package,
                     kind=xk.ENUM_ENTRY,
                     accessors=frozenset(spellings),
+                    whole_key=whole,
                 )
             )
     return found, refused
+
+
+#: Accessor spellings that make an entry's key readable whole at any position
+#: (:attr:`~flag_cleanup.cross_file_keys.KeyDeclaration.whole_key`).
+_WHOLE_KEY_SPELLINGS = frozenset(
+    {f"{p}{s}" for p in xk.WHOLE_KEY_PROPERTIES for s in ("", "()")}
+    | {f"get{p[0].upper()}{p[1:]}()" for p in xk.WHOLE_KEY_PROPERTIES}
+)
 
 
 def entry_findings(path: str, source: str, flag_key: str) -> list[xk.Refusal]:
@@ -1085,23 +1100,31 @@ def _is_library_matcher(call: Node) -> bool:
 
 
 def _read_call(arg: Node, accessors: frozenset[str]) -> bool:
+    return _read_callee(arg) in (_READ_CALLEES | accessors)
+
+
+def _read_callee(arg: Node) -> str | None:
+    """The method's name when ``arg`` is the first argument of a method call."""
     matcher = _equality_matcher(arg)
     if matcher is not None:
         arg = matcher
     args = arg.parent
     if args is None or args.type != "argument_list" or not args.named_children:
-        return False
+        return None
     if args.named_children[0].id != arg.id:
-        return False
+        return None
     call = args.parent
     if call is None or call.type != "method_invocation":
-        return False
+        return None
     name = call.child_by_field_name("name")
-    return name is not None and _text(name) in (_READ_CALLEES | accessors)
+    return _text(name) if name is not None else None
 
 
 def _entry_read(
-    head: Node, decl: xk.KeyDeclaration, accessors: frozenset[str]
+    head: Node,
+    decl: xk.KeyDeclaration,
+    accessors: frozenset[str],
+    takes_entry: Callable[[str], bool] | None = None,
 ) -> tuple[str | None, str]:
     """How ``head`` (``Owner.NAME`` or ``NAME``) is used through an accessor.
 
@@ -1110,8 +1133,25 @@ def _entry_read(
     call. Otherwise it is the refusal reason. A call whose argument list is
     anything but ``()`` exactly is unsupported, because the reader rule matches
     that text.
+
+    ``head`` passed WHOLE as the first argument of a configured accessor (never
+    an SDK call, which takes the key) is a read too, with accessor ``""``,
+    when the entry's key can be read that way
+    (:attr:`~flag_cleanup.cross_file_keys.KeyDeclaration.whole_key`) and
+    ``takes_entry`` proves the accessor takes the enum.
     """
     outer = head.parent
+    if outer is not None and outer.type == "argument_list":
+        callee = _read_callee(head)
+        if (
+            decl.whole_key
+            and takes_entry is not None
+            and callee is not None
+            and callee in accessors
+            and takes_entry(callee)
+        ):
+            return None, ""
+        return xk.NOT_A_READ, ""
     if outer is not None and outer.type == "method_invocation":
         obj = outer.child_by_field_name("object")
         name = outer.child_by_field_name("name")
@@ -1224,6 +1264,11 @@ def references(
     for decl in declarations:
         own_owner = f"{decl.module}.{decl.owner}"
         is_entry = decl.kind == xk.ENUM_ENTRY
+
+        def takes_entry(accessor: str, decl: xk.KeyDeclaration = decl) -> bool:
+            return jvm_entry_accessors.takes_entry(
+                repo_dir, accessor, decl.owner or "", decl.module, decl.accessors, False
+            )
         # Another `Owner` the reader could mean instead: one it declares,
         # binds as a variable or inherits, or one it imports by name from
         # elsewhere -- as a type, or statically as a member type.
@@ -1313,7 +1358,7 @@ def references(
                 )
                 qualified = field is not None and field.id == node.id
                 head = parent if qualified else node
-                verdict, accessor = _entry_read(head, decl, accessors)
+                verdict, accessor = _entry_read(head, decl, accessors, takes_entry)
                 entry = decl.entry
                 if qualified:
                     obj = parent.child_by_field_name("object")

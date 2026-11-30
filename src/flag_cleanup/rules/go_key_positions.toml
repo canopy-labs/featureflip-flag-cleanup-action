@@ -1,0 +1,87 @@
+# Templates for a Go accessor whose key is not its first argument:
+# `GetFlagEnabled[2]` in the `accessors` input is
+# `GetFlagEnabled(ctx, store, "KEY")`, the order of a store-backed reader that
+# takes a context and the store before the key.
+#
+# Never run as written, and never staged into the engine's config directory:
+# `rule_synthesis.with_accessors` clones each block once per such accessor,
+# with `__ACCESSOR_TEMPLATE__` replaced by the accessor's name and
+# `__KEY_POSITION__` by one anchored wildcard per argument before the key. A
+# plain accessor is never cloned from here; it keeps the first- and
+# second-argument templates of `go.toml`.
+#
+# The two blocks are `go.toml`'s OpenFeature `Boolean` pair with the anchor
+# widened, in the same order and for the same reason: the statement delete must
+# come first, or the read has already become a literal statement that Go
+# rejects. Their filters are that pair's, plus one: a comment is a named child
+# of `argument_list` that a wildcard would count as an argument
+# (`f(ctx, /* why */ svc, "KEY")` has the key at index 3 of the named
+# children), so a call holding one anywhere is left alone. The key-constant
+# gate declines the same calls (`key_const._go_is_removable_read`).
+
+[[rules]]
+name = "accessor_template__delete_discarded_key_at_position_statement"
+# accessor-template: key-position
+query = """(
+  [(expression_statement
+     (call_expression
+       function: [(selector_expression field: (field_identifier) @sdk_fn) @callee
+                  (identifier) @sdk_fn @callee]
+       arguments: (argument_list
+         . __KEY_POSITION__(interpreted_string_literal . (_) @flag_name .)) @args))
+   (go_statement
+     (call_expression
+       function: [(selector_expression field: (field_identifier) @sdk_fn) @callee
+                  (identifier) @sdk_fn @callee]
+       arguments: (argument_list
+         . __KEY_POSITION__(interpreted_string_literal . (_) @flag_name .)) @args))
+   (defer_statement
+     (call_expression
+       function: [(selector_expression field: (field_identifier) @sdk_fn) @callee
+                  (identifier) @sdk_fn @callee]
+       arguments: (argument_list
+         . __KEY_POSITION__(interpreted_string_literal . (_) @flag_name .)) @args))] @statement
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "statement"
+replace = ""
+holes = ["stale_flag_name"]
+
+[[rules.filters]]
+on_capture = "args"
+not_contains = ['''(
+  (call_expression) @arg_call
+  (#not-match? @arg_call "^context\\.(Background|TODO)\\(\\)$")
+)''']
+
+[[rules.filters]]
+on_capture = "callee"
+not_contains = ["(call_expression) @receiver_call"]
+
+[[rules.filters]]
+not_contains = ["""((unary_expression) @receive_or_negation)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+name = "accessor_template__key_at_position"
+# accessor-template: key-position
+query = """(
+  (call_expression
+    function: [(selector_expression field: (field_identifier) @sdk_fn)
+               (identifier) @sdk_fn]
+    arguments: (argument_list
+      . __KEY_POSITION__(interpreted_string_literal . (_) @flag_name .))
+  ) @call
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]

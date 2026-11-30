@@ -37,6 +37,8 @@ _FUNCTIONS = frozenset(
 )
 _OBJECT_TYPES = frozenset({"object_type", "array_type", "tuple_type"})
 _NOTHING_TYPES = frozenset({"undefined", "null"})
+#: Comparisons that, against a boolean literal, give a boolean.
+_EQUALITY = frozenset({"===", "!==", "==", "!="})
 _MAX_DEPTH = 3
 
 
@@ -295,6 +297,13 @@ def _truth_only(node: Node) -> bool:
             return op is not None and _text(op) == "!"
         elif kind == "binary_expression":
             op = parent.child_by_field_name("operator")
+            if op is not None and _text(op) in _EQUALITY:
+                # `x === true`, `x !== false`, `false == x`: a boolean whatever
+                # `x` is, and the same one for the folded value as for the
+                # value it stands for. `x === undefined` is not one of these.
+                left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
+                other = right if left == node else left
+                return other is not None and _unwrap(other).type in ("true", "false")
             if op is None or _text(op) not in ("&&", "||"):
                 return False
             node = parent
@@ -325,12 +334,13 @@ def _is_reference(identifier: Node) -> bool:
 def _untruthy_use(call: Node, root: Node) -> str | None:
     """A reason when the value of ``call`` (an accessor returning ``boolean |
     undefined``) is used other than for its truthiness, directly or through the
-    ``const`` it is bound to. Folding it to a literal there would make a
-    comparison with the no-value constant."""
-    reason = (
-        "the hook is declared `boolean | undefined`, and its value is used other than as a "
-        "condition (a comparison, `typeof`, `??` or an argument), which a folded literal would make constant"
-    )
+    ``const`` it is bound to, naming the line and the use. Folding it to a
+    literal there would make a comparison with the no-value constant.
+
+    Truthiness (:func:`_truth_only`) includes a comparison with ``true`` or
+    ``false``, and a mention of the ``const`` as an element of a React hook's
+    dependency array (``useMemo(…, [enabled])``), which the fold leaves as a
+    literal the dependency pass drops (:mod:`flag_cleanup.ts_hook_deps`)."""
     if _truth_only(call):
         return None
     node = call
@@ -345,16 +355,42 @@ def _untruthy_use(call: Node, root: Node) -> str | None:
         return None
     declarator = node.parent
     if declarator is None or declarator.type != "variable_declarator" or declarator.child_by_field_name("value") != node:
-        return reason
+        return _untruthy_reason(node)
     name = declarator.child_by_field_name("name")
     holder = declarator.parent
     if name is None or name.type != "identifier" or holder is None or holder.type != "lexical_declaration" or _text(holder.children[0]) != "const":
-        return reason
+        return _untruthy_reason(holder or node)
+    deps: list[Node] | None = None
     for other in ts_syntax._walk(root):
         if other.type in ("identifier", "shorthand_property_identifier") and _text(other) == _text(name) and other != name:
-            if other.type == "shorthand_property_identifier" or (_is_reference(other) and not _truth_only(other)):
-                return reason
+            if other.type == "shorthand_property_identifier":
+                return _untruthy_reason(other)
+            if not _is_reference(other) or _truth_only(other):
+                continue
+            if deps is None:
+                from flag_cleanup import ts_hook_deps
+
+                deps = [array for _hook, array in ts_hook_deps._dependency_arrays(root)]
+            if other.parent is not None and any(other.parent == array for array in deps):
+                continue  # `[enabled, items]` of a React hook: the fold's literal is dropped there
+            return _untruthy_reason(other)
     return None
+
+
+def _untruthy_reason(use: Node) -> str:
+    line = use.start_point[0] + 1
+    top = use
+    while top.parent is not None:
+        top = top.parent
+    lines = _text(top).split("\n")
+    shown = lines[line - 1].strip() if line <= len(lines) else _text(use)
+    if len(shown) > 80:
+        shown = shown[:77] + "..."
+    return (
+        f"the hook is declared `boolean | undefined`, and its value is used other than as a "
+        f"condition on line {line} (`{shown}`): a comparison with `undefined` or `null`, `typeof`, "
+        "`??` or an argument would be made constant by a folded literal"
+    )
 
 
 def _renderhook_refusal(root: Node, flag_key: str, accessors: frozenset[str], treatment: bool) -> str | None:

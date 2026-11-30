@@ -115,6 +115,18 @@ commands:
           flag with (`Set` for `featureflag.Set(org, Flag, true)`). A call
           this tool can prove sets the flag being removed is resolved like a
           mocked read; one it cannot is left in place.
+      trusted-accessors:
+        type: string
+        default: ""
+        description: >-
+          Python only, for now. Comma-separated qualified names of accessors
+          you declare return the flag's value for the key they are handed
+          (`myapp.features.has`). Each must end in a name listed in
+          `accessors`. A call that resolves through the file's imports to
+          exactly one of these names is folded without judging the accessor's
+          body; every other check still runs. On your word, not a proof: if
+          the accessor can return anything but the flag's value, the removal
+          is wrong. Empty (the default) changes nothing.
       key-aliases:
         type: string
         default: ""
@@ -324,6 +336,7 @@ commands:
             export FEATUREFLIP_SIDE_EFFECT_FREE_MODULES="<< parameters.side-effect-free-modules >>"
             export FEATUREFLIP_SIDE_EFFECT_FREE_CALLS="<< parameters.side-effect-free-calls >>"
             export FEATUREFLIP_TEST_SETTERS="<< parameters.test-setters >>"
+            export FEATUREFLIP_TRUSTED_ACCESSORS="<< parameters.trusted-accessors >>"
             export FEATUREFLIP_KEY_ALIASES="<< parameters.key-aliases >>"
             export FEATUREFLIP_FLAG_MAPS="<< parameters.flag-maps >>"
             export FEATUREFLIP_WORKSPACE_PACKAGES="<< parameters.workspace-packages >>"
@@ -360,6 +373,7 @@ commands:
               -e FEATUREFLIP_SIDE_EFFECT_FREE_MODULES \
               -e FEATUREFLIP_SIDE_EFFECT_FREE_CALLS \
               -e FEATUREFLIP_TEST_SETTERS \
+              -e FEATUREFLIP_TRUSTED_ACCESSORS \
               -e FEATUREFLIP_KEY_ALIASES \
               -e FEATUREFLIP_FLAG_MAPS \
               -e FEATUREFLIP_WORKSPACE_PACKAGES \

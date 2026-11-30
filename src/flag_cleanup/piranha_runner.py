@@ -88,10 +88,16 @@ from flag_cleanup import (
     blade_directives,
     py_key_survivors,
     swift_removed_members,
+    swift_ternary,
     contradicting,
     cs_kept_tests,
+    cs_loose_defaults,
     cs_orphan_usings,
+    cs_unread_fields,
     csharp_residue,
+    constant_args_csharp,
+    constant_method_csharp,
+    passthrough_csharp,
     ctor_param_removal,
     dart_field_removal,
     cross_file_dart,
@@ -179,6 +185,7 @@ from flag_cleanup import (
 from flag_cleanup.kotlin_sentinel import Rewrite
 from flag_cleanup.php_fold import fold_literal_conditions as fold_php_literal_conditions
 from flag_cleanup import python_constant_function
+from flag_cleanup import syntax
 from flag_cleanup.python_fold import inline_literal_bindings, marker_for
 from flag_cleanup.key_const_visibility import VisibleKeyConst
 from flag_cleanup.syntax import (
@@ -208,7 +215,7 @@ from flag_cleanup.unused import MODULE_MARKER, go_import_facts, remove_stranded_
 logger = logging.getLogger(__name__)
 
 from flag_cleanup import rule_synthesis
-from flag_cleanup import py_async_reads, ts_async_reads
+from flag_cleanup import py_adapters, py_async_reads, ts_async_reads
 
 RULES_DIR = Path(__file__).parent / "rules"
 
@@ -265,6 +272,9 @@ UNPARSEABLE_REASON = (
     "unparseable: the engine could not parse this file, so it was left exactly "
     "as it was and still reads this flag"
 )
+
+#: How a flag-keyed table kept by :mod:`flag_cleanup.ts_table_reads` is listed.
+TABLE_HOLD_PREFIX = "flag-keyed table entry kept:"
 
 
 class UnsafeRewriteError(RuntimeError):
@@ -765,7 +775,7 @@ _SKIP_DIRS = frozenset({".git", "node_modules"})
 
 
 #: The languages whose rules can read a key that is not the first argument.
-KEY_POSITION_LANGUAGES = frozenset({"python", "ts", "tsx", "js"})
+KEY_POSITION_LANGUAGES = frozenset({"python", "go", "ts", "tsx", "js"})
 
 #: The languages whose rules read a flag map (`flags[KEY]`, the `flag-maps` input).
 _FLAG_MAP_LANGUAGES = frozenset({"ts", "tsx", "js"})
@@ -1843,9 +1853,21 @@ _ENGINE_STRANDED_FUNCTION_RULES = {
 }
 
 
+#: The engine rules that delete a C# local function whose last call its own
+#: fold removed (CS8321): one in a block or switch section (group
+#: ``stranded_local_function_csharp``), and one of a file's top-level
+#: statements. Named by the whole declaration (``decl``), as this side names
+#: a local function it deletes.
+_ENGINE_STRANDED_LOCAL_FUNCTION_RULES = {
+    "delete_stranded_csharp_local_function": "decl",
+    "delete_stranded_csharp_top_local_function": "decl",
+}
+
+
 def _engine_bindings(summaries, repo_dir: str) -> tuple[tuple[str, str, str], ...]:
-    """``((relative_path, kind, text), …)`` for each import, local or private
-    method the engine removed because its own fold stranded it.
+    """``((relative_path, kind, text), …)`` for each import, local, private
+    method or local function the engine removed because its own fold
+    stranded it.
 
     The same record :func:`_remove_stranded_bindings` makes for one this side
     removes, so the pull request names it either way. Read off the engine's
@@ -1861,6 +1883,7 @@ def _engine_bindings(summaries, repo_dir: str) -> tuple[tuple[str, str, str], ..
                 ("variable", _ENGINE_STRANDED_LOCAL_RULES),
                 ("private method", _ENGINE_STRANDED_METHOD_RULES),
                 ("private function", _ENGINE_STRANDED_FUNCTION_RULES),
+                ("local function", _ENGINE_STRANDED_LOCAL_FUNCTION_RULES),
             ):
                 capture = rules.get(edit.matched_rule)
                 if capture is not None:
@@ -1909,6 +1932,8 @@ class TransformOutcome:
     #: ``const { client } = require("./m")`` discarded to ``require("./m");``.
     #: A Python import is never cut down: it is kept whole and marked
     #: ``# noqa: F401``, with kind ``"marked import"`` and that line as text.
+    #: A Python local of names and attribute reads is kept and marked
+    #: ``# noqa: F841``, with kind ``"marked local"`` and that line as text.
     #: A TS/JS import that was the file's last ``import`` or ``export`` is
     #: replaced by ``export {};`` so the file stays a module, with kind
     #: ``"module marker"`` and that line as text.
@@ -2079,7 +2104,7 @@ def transform_flag(
     :data:`CODE_KEY_RE` rather than the strict alphabet.
 
     ``key_positions`` names the accessors whose key is not their first
-    argument, with its index (``("flag_is_active", 1)``). Python and the
+    argument, with its index (``("flag_is_active", 1)``). Python, Go and the
     TypeScript family read them; every other language's run drops those
     accessors, since its rules could only match them with the key first.
 
@@ -2122,7 +2147,7 @@ def transform_flag(
     if language not in KEY_POSITION_LANGUAGES:
         accessors = tuple(name for name in accessors if name not in positions)
         positions = {}
-    elif language == "python":
+    elif language in ("python", "go"):
         # `getFlag{key}` (a property of an object argument) is a TypeScript/JavaScript shape.
         properties = {name for name, at in positions.items() if isinstance(at, str)}
         accessors = tuple(name for name in accessors if name not in properties)
@@ -2219,6 +2244,19 @@ def _checkout_sources(roots: Iterable[str]) -> list[tuple[str, str]]:
     return files
 
 
+#: What follows `as` in a cast, never in a rename: `as const` and the type
+#: keywords of the languages that cast with `as` (TypeScript, Kotlin, Swift,
+#: C#, Dart).
+_CAST_TARGETS = frozenset(
+    {
+        "const", "string", "number", "boolean", "bigint", "symbol", "object", "any", "unknown", "never", "void",
+        "undefined", "null", "String", "Int", "Long", "Short", "Byte", "Double", "Float", "Boolean", "Bool",
+        "Char", "Any", "Object", "Number", "int", "long", "short", "byte", "double", "float", "bool", "char",
+        "dynamic", "decimal", "uint", "ulong", "num",
+    }
+)
+
+
 def key_constant_names(roots: Iterable[str], flag_key: str) -> frozenset[str]:
     """The names any source file under ``roots`` binds to ``flag_key`` as a
     string literal (``KEY = 'k'``, ``const KEY = "k"``, ``case key = "k"``,
@@ -2239,6 +2277,134 @@ def key_constant_names(roots: Iterable[str], flag_key: str) -> frozenset[str]:
     that hold no key, so :func:`accessor_mentions` counts it only where it is
     spelled as a member (``Flags.voting``, ``Keys::VOTING``,
     ``flags['voting']``) or destructured (``const { voting } = Flags``)."""
+    return _key_constant_closure(_checkout_sources(roots), flag_key)
+
+
+def _key_constant_closure(sources: list[tuple[str, str]], flag_key: str) -> frozenset[str]:
+    """:func:`key_constant_names` over ``sources``."""
+    found = _direct_key_holders(sources, flag_key)
+    # A name bound to one of these, or importing one under another name
+    # (`const V = Keys.VOTING`, `import { VOTING as V }`), holds the key too.
+    # Every such binding and rename is read once per file, whatever name it
+    # ends in (:func:`_file_bindings`); each round keeps those ending in a known
+    # one. (A regex alternating the known names per round scanned every file
+    # three times, and on a large checkout the names run to hundreds.)
+    tables: list | None = None
+    for _round in range(3):
+        known = {n.lstrip(".") for n in found}
+        if not known:
+            break
+        if tables is None:
+            tables = [_file_bindings(path, text) for path, text in sources]
+        more = {target for bindings, _r in tables for target, last in bindings if last in known}
+        more |= {target for _b, renames in tables for source, target in renames if source in known}
+        if more <= found:
+            break
+        found |= more
+    return frozenset(found)
+
+
+#: A binding whose right side is a name or a chain ending in one (`V = Keys.VOTING`),
+#: and a rename (`VOTING as V`). Possessive (`*+`, `++`): the same matches as the
+#: plain quantifiers, since each run stops at a character it cannot take, without
+#: the backtracking. The terminator and the rename's target are lookaheads, so no
+#: binding hides another that starts inside it.
+_BOUND = re.compile(
+    r"(?<![\w$])([A-Za-z_$][\w$]*+)\s*+(?::[^=\n]*+)?=\s*+(?:[\w$]++(?:\.|::|\?\.))*+([\w$]++)(?=\s*(?:[;,\n)]|$))",
+    re.M,
+)
+_RENAMED = re.compile(r"(?<![\w$])([\w$]++)(?=\s+as\s+([A-Za-z_$][\w$]*))")
+
+
+def _file_bindings(path: str, text: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """``(bindings, renames)`` of one file: ``(target, last name of the right side)`` and
+    ``(source, target)``. The same for every flag, so kept for the run and checked
+    against the file's text before it is reused.
+
+    `K as V` renames in an import or export, wherever it sits (`import { K as V }`,
+    `from keys import (\n K as V,\n)`). A cast spells the same text (`K as const`,
+    `K as string`, Kotlin/Swift/C# `K as String`): its target is a type keyword no
+    import names a binding, and as a holder it would name every file spelling it."""
+    memo = source_index.run_memo("piranha_runner.key_constant_bindings")
+    cached = memo.get(path) if memo is not None else None
+    if cached is None or cached[0] != text:
+        cached = (
+            text,
+            [(m.group(1), m.group(2)) for m in _BOUND.finditer(text)],
+            [(m.group(1), m.group(2)) for m in _RENAMED.finditer(text) if m.group(2) not in _CAST_TARGETS],
+        )
+        if memo is not None:
+            memo[path] = cached
+    return cached[1], cached[2]
+
+
+#: How many names :func:`key_holders_among` looks up backwards (each a scan of every
+#: file) before it computes the forward closure instead.
+_BACKWARD_SCANS = 24
+
+
+class _TooManyScans(Exception):
+    pass
+
+
+def key_holders_among(
+    sources: list[tuple[str, str]], flag_key: str, names: Iterable[str], cache: dict | None = None
+) -> set[str]:
+    """Those of ``names`` that :func:`key_constant_names` over ``sources`` would return
+    (a leading ``.`` dropped), found backwards from each name instead of forwards from
+    the key: a name holds the key when a file binds it to the key, or binds or renames
+    it to a name that does, three bindings deep as the forward rounds go. A file
+    spelling none of the names asked about is never scanned for bindings, so a few
+    names cost a few files, where the forward closure on a large checkout runs to
+    hundreds of names. ``cache``, when given, keeps the answers for the next ask over
+    the same ``sources`` and key; the caller drops it when either changes."""
+    cache = {} if cache is None else cache
+    if "closure" in cache:
+        return {n for n in names if n.lstrip(".") in cache["closure"]}
+    if "direct" not in cache:
+        cache["direct"] = {n.lstrip(".") for n in _direct_key_holders(sources, flag_key)}
+    holders = cache["direct"]
+    answers: dict[tuple[str, int], bool] = cache.setdefault("answers", {})
+
+    def holds(name: str, depth: int) -> bool:
+        if name in holders:
+            return True
+        if depth == 0:
+            return False
+        if (name, depth) not in answers:
+            answers[(name, depth)] = False  # (a cycle of bindings adds nothing)
+            answers[(name, depth)] = bound(name, depth)
+        return answers[(name, depth)]
+
+    def bound(name: str, depth: int) -> bool:
+        cache["scans"] = cache.get("scans", 0) + 1
+        if cache["scans"] > _BACKWARD_SCANS:
+            raise _TooManyScans
+        word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+        for path, text in sources:
+            if name not in text or not word.search(text):
+                continue
+            bindings, renames = _file_bindings(path, text)
+            for target, last in bindings:
+                if target == name and last != name and holds(last, depth - 1):
+                    return True
+            for source, target in renames:
+                if target == name and source != name and holds(source, depth - 1):
+                    return True
+        return False
+
+    try:
+        return {n for n in set(names) if holds(n.lstrip("."), 3)}
+    except _TooManyScans:
+        # Each backward step scans every file for one name; past the budget the forward
+        # closure, one scan of every file, is the cheaper way to the same answer.
+        cache["closure"] = {n.lstrip(".") for n in _key_constant_closure(sources, flag_key)}
+        return {n for n in names if n.lstrip(".") in cache["closure"]}
+
+
+def _direct_key_holders(sources: list[tuple[str, str]], flag_key: str) -> set[str]:
+    """The names files bind ``flag_key`` to directly: :func:`key_constant_names` before
+    its rounds."""
     key = re.escape(flag_key)
     value = (
         r"(?:(?:[@rbuf]|:)?[\"'`]" + key + r"[\"'`]|%[qQ]?(?:\(" + key + r"\)|\[" + key + r"\]|\{" + key
@@ -2248,38 +2414,25 @@ def key_constant_names(roots: Iterable[str], flag_key: str) -> frozenset[str]:
     bindings = [
         # `KEY = 'k'`, `KEY: string = 'k'`, `KEY = new Feature('k')`, `KEY = Flag('k')`
         name + r"\s*(?::[^=\n]*)?=\s*(?:(?:new\s+)?[A-Z][\w$.]*\s*(?:<[^>\n]*>)?\s*\(\s*)?" + value,
-        # Go's typed constant: `Voting Flag = 'k'`
-        name + r"\s+[\w$.*\[\]]+\s*=\s*" + value,
         # an enum constant's constructor argument: `VOTING("k")`
         r"(?<![\w$.])([A-Z][A-Z0-9_]*)\s*\(\s*" + value,
     ]
+    # Go's typed constant: `Voting Flag = 'k'`. Go only: in every other
+    # language the same text is `keyword name =` or `Type name =` (`const K =`,
+    # `String K =`), whose first word is no holder, and the first pattern
+    # already names `K`. Not `const`/`var` in Go either (`var K = 'k'`).
+    go_typed = r"(?<![\w$])(?!(?:const|var)\b)([A-Za-z_][\w]*)\s+[\w$.*\[\]]+\s*=\s*" + value
     # an object, struct or hash property: `voting: 'k'`, `:voting => 'k'`, `'voting' => 'k'`
     member = r"(?<![\w$:])[\"':]?([A-Za-z_$][\w$]*)[\"']?\s*(?::|=>)\s*" + value
     found: set[str] = set()
-    sources = _checkout_sources(roots)
     for path, text in sources:
         if flag_key not in text:
             continue
-        for binding in bindings:
+        for binding in bindings + ([go_typed] if path.endswith(".go") else []):
             found.update(m.group(1) for m in re.finditer(binding, text))
         found.update("." + m.group(1) for m in re.finditer(member, text))
         found |= _declared_key_holders(path, text, flag_key)
-    # A name bound to one of these, or importing one under another name
-    # (`const V = Keys.VOTING`, `import { VOTING as V }`), holds the key too.
-    for _round in range(3):
-        known = sorted({n.lstrip(".") for n in found})
-        if not known:
-            break
-        either = "(?:" + "|".join(map(re.escape, known)) + ")"
-        aliases = (
-            name + r"\s*(?::[^=\n]*)?=\s*(?:[\w$]+(?:\.|::|\?\.))*" + either + r"\s*(?:[;,\n)]|$)",
-            r"(?<![\w$])" + either + r"\s+as\s+([A-Za-z_$][\w$]*)",
-        )
-        more = {m.group(1) for _path, text in sources for alias in aliases for m in re.finditer(alias, text, re.M)}
-        if more <= found:
-            break
-        found |= more
-    return frozenset(found)
+    return found
 
 
 def _declared_key_holders(path: str, text: str, flag_key: str) -> set[str]:
@@ -2357,7 +2510,18 @@ class _NoReadFolded(Exception):
     """The test-double pre-pass was undone because no real read was folded."""
 
 
-def _transform_flag(
+def _transform_flag(*args, **kwargs) -> TransformOutcome:
+    """One attempt at a flag: :func:`_transform_flag_attempt`, with Gate 1's
+    record of engine runs (`syntax.start_engine_views`) started for it and
+    cleared after it, so no later reader sees a finished run's views."""
+    syntax.start_engine_views()
+    try:
+        return _transform_flag_attempt(*args, **kwargs)
+    finally:
+        syntax.stop_engine_views()
+
+
+def _transform_flag_attempt(
     repo_dir: str,
     language: str,
     flag_key: str,
@@ -2464,9 +2628,10 @@ def _transform_flag(
     accessors = rule_synthesis.encode_positions(accessors, key_positions)
     # The negated accessors the cross-file key-constant pass is told: its
     # reads are proven by position, and its reader rules are cloned through
-    # `rule_synthesis.negating` like the seeds. TypeScript and JavaScript only.
+    # `rule_synthesis.negating` like the seeds. Every language but Kotlin,
+    # whose reads are the sentinel pre-pass's (a negated one is refused).
     xconst_negated = (
-        rule_synthesis.encode_positions(negated_accessors, key_positions) if language in ("ts", "tsx", "js") else ()
+        rule_synthesis.encode_positions(negated_accessors, key_positions) if language != "kt" else ()
     )
     spec = _language_spec(language)
     piranha_language, base = spec.piranha_id, spec.rule_base
@@ -2552,25 +2717,20 @@ def _transform_flag(
         go_default = flag_default or registry_default(_registry_defaults(paths, language, flag_key, repo_dir))
         if go_default.literal == (spec.false_literal if treatment else spec.true_literal):
             go_removed_default = replace(go_default, siblings=go_default.siblings | known_flag_keys)
+    deferred_doubles: dict[str, list[str]] = {}
     if doubles is not None and mock_stubs.covers(language):
         stub_pass = mock_stubs.Prepass(
-            language, flag_key, treatment, accessors, repo_dir=repo_dir if language == "go" else None
+            language, flag_key, treatment, accessors, repo_dir=repo_dir if language in ("go", "python", "java", "kt") else None
         )
         stub_pass.removed_default = go_removed_default
         doubles.append(stub_pass)
         stub_pass.apply(paths)
-        if stub_pass.unresolved:
-            # A test double answers the accessor by key: the fold would leave
-            # it and its tests running the removed branch.
-            raise UnsafeRewriteError(
-                f"the {spec.display_name} transform refused flag {flag_key!r}: a test double "
-                "answers the flag accessor by flag key, which the removal cannot resolve; "
-                "remove the flag from the tests first ("
-                + "; ".join(f"{path}: {'; '.join(texts)}" for path, texts in sorted(stub_pass.unresolved.items()))
-                + ")",
-                refused=sorted(stub_pass.unresolved),
-                discarded=[],
-            )
+        if language == "csharp":
+            # Judged once the second pass, which knows the key's spellings
+            # through other files' constants, has had its turn at these files.
+            deferred_doubles = dict(stub_pass.unresolved)
+        else:
+            _refuse_unresolved_doubles(stub_pass.unresolved, spec.display_name, flag_key)
 
     # A `(bool, error)` read and its `if err != nil` check, rewritten to the
     # single-valued read the engine folds (see :mod:`flag_cleanup.go_two_value`).
@@ -2630,7 +2790,10 @@ def _transform_flag(
         )
     # A table whose readers this run cannot all see keeps its entries: the pass
     # runs without the entry rules, and the files are reported as kept.
-    table_holds = _table_holds(language, flag_key, repo_dir, entries)
+    table_holds = _table_holds(
+        language, flag_key, repo_dir, entries,
+        ts_table_keys_folding(all_accessors, gates, key_positions, negated_accessors),
+    )
     if table_holds:
         entries = False
 
@@ -2716,18 +2879,17 @@ def _transform_flag(
     # withhold anything. Every other language has no pre-pass, so the file bytes
     # here are identical either way and moving this changes nothing for them.
     # Gate 2 asks of the same accessors the const rules are cloned for, the
-    # negated ones included where its answer is about positions alone
-    # (Python: no dead-branch reasoning, which would take the read for the
-    # served value): a negated read of `K` is then a read, not a mention
-    # that keeps `K` declared.
-    gate_accessors = (
-        (*accessors, *rule_synthesis.encode_positions(negated_accessors, key_positions))
-        if language == "python"
-        else accessors
-    )
-    with_const, without_const = _partition_by_const_safety(
-        paths, language, flag_key, gate_accessors, repo_dir=repo_dir, treatment=treatment, marked=const_marked
-    )
+    # negated ones included: a negated read of `K` is a read its complemented
+    # clone removes, not a mention that keeps `K` declared. Under
+    # `rule_synthesis.negating`, so the dead-branch reasoning
+    # (`key_const._dead_blocks`) sets aside the block a negated read's fold
+    # deletes, which is the one the OTHER treatment would. Kotlin refused a
+    # negated read above.
+    gate_accessors = (*accessors, *rule_synthesis.encode_positions(negated_accessors, key_positions))
+    with rule_synthesis.negating(negated_accessors):
+        with_const, without_const = _partition_by_const_safety(
+            paths, language, flag_key, gate_accessors, repo_dir=repo_dir, treatment=treatment, marked=const_marked
+        )
 
     # CROSS-FILE KEY CONSTANTS -- also before the pre-pass, which has to see
     # the declaring files this re-admits. Gate 2 above withholds every
@@ -2862,11 +3024,23 @@ def _transform_flag(
     if doubles is not None and key_texts and mock_stubs.covers(language):
         stub_pass = mock_stubs.Prepass(
             language, flag_key, treatment, accessors, key_texts=key_texts,
-            repo_dir=repo_dir if language == "go" else None,
+            repo_dir=repo_dir if language in ("go", "python", "java", "kt") else None,
         )
         stub_pass.removed_default = go_removed_default
         doubles.append(stub_pass)
         stub_pass.apply(sorted(key_texts))
+        deferred_doubles = {p: v for p, v in deferred_doubles.items() if p not in key_texts}
+        deferred_doubles.update(stub_pass.unresolved)
+    _refuse_unresolved_doubles(deferred_doubles, spec.display_name, flag_key)
+    if doubles is not None and language == "csharp" and treatment:
+        # A test whose loose double answers the read by default ran the
+        # removed `false` branch: it goes, like one stubbing `false`
+        # (:mod:`flag_cleanup.cs_loose_defaults`). Kept or undone with the
+        # other test-double passes, once it is known a read was folded.
+        loose_pass = mock_stubs.Prepass(language, flag_key, treatment, accessors)
+        earlier = list(doubles)
+        doubles.append(loose_pass)
+        cs_loose_defaults.apply(loose_pass, repo_dir, paths, flag_key, tuple(accessors), key_texts or {}, earlier)
 
     if doubles is not None and key_texts and language == "go":
         two_value = go_two_value.Prepass(language, flag_key, treatment, accessors, key_texts=key_texts, repo_dir=repo_dir)
@@ -2896,6 +3070,12 @@ def _transform_flag(
         if language in ("ts", "tsx", "js")
         else _formatter_width_facts(sorted({*paths, *reader_paths}), language, repo_dir)
     )
+    # A Python file's async adapters that provably are the library's
+    # (:mod:`flag_cleanup.py_adapters`): only there does an awaited
+    # `sync_to_async(f)(...)` or `to_thread(f, ...)` fold as a read of `f`.
+    if language == "python":
+        for path, found in py_adapters.file_facts(sorted({*paths, *reader_paths})).items():
+            ts_facts = {**ts_facts, path: [*ts_facts.get(path, []), *found]}
     # A Blade view: what the project's own `Blade::directive`s compile to, read
     # from their registrations (:mod:`flag_cleanup.blade_directives`), so the
     # engine and the gate can each decide a use of one inside a folded
@@ -2963,6 +3143,7 @@ def _transform_flag(
             flag_key,
             rule_synthesis.encode_positions(negated_accessors, key_positions),
             language,
+            optional_builtins=False,
         )
         unfoldable = [site for site in negated_sites if site.decision != ts_async_reads.LITERAL]
         if unfoldable:
@@ -3144,16 +3325,18 @@ def _transform_flag(
             # language has a pre-pass), and the pre-pass owns its own undo either way.
             _restore(summaries)
             try:
-                summaries, quarantined = _quarantine_and_retry(
-                    engine_paths, language, flag_key, run_groups, accessors,
-                    repo_dir=repo_dir,
-                    reader_paths=reader_paths,
-                    regained=regained,
-                    proven=proven,
-                    blocked=resolution.blocked,
-                    treatment=treatment,
-                    kept_declarations=kept_declarations,
-                )
+                # Gate 2's accessors and reading of them, for the same decision.
+                with rule_synthesis.negating(negated_accessors):
+                    summaries, quarantined = _quarantine_and_retry(
+                        engine_paths, language, flag_key, run_groups, gate_accessors,
+                        repo_dir=repo_dir,
+                        reader_paths=reader_paths,
+                        regained=regained,
+                        proven=proven,
+                        blocked=resolution.blocked,
+                        treatment=treatment,
+                        kept_declarations=kept_declarations,
+                    )
                 # Extend, never rebind: the pre-flight skips above are already in
                 # here, and `_quarantine_and_retry` only ever knows about the files
                 # it was given.
@@ -3538,6 +3721,7 @@ def _transform_flag(
             flag_key=flag_key,
         )
         wrapper_rows = wrapper_rows + residue_rows
+        _refuse_memo_classes_kept(wrappers, wrapper_rows, doubles, summaries, flag_key)
         # What the kept tests still say about a gate this run removed: a
         # `[Theory]` the row cut left with one row becomes a `[Fact]`, a name
         # holding the kept state loses it, and the rest is reported. After
@@ -3554,6 +3738,40 @@ def _transform_flag(
             engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
         )
         test_doubles = test_doubles + kept_test_rows
+        # A parameter or positional record property the fold left passed one
+        # literal at every call: the literal goes to its reads, it goes from
+        # every declaration and call, and a test passing or reading the
+        # removed value goes. After the kept-test review, whose `[Theory]`
+        # rewrite leaves the literal its rows passed, and before Gate 1.
+        summaries, constant_rows, constant_tests = constant_args_csharp.remove(
+            summaries,
+            repo_dir,
+            Rewrite,
+            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+        )
+        bindings = bindings + constant_rows
+        test_doubles = test_doubles + constant_tests
+        # A method that literal, or the fold, left returning one `bool`
+        # literal: every call becomes the literal, and it goes. After the
+        # parameter removal above, which is what usually reduces it.
+        summaries, constant_method_rows, constant_method_tests = constant_method_csharp.inline(
+            summaries,
+            repo_dir,
+            Rewrite,
+            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+        )
+        bindings = bindings + constant_method_rows
+        test_doubles = test_doubles + constant_method_tests
+        # A filter, middleware or pipeline behaviour these passes left only
+        # calling the next step goes, with its registrations and attributes.
+        # After every pass that can reduce one, and before Gate 1.
+        summaries, passthrough_rows = passthrough_csharp.remove(
+            summaries,
+            repo_dir,
+            Rewrite,
+            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+        )
+        bindings = bindings + passthrough_rows
     # A Laravel Pennant feature class named by the key, every read of which
     # was proven and folded: its file goes. Before the split below, which
     # keeps a deleted file away from the passes that rewrite what is on disk.
@@ -3819,6 +4037,25 @@ def _transform_flag(
     )
     bindings = bindings + leading_rows
 
+    # A comment on code this run changed whose every sentence describes the
+    # branch it removed ("Hidden while the flag is off."): it described code
+    # that is gone, so it goes whole. Never rewritten; one that also says
+    # something else stays, and is reported below.
+    summaries, removed_branch_rows, leading_reported, wrapper_rows = _remove_removed_branch_comments(
+        summaries,
+        paths,
+        unprocessable,
+        {s.path for s in deleted_files},
+        language,
+        flag_key,
+        treatment,
+        repo_dir,
+        known_flag_keys,
+        leading_reported,
+        wrapper_rows,
+    )
+    bindings = bindings + removed_branch_rows
+
     # A C# `using` whose namespace held a type this run deleted, when the
     # file spells none of the namespace's other types and none of them can
     # hold an extension member: nothing in the file binds through it any
@@ -3952,6 +4189,7 @@ def _transform_flag(
             excused_initializers=engine_dead_inits.get(s.path, 0),
             read_markers=read_markers,
             blade_directives=blade_registrations,
+            engine_views=syntax.engine_views_for(s.path),
         )
         # A surviving sentinel means the engine did not consume a read the
         # pre-pass marked. It parses, so Gate 1's checks are blind to it, and
@@ -3965,6 +4203,7 @@ def _transform_flag(
                 s.original_content,
                 engine_inlined.get(s.path, ()),
                 engine_folded_calls.get(s.path, ()),
+                s.content,
             )
         # A local the fold stranded that neither the engine nor the stranded-
         # binding pass could remove: Go rejects it as `declared and not used`.
@@ -3994,9 +4233,9 @@ def _transform_flag(
         # Gate 2 let a reference in a block the fold deletes go with the
         # block, which only predicted the fold. If the declaration went and
         # such a name is still referenced, the build fails on it.
-        if reason is None and key_const.dead_reference_survived(
+        if reason is None and _dead_reference_survived(
             s.original_content, s.content, _grammar_of(s.path, language), flag_key,
-            accessors, treatment,
+            gate_accessors, treatment, negated_accessors,
         ):
             reason = (
                 "a mention of a key constant in a branch the fold was to delete "
@@ -4099,6 +4338,12 @@ def _transform_flag(
             changed, repo_dir, file_deletion.deleted
         ).items():
             reasons.setdefault(path, reason)
+    # A Swift ternary on the flag folded to an arm whose type came from the
+    # other arm (`<read> ? 1 : 2.5` became the Int `1`, `(<read> ? nil : s)?.x`
+    # became `(nil)?.x`), asked of the bytes the run produced.
+    if language == "swift" and changed:
+        for path, reason in swift_ternary.refusals(changed, read_markers, file_deletion.deleted).items():
+            reasons.setdefault(path, reason)
     if language == "python" and changed:
         for path, reason in py_key_survivors.refusals(
             changed, repo_dir, flag_key, file_deletion.deleted
@@ -4145,6 +4390,65 @@ def _transform_flag(
             )
             if reason is not None:
                 reasons[path] = reason
+    # A Java or Kotlin test double of the read the test-double pass left: keyed
+    # by `eq("k")`, another file's constant or an enum entry, the engine does
+    # not fold it, so no literal shows it to the stub checks, and the tests it
+    # sets up now run the other branch. Asked only of a run that folded a read.
+    if language in ("java", "kt"):
+        folded = read_elsewhere or any(
+            mock_stubs.folded_a_read(
+                _gate_baseline(doubles, s.path, s.original_content), s.content, _grammar_of(s.path, language), accessors
+            )
+            for s in changed
+        )
+        names = mock_stubs.jvm_key_names(repo_dir, flag_key) if folded else frozenset()
+        # The read callees whose calls this run removed: a wildcard stub of
+        # one of them answered the read that is gone.
+        callees = {rule_synthesis.plain_name(a) for a in accessors} | set(_seed_read_methods(rules_file, language))
+        folded_callees = frozenset(
+            name
+            for name in callees
+            if any(
+                len(re.findall(rf"\b{re.escape(name)}\s*\(", s.content))
+                < len(re.findall(rf"\b{re.escape(name)}\s*\(", _gate_baseline(doubles, s.path, s.original_content)))
+                for s in changed
+            )
+        )
+        # Not only the run's files: a stub through `anyString()` or an answer
+        # naming the key may sit in a file that spells no key the listing knows,
+        # in either JVM language.
+        extra: list[str] = []
+        if folded:
+            listed = {str(Path(p).resolve()) for p in paths}
+            # The other JVM language's files too (a Kotlin test of a Java read),
+            # except those its own run takes, whose doubles that run's pass
+            # decides first and judges itself.
+            other = "kt" if language == "java" else "java"
+            listed |= {
+                str(Path(p).resolve())
+                for p in candidate_files(repo_dir, other, flag_key, accessors=accessors)
+            }
+            extra = [
+                str(f.path) for f in source_index.files(repo_dir, (".java", ".kt", ".kts"))
+                if str(Path(f.path).resolve()) not in listed
+            ]
+        for path in [*paths, *extra] if folded else ():
+            if path in unprocessable or path in reasons:
+                continue
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            left = mock_stubs.undecided(
+                text, "java" if path.endswith(".java") else "kt", flag_key, accessors,
+                key_texts.get(path, frozenset()), names, treatment, folded_callees,
+            )
+            if left is not None:
+                reasons[path] = (
+                    f"a test double of the flag read is left that this run could not decide (`{left}`): "
+                    "a setup method stubs the value the flag no longer has, one test stubs both values, "
+                    "or the stub is spelled in a way this run does not read"
+                )
     refused = sorted(reasons)
     if refused:
         _restore(changed)
@@ -4185,7 +4489,7 @@ def _transform_flag(
         deleted_tests,
         tuple(kept)
         + tuple(
-            (os.path.relpath(path, repo_dir), f"flag-keyed table entry kept: {reason}")
+            (os.path.relpath(path, repo_dir), f"{TABLE_HOLD_PREFIX} {reason}")
             for path, reason in sorted(table_holds.items())
         )
         + tuple(
@@ -4267,6 +4571,76 @@ def _refuse_wrappers_kept_at_close_out(
     raise UnsafeRewriteError(
         f"the keyless wrapper(s) {labels} for flag {flag_key!r} were kept after their "
         "test doubles were resolved for removal, so the rewrite was rolled back along "
+        f"with {len(discarded)} other file(s)",
+        refused=refused,
+        discarded=discarded,
+        reasons=reasons,
+    )
+
+
+def _refuse_memo_classes_kept(
+    plan: wrapper_inline.WrapperPlan,
+    rows: list,
+    doubles: list[mock_stubs.Prepass] | None,
+    summaries: list,
+    flag_key: str,
+) -> None:
+    """Roll the whole flag back when a C# memo wrapper went but its class
+    stays after the residue pass.
+
+    Close-out takes the member, its memo field and record
+    (:func:`flag_cleanup.csharp_memo.strip_state`); what else kept the memo
+    (the clock, the generation counter, the interval, the change handler)
+    goes only with the class. A class that stays keeps them with nothing
+    reading them, which an analyser run as an error (IDE0052, or CS0414 for
+    a constant) fails, so the flag is refused rather than opened."""
+    memos = [w for w in plan.wrappers if w.memo]
+    if not memos:
+        return
+    complete = {f.wrapper for f in rows if f.reason == wrapper_inline.COMPLETE}
+    from flag_cleanup import wrapper_csharp as wc
+
+    by_path = {str(Path(s.path).resolve()): s for s in summaries}
+    kept = []
+    for w in memos:
+        if w.label not in complete:
+            continue
+        summary = by_path.get(str(Path(w.path).resolve()))
+        if summary is None or file_deletion.deleted(summary):
+            continue
+        root = wc.parse(summary.content)
+        if any(
+            n.type == "class_declaration" and wc._name_of(n) == w.owner and wc._top_level(n)
+            for n in cross_file_keys.walk(root)
+        ):
+            kept.append(w)
+    if not kept:
+        return
+    changed = [s for s in summaries if s.original_content != s.content]
+    _restore(changed)
+    for stub_pass in reversed(doubles or ()):
+        stub_pass.restore_all()
+    spelled = {str(Path(s.path).resolve()): s.path for s in summaries}
+    reasons = {
+        spelled.get(str(Path(w.path).resolve()), w.path): (
+            f"the class of the memoizing wrapper {w.label} stays after its member went, keeping "
+            "the fields and handler that held the value with nothing left reading them"
+        )
+        for w in kept
+    }
+    refused = sorted(reasons)
+    discarded = sorted({s.path for s in changed} - set(refused))
+    labels = ", ".join(w.label for w in kept)
+    logger.warning(
+        "refusing every edit for flag %r: the memoizing wrapper(s) %s went but their class "
+        "stays. %d file(s) were rolled back",
+        flag_key,
+        labels,
+        len(changed),
+    )
+    raise UnsafeRewriteError(
+        f"the memoizing wrapper(s) {labels} for flag {flag_key!r} went but their class stays "
+        "with the state that held the value, so the rewrite was rolled back along "
         f"with {len(discarded)} other file(s)",
         refused=refused,
         discarded=discarded,
@@ -4674,7 +5048,14 @@ def _check_object_reads(
     )
 
 
-def _table_holds(language: str, flag_key: str, repo_dir: str, entries: bool) -> dict[str, str]:
+def ts_table_keys_folding(accessors, gates, key_positions, negated_accessors):
+    """The calls the run's rules fold, for :mod:`flag_cleanup.ts_table_keys`."""
+    from flag_cleanup import ts_table_keys
+
+    return ts_table_keys.Folding.of(accessors, gates, key_positions, negated_accessors)
+
+
+def _table_holds(language: str, flag_key: str, repo_dir: str, entries: bool, folding=None) -> dict[str, str]:
     """The files whose flag-keyed table entry must stay, and why.
 
     See :mod:`flag_cleanup.ts_table_reads`: keeping an entry is always safe,
@@ -4682,7 +5063,7 @@ def _table_holds(language: str, flag_key: str, repo_dir: str, entries: bool) -> 
     """
     if language not in ("ts", "tsx", "js") or not entries:
         return {}
-    return ts_table_reads.holds(repo_dir, flag_key)
+    return ts_table_reads.holds(repo_dir, flag_key, folding)
 
 
 def _check_gates(
@@ -5067,7 +5448,166 @@ def _leading_comments(
         )
         if kept:
             reported[summary.path] = frozenset(row for c in kept for row in c.rows)
+        # A directive for the line below it (`//nolint`), above code this run
+        # deleted: it suppresses nothing now, so it goes; one above code the
+        # run only rewrote is reported. Whether the flag is still named
+        # elsewhere does not matter: the directive was about that line alone.
+        directives = stale_comments.leading_directives(summary.original_content, summary.content, grammar)
+        going_directives = [d for d in directives if d.goes]
+        if going_directives:
+            after = stale_comments.remove_directives(summary.content, grammar, going_directives)
+            if after is None:
+                going_directives = []
+            else:
+                git_ops.before_writing([summary.path])
+                with open(summary.path, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(after)
+                result[index] = Rewrite(summary.path, summary.original_content, after)
+                # A type checker's directive is a warning: the deleted code
+                # may have narrowed a type the code after it relies on.
+                rows.extend(
+                    (relative, stale_comments.DELETED_TYPE_CHECKER_DIRECTIVE_KIND, f"{d.before_line}: {d.text}")
+                    if stale_comments.type_checker_directive(d.text, grammar)
+                    else (relative, "removed comment", d.text)
+                    for d in going_directives
+                )
+                directives = stale_comments.leading_directives(summary.original_content, after, grammar)
+        kept_directives = [d for d in directives if not (going_directives and d.goes)]
+        rows.extend(
+            (
+                relative,
+                (
+                    stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_EMPTY_BLOCK_KIND
+                    if d.why == stale_comments.FILLS_BLOCK
+                    else stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_KIND
+                )
+                if stale_comments.type_checker_directive(d.text, grammar)
+                else stale_comments.KEPT_DIRECTIVE_EMPTY_BLOCK_KIND
+                if d.why == stale_comments.FILLS_BLOCK
+                else stale_comments.KEPT_DIRECTIVE_KIND,
+                f"{d.removal.line}: {d.text}",
+            )
+            for d in kept_directives
+        )
+        if kept_directives:
+            reported[summary.path] = reported.get(summary.path, frozenset()) | {d.removal.line for d in kept_directives}
+        # A type-checker directive trailing the line it covers (Python's
+        # `# type: ignore`), on a line the run rewrote: reported beside them.
+        typed = stale_comments.trailing_type_ignores(summary.original_content, result[index].content, grammar)
+        rows.extend((relative, stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_KIND, f"{line}: {text}") for line, text in typed)
+        if typed:
+            reported[summary.path] = reported.get(summary.path, frozenset()) | {line for line, _ in typed}
+        # One the engine removed with a declaration it inlined into the uses.
+        removed = stale_comments.removed_type_ignores(
+            summary.original_content, result[index].content, grammar, facts["bound"]
+        )
+        # And one the engine cut from a statement it kept (a line its boolean
+        # simplification deleted): the error may still be in what is left.
+        removed += [
+            cut
+            for cut in stale_comments.cut_type_ignores(summary.original_content, result[index].content, grammar)
+            if cut not in removed
+        ]
+        rows.extend(
+            (relative, stale_comments.REMOVED_TYPE_CHECKER_DIRECTIVE_KIND, f"{line}: {text}") for line, text in removed
+        )
+        # A directive this pass deleted and that row names is listed there
+        # only: "removed, it suppressed nothing" is not what happened to it.
+        for line, text in removed:
+            for plain in (
+                (relative, "removed comment", text),
+                (relative, stale_comments.DELETED_TYPE_CHECKER_DIRECTIVE_KIND, f"{line}: {text}"),
+            ):
+                if plain in rows:
+                    rows.remove(plain)
     return result, tuple(rows), reported
+
+
+def _remove_removed_branch_comments(
+    summaries,
+    paths: list[str],
+    unprocessable: Iterable[str],
+    deleted: set[str],
+    language: str,
+    flag_key: str,
+    treatment: bool,
+    repo_dir: str,
+    known_flag_keys: Iterable[str] = (),
+    reported: dict[str, frozenset[int]] | None = None,
+    wrapper_rows: list | None = None,
+) -> tuple[list, tuple[tuple[str, str, str], ...], dict[str, frozenset[int]], list]:
+    """Delete each comment on code this run changed whose every sentence
+    describes the branch it removed (see
+    :func:`flag_cleanup.stale_comments.removed_branch_comments`), under the
+    same condition as :func:`_remove_stale_comments`: nothing in this pass
+    still names the flag. Each is a ``(path, DELETED_REMOVED_BRANCH_KIND,
+    "<line>: <comment>")`` row, the line being the comment's in the original
+    file. Also returns ``reported`` (the lines of comments reported already,
+    per path) moved up past the deleted lines, and ``wrapper_rows`` with each
+    C# prose row re-pointed the same way."""
+    reported = dict(reported or {})
+    wrapper_rows = list(wrapper_rows or [])
+    if _flag_still_named(summaries, paths, unprocessable, deleted, flag_key):
+        return summaries, (), reported, wrapper_rows
+    shifts: dict[str, tuple[str, list]] = {}
+    others = frozenset(known_flag_keys)
+    result = list(summaries)
+    rows: list[tuple[str, str, str]] = []
+    for index, summary in enumerate(result):
+        if summary.original_content == summary.content or not summary.content:
+            continue
+        grammar = _grammar_of(summary.path, language)
+        if grammar in _TEMPLATE_LANGUAGES or not _LANGUAGES[grammar].owns(summary.path):
+            continue
+        skip = reported.get(summary.path, frozenset())
+        bom = summary.content.startswith("\ufeff")
+        content = summary.content[1:] if bom else summary.content
+        original = summary.original_content[1:] if summary.original_content.startswith("\ufeff") else summary.original_content
+        found = stale_comments.removed_branch_comments(
+            original, content, grammar, flag_key, treatment, skip, others
+        )
+        if not found:
+            continue
+        after = stale_comments.remove_removed_branch(content, grammar, [r for r, _ in found])
+        if after is None:
+            continue
+        if bom:
+            after = "\ufeff" + after
+        git_ops.before_writing([summary.path])
+        with open(summary.path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(after)
+        result[index] = Rewrite(summary.path, summary.original_content, after)
+        relative = os.path.relpath(summary.path, repo_dir)
+        rows.extend(
+            (relative, stale_comments.DELETED_REMOVED_BRANCH_KIND, f"{line or r.line}: {r.text}")
+            for r, line in found
+        )
+        if skip:
+            reported[summary.path] = _moved_rows(skip, content, after)
+        shifts[str(Path(summary.path).resolve())] = (after, [r for r, _ in found])
+    if shifts:
+        moved = []
+        for row in wrapper_rows:
+            edited = shifts.get(row.path) if row.reason == wrapper_inline.RESIDUE_PROSE else None
+            if edited is None:
+                moved.append(row)
+                continue
+            line = stale_comments.follow(row.text, *edited)
+            if line is not None:
+                moved.append(replace(row, line=line) if line else row)
+        wrapper_rows = moved
+    return result, tuple(rows), reported, wrapper_rows
+
+
+def _moved_rows(rows: frozenset[int], before: str, after: str) -> frozenset[int]:
+    """1-based ``rows`` of ``before``, at their lines in ``after``; a row
+    that is gone is dropped."""
+    matcher = difflib.SequenceMatcher(None, before.split("\n"), after.split("\n"), autojunk=False)
+    moved: set[int] = set()
+    for tag, i1, i2, j1, _j2 in matcher.get_opcodes():
+        if tag == "equal":
+            moved.update(row - i1 + j1 for row in rows if i1 < row <= i2)
+    return frozenset(moved)
 
 
 def _remove_stale_comments(
@@ -6038,16 +6578,40 @@ def _rename_kept_titles(
     return result, tuple(rows)
 
 
+def _refuse_unresolved_doubles(unresolved: dict[str, list[str]], display_name: str, flag_key: str) -> None:
+    """Refuse when a test double answers the accessor by key in a shape the
+    pass could not resolve: the fold would leave it and its tests running the
+    removed branch, or rewrite its specification into one that fails."""
+    if not unresolved:
+        return
+    raise UnsafeRewriteError(
+        f"the {display_name} transform refused flag {flag_key!r}: a test double "
+        "answers the flag accessor by flag key, which the removal cannot resolve; "
+        "remove the flag from the tests first ("
+        + "; ".join(f"{path}: {'; '.join(texts)}" for path, texts in sorted(unresolved.items()))
+        + ")",
+        refused=sorted(unresolved),
+        discarded=[],
+    )
+
+
 def _reader_key_texts(
     resolution: cross_file_keys.Resolution, paths: list[str]
 ) -> dict[str, frozenset[str]]:
     """Per reader among ``paths``, the argument texts that mean this flag's
     key: ``FlagKeys.NewCheckout``."""
     found: dict[str, frozenset[str]] = {}
+    # C#: a mock setup naming the key (`Setup(x => x.IsEnabled(Keys.X))`) is an
+    # expression tree, no read; the resolution proved what it names all the same.
+    described: dict[str, set[str]] = {}
+    for refusal in resolution.refusals:
+        if refusal.described:
+            described.setdefault(str(Path(refusal.path).resolve()), set()).add(refusal.described)
     for path in paths:
-        references = resolution.readers.get(str(Path(path).resolve()), ())
-        if references:
-            found[path] = frozenset(_reference_text(ref) for ref in references)
+        resolved = str(Path(path).resolve())
+        texts = {_reference_text(ref) for ref in resolution.readers.get(resolved, ())} | described.get(resolved, set())
+        if texts:
+            found[path] = frozenset(texts)
     return found
 
 
@@ -7317,10 +7881,11 @@ _BOUND_ACROSS_FILES = {
 
 
 #: A local bound to a boolean literal on a line of its own, as the inliners
-#: of :func:`_inline_bound_reads` find it: ``const on = true;``, ``on = True``.
+#: of :func:`_inline_bound_reads` find it: ``const on = true;``, ``on = True``,
+#: a trailing comment allowed (``x: str = True  # type: ignore[assignment]``).
 _LITERAL_DECLARATION = re.compile(
     r"^[ \t]*(?:(?:export[ \t]+)?(?:const|let|var)[ \t]+)?([A-Za-z_$][\w$]*)[ \t]*(?::[^=\n]*)?="
-    r"[ \t]*(?:true|false)[ \t]*;?[ \t]*\r?$",
+    r"[ \t]*(?:true|false)[ \t]*;?[ \t]*(?:(?:#|//)[^\n]*)?\r?$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -7944,6 +8509,9 @@ def _remove_stranded_bindings(
                 bindings.append((relative, DECLARED_LOAD, c.declared))
                 if c.replacement is None:
                     continue
+            if grammar == "python" and c.kind == "variable" and c.replacement is not None:
+                bindings.append((relative, "marked local", c.replacement.strip()))
+                continue
             bindings.append(
                 (relative, "module marker" if c.replacement == MODULE_MARKER else kept, c.replacement)
                 if c.replacement is not None
@@ -7999,8 +8567,8 @@ def _unread_private_members(
     summaries, language: str, repo_dir: str
 ) -> tuple[tuple[str, str, str], ...]:
     """``(path, "unread member", label)`` for each TypeScript, JavaScript,
-    Java or Kotlin private member, and each Dart private field, the fold left
-    unread.
+    Java or Kotlin private member, and each Dart or C# private field, the fold
+    left unread.
     Nothing is written."""
     found: list[tuple[str, str, str]] = []
     eligibility = jvm_class_eligibility.Eligibility(repo_dir)
@@ -8016,6 +8584,8 @@ def _unread_private_members(
             labels = jvm_unread_members.unread_members(
                 summary.original_content, summary.content, grammar, eligibility
             )
+        elif grammar == "csharp":
+            labels = cs_unread_fields.unread_fields(summary.original_content, summary.content)
         else:
             continue
         relative = os.path.relpath(summary.path, repo_dir)
@@ -8188,7 +8758,9 @@ def _settle_test_doubles(
     Kept, every edited file becomes a summary whose "before" is the
     customer's own text, so the diff, Gate 1 and the rollback all see it.
     """
-    passes = [p for p in doubles or () if p.originals]
+    # A pass may only report (a test left for the customer's CI to judge,
+    # `cs_loose_defaults`): its rows count without an edit.
+    passes = [p for p in doubles or () if p.originals or getattr(p, "removals", None)]
     if not passes:
         return summaries, ()
     # A file the engine could not process is reported as left untouched. A
@@ -8196,7 +8768,7 @@ def _settle_test_doubles(
     # "original" is the first pass's output.
     for stub_pass in reversed(passes):
         stub_pass.withdraw(unprocessable)
-    passes = [p for p in passes if p.originals]
+    passes = [p for p in passes if p.originals or getattr(p, "removals", None)]
     if not passes:
         return summaries, ()
     changed = [s for s in summaries if s.original_content != s.content]
@@ -8439,6 +9011,22 @@ def _gated_const_reads(
     return kept
 
 
+def _dead_reference_survived(
+    original: str,
+    rewritten: str,
+    language: str,
+    flag_key: str,
+    accessors: tuple[str, ...],
+    treatment: bool,
+    negated: tuple[str, ...],
+) -> bool:
+    """:func:`key_const.dead_reference_survived`, judged as Gate 2 judged the
+    file: ``accessors`` holds the negated names too, read as the opposite of
+    the served value (:func:`rule_synthesis.negating`)."""
+    with rule_synthesis.negating(negated):
+        return key_const.dead_reference_survived(original, rewritten, language, flag_key, accessors, treatment)
+
+
 def _partition_by_const_safety(
     paths: list[str],
     language: str,
@@ -8620,7 +9208,7 @@ def _execute(
             **argument_flags,
         )
         try:
-            return execute_piranha(args)
+            summaries = execute_piranha(args)
         except BaseException as exc:  # noqa: BLE001 - see below
             # pyo3 surfaces a Rust panic as pyo3_runtime.PanicException, which
             # derives from BaseException rather than Exception, so it can only
@@ -8635,6 +9223,11 @@ def _execute(
             raise PiranhaTransformError(
                 f"Piranha aborted while removing {flag_key!r} from {repo_dir}: {exc}"
             ) from exc
+        # What each run saw and wrote: Gate 1 judges a C# test the grammar
+        # misgroups by the tree the engine folded along.
+        for summary in summaries:
+            syntax.record_engine_view(summary.path, summary.original_content, summary.content)
+        return summaries
 
 
 def _print_width_facts(paths: list[str], repo_dir: str) -> dict[str, list[dict[str, str]]]:

@@ -174,6 +174,8 @@ class _Callee:
     scope: Node | None = None
     #: The declaring file, as the resolver read it; ``""`` when unknown.
     path: str = ""
+    #: Each import on the chain, as ``(reader, specifier, the file it resolved to)``.
+    hops: frozenset[tuple[str, str, str]] = frozenset()
 
 
 def drop_default_arguments(
@@ -805,7 +807,7 @@ class _Resolver:
             return None
         local = specifier.child_by_field_name("alias") or imported
         return self._exported(
-            self.path, specifier_text, _text(imported, self.data), component, (), {_text(local, self.data)}
+            self.path, specifier_text, _text(imported, self.data), component, (), {_text(local, self.data)}, ()
         )
 
     def _exported(
@@ -816,6 +818,7 @@ class _Resolver:
         component: bool,
         modules: tuple[str, ...],
         names: set[str],
+        hops: tuple[tuple[str, str, str], ...] = (),
     ) -> _Callee | None:
         """The function exported as ``name`` by the module ``specifier``
         names from ``reader``, followed through re-exports. ``modules`` and
@@ -863,8 +866,9 @@ class _Resolver:
             return None
         local, onward = found[0]
         modules, names = (*modules, str(resolved)), names | {name, local}
+        hops = (*hops, (reader, specifier, str(resolved)))
         if onward is not None:
-            return self._exported(str(resolved), onward, local, component, modules, names)
+            return self._exported(str(resolved), onward, local, component, modules, names, hops)
         binder = _sole_binder(local, root, data)
         if binder is None or binder.parent.type == "import_specifier" or _binding_scope(binder).type != "program":
             # A module exports only what its top level binds.
@@ -872,7 +876,7 @@ class _Resolver:
         callee = _declared_callee(binder, root, data, str(resolved), component)
         if callee is None:
             return None
-        return replace(callee, modules=frozenset(modules), names=frozenset(names))
+        return replace(callee, modules=frozenset(modules), names=frozenset(names), hops=frozenset(hops))
 
     def _default_props_near(self, callee: _Callee, local_name: str) -> bool:
         """Whether any file in the checkout that spells the component's name,
@@ -904,7 +908,7 @@ class _Resolver:
         that then asserts on the call or the props could see the argument go."""
         from flag_cleanup import ts_mock_config as config
 
-        if self.repo_dir is not None and config.everything_mocked(self.repo_dir):
+        if self.repo_dir is not None and config.everything_mocked(self.repo_dir) and not self._chain_kept(callee):
             # Automock, or a mapper to a mock: every module is a recording stand-in.
             return True, True
         mocked = False
@@ -941,11 +945,40 @@ class _Resolver:
                             mocked = True
                     elif target in callee.modules:
                         mocked = True
-                if verb == "spyOn" and len(passed) > 1:
+                if verb == "spyOn" and len(passed) > 1 and not _spies_on_a_global(passed[0], root):
                     named = config.plain_string(passed[1])
                     if named is None or named in callee.names:
                         return mocked, True
         return mocked, False
+
+    def _chain_kept(self, callee: _Callee) -> bool:
+        """Whether every runner config that could remap a module only spells
+        aliases, mappers and setup files (:func:`ts_mock_config.remap_configs`)
+        and each of their entries that matches a specifier on the callee's
+        import chain maps it to the very file this resolved: so the module the
+        test runs is the declaration read here (``'@': resolve(__dirname,
+        './src')``), never a stand-in. A setup file's mock calls are scanned
+        with every other file's, below."""
+        from flag_cleanup import ts_driven_clients
+        from flag_cleanup import ts_mock_config as config
+
+        if self.repo_dir is None or not callee.hops:
+            return False
+        if config.remap_configs(self.repo_dir) is None:
+            return False
+        entries = ts_driven_clients.every_alias(self.repo_dir)
+        if entries is None:
+            return False
+        state = ts_driven_clients._state(self.repo_dir)
+        state.refresh()
+        for _reader, specifier, resolved in callee.hops:
+            for alias in entries:
+                edges = ts_driven_clients._edges(alias, specifier, state.listing)
+                if edges == []:
+                    continue
+                if edges is None or any(str(Path(e).resolve()) != str(Path(resolved).resolve()) for e in edges):
+                    return False
+        return True
 
     def _resolve_mocked(self, path: str, argument: Node) -> tuple[bool, str | None]:
         """Whether a mock's specifier is computed, and the file it names (None
@@ -954,6 +987,15 @@ class _Resolver:
         if specifier is None:
             return True, None
         target = cross_file_ts.resolve_specifier(path, specifier, self.repo_dir, solution=True)
+        if target is None and self.repo_dir is not None and not specifier.startswith((".", "/")):
+            # A file no tsconfig project includes (`tests/setup.ts`) resolves
+            # `@/…` only through the runner's alias, as its mock does.
+            from flag_cleanup import ts_table_importers
+
+            mapped = ts_table_importers._alias_files(specifier, ts_table_importers._alias_state(self.repo_dir), {})
+            if mapped is None or len(set(mapped)) > 1:
+                return True, None  # where it lands cannot be told: any module
+            target = mapped[0] if mapped else None
         return False, (str(Path(target).resolve()) if target is not None else None)
 
     def _scan(self) -> list[tuple[str, str, str]]:
@@ -993,6 +1035,38 @@ _MOCKERS = frozenset({"mock", "doMock", "unstable_mockModule", "setMock"})
 
 #: Packages whose renderer exposes the props of the elements it is handed.
 _SHALLOW_RENDERERS = frozenset({"enzyme", "react-test-renderer/shallow", "react-shallow-renderer"})
+
+
+#: Host and language globals: no module's exports live on one, so a spy on
+#: any of their members (`vi.spyOn(console, level)`) replaces nothing a
+#: module exports.
+_GLOBAL_OBJECTS = frozenset(
+    {
+        "console", "Math", "JSON", "Date", "Object", "Array", "Promise", "Reflect", "Intl", "Number", "String",
+        "document", "navigator", "localStorage", "sessionStorage", "history", "location", "performance",
+        "crypto", "process",
+    }
+)
+
+
+def _spies_on_a_global(target: Node, root: Node) -> bool:
+    """Whether a ``spyOn`` target is one of :data:`_GLOBAL_OBJECTS` by its
+    global name (nothing in the file binds that name)."""
+    while target.type in ("parenthesized_expression", "as_expression", "non_null_expression") and target.named_children:
+        target = target.named_children[0]
+    if target.type != "identifier" or target.text.decode() not in _GLOBAL_OBJECTS:
+        return False
+    name = target.text
+    return not any(n.type == "identifier" and n.text == name for n in _binders(root))
+
+
+def _binders(root: Node) -> list[Node]:
+    from flag_cleanup import ts_syntax
+
+    return ts_syntax.binding_nodes(root) + [
+        n for n in _walk(root)
+        if n.type == "identifier" and n.parent is not None and n.parent.type in ("import_specifier", "import_clause", "namespace_import")
+    ]
 
 
 def _called_name(callee: Node | None) -> str | None:

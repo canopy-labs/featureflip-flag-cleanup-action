@@ -25,6 +25,8 @@ import hashlib
 import io
 import symtable
 import tokenize
+from collections import Counter
+from functools import lru_cache
 
 from flag_cleanup import python_view
 
@@ -266,6 +268,382 @@ def _inline_once(
     return None
 
 
+def settled_bindings(source: str, before: str | None = None) -> frozenset[tuple[int, int]]:
+    """``(line, column)`` of each literal binding that is a FINISHED fold.
+
+    ``x = True`` in one arm of an ``if``/``elif``/``else`` chain (or one
+    ``case`` of a ``match``) whose other arm binds ``x`` to something else
+    cannot be inlined: at the reads after
+    the chain either value may arrive, so the local and its readers have to
+    stay, and the fold is as complete as ``{"k": True}`` is. The residue gate
+    skips these; every other literal binding still counts.
+
+    Narrow on purpose, since every condition is what makes "either value may
+    arrive" true and leaving one out turns a stopped fold into a shipped one:
+
+    * the binding is a statement directly in one arm of the chain, inside a
+      function (``_confined_to_its_function`` holds: a plain local no nested
+      scope mentions);
+    * another arm binds the name directly too, to anything but the same
+      literal (``x = True`` in both arms is a constant, which the inliner's
+      refusal still reports), and holds no ``return``, ``raise``, ``break``
+      or ``continue`` that could keep its value from the reads after the
+      chain;
+    * every NAME token spelling the name in the function is one of those
+      bindings, a load, an attribute or a keyword name, so no ``except ... as``,
+      ``for``, ``del``, ``global`` or later re-binding hides anywhere (the
+      inliner's own completeness count);
+    * every load is after the chain, so none sees one arm's value alone: not
+      a read inside an arm, and not one before the chain that a loop could
+      bring back to;
+    * nothing in the function can make an arm, the chain or its reads dead:
+      no test of the function's own code holds a literal the transform wrote
+      (:func:`_written_tests`; ``before`` is the file the transform started
+      from, and without it every literal in a test counts), and no block on
+      the way from the function to the chain holds a statement that always
+      leaves (:func:`_leaves_early`).
+    """
+    kept = _kept_tests(before) if before is not None else frozenset()
+    if kept is None:
+        return frozenset()
+    return frozenset((line, column) for line, column, *_identity in _settled(source, kept))
+
+
+def new_settled_bindings(before: str, after: str) -> frozenset[tuple[int, int]]:
+    """:func:`settled_bindings` of ``after`` that the transform made.
+
+    The residue gate compares counts, so only these may be skipped, and only
+    in ``after``: a customer's literal binding that the fold merely turned
+    from unsettled into settled (it deleted a jump in the other arm, or a
+    read before the chain) would otherwise cancel a real residue elsewhere in
+    the file. Each literal binding ``before`` already had in a function (same
+    name, same value) is matched to one settled binding of ``after``, which is
+    then counted as before.
+    """
+    try:
+        tree = ast.parse(python_view.view(before))
+    except (SyntaxError, ValueError):
+        return frozenset()
+    kept = frozenset(_decided_tests(tree).items())
+    existing: dict[tuple[tuple[str, ...], str, bool], int] = {}
+    for node, path, _owner in _scoped_statements(tree):
+        binding = _literal_binding(node)
+        if binding is not None:
+            key = (path, binding[0], binding[1])
+            existing[key] = existing.get(key, 0) + 1
+    found = set()
+    for line, column, path, name, value in sorted(_settled(after, kept)):
+        key = (path, name, value)
+        if existing.get(key, 0):
+            existing[key] -= 1
+            continue
+        found.add((line, column))
+    return frozenset(found)
+
+
+#: ``((scope path, test text), count)`` for each test a file held a literal in.
+_Tests = frozenset[tuple[tuple[tuple[str, ...], str], int]]
+
+
+def _kept_tests(before: str) -> _Tests | None:
+    """:func:`_decided_tests` of ``before``, hashable; ``None`` if unparseable."""
+    try:
+        return frozenset(_decided_tests(ast.parse(python_view.view(before))).items())
+    except (SyntaxError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=16)
+def _settled(
+    source: str, kept: _Tests = frozenset()
+) -> frozenset[tuple[int, int, tuple[str, ...], str, bool]]:
+    """``(line, column, scope path, name, value)`` of each settled binding.
+    ``kept`` are the literal-holding tests the file had before the transform."""
+    try:
+        tree = ast.parse(python_view.view(source))
+    except (SyntaxError, ValueError):
+        return frozenset()
+    statements = _scoped_statements(tree)
+    # A function whose tests hold a literal the transform wrote settles
+    # nothing: the literal may make an arm, the chain or the reads after it
+    # dead, wherever it is (an enclosing `if`, a sibling `if ...: return`
+    # before the chain, a test between the chain and its reads). The test's
+    # text tells the transform's literal from the customer's: a literal
+    # replaced a read, so a written test is spelled differently from every
+    # test the file had.
+    # A nested `def`'s chain counts the tests of every scope around it too:
+    # a decided test there may keep the `def` itself from running.
+    written = _decided_tests(tree) - Counter(dict(kept))
+    unsettled = {path for path, _text in written}
+    # An `elif` is the only statement of its parent's `orelse` and starts in
+    # the parent's column; an `else:` holding a nested `if` is deeper, and is
+    # its own chain (measured, 3.12).
+    elifs = {
+        id(node.orelse[0])
+        for node, _path, _owner in statements
+        if isinstance(node, ast.If)
+        and len(node.orelse) == 1
+        and isinstance(node.orelse[0], ast.If)
+        and node.orelse[0].col_offset == node.col_offset
+    }
+    parents = {
+        id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+    }
+    pending: list[tuple[ast.stmt, str, bool, ast.AST, int, tuple[str, ...]]] = []
+    for node, path, owner in statements:
+        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Match):
+            arms = [case.body for case in node.cases]
+        elif isinstance(node, ast.If) and id(node) not in elifs:
+            arms = _chain_arms(node)
+        else:
+            continue
+        if any(path[:depth] in unsettled for depth in range(len(path) + 1)):
+            continue
+        if _leaves_early(node, parents):
+            continue
+        for index, arm in enumerate(arms):
+            for statement in arm:
+                binding = _literal_binding(statement)
+                if binding is None:
+                    continue
+                name, value = binding
+                if _arms_settle(owner, node, arms, index, statement, name, value):
+                    bindings = sum(len(_plain_bindings(each, name)) for each in arms)
+                    pending.append((statement, name, value, owner, bindings, path))
+    if not pending:
+        return frozenset()
+    # The scope and token checks need the symbol table and the tokens, so they
+    # run only for a binding the shape already settles.
+    analysis = _Analysis.of(source)
+    if analysis is None:  # pragma: no cover - parsed above
+        return frozenset()
+    found: set[tuple[int, int, tuple[str, ...], str, bool]] = set()
+    for statement, name, value, owner, bindings, path in pending:
+        if _confined_to_its_function(name, owner, analysis.table) is not None:
+            continue
+        first, last = _span_lines(owner)
+        counted = sum(
+            1 for spelled, row in analysis.tokens if spelled == name and first <= row <= last
+        )
+        if counted == len(analysis.loads(name, owner)) + _unrelated_uses(owner, name) + bindings:
+            found.add((statement.lineno, statement.col_offset, path, name, value))
+    return frozenset(found)
+
+
+def _chain_arms(node: ast.If) -> list[list[ast.stmt]]:
+    """The statement lists of an ``if``/``elif``/``else`` chain, in order."""
+    arms = [node.body]
+    tail = node.orelse
+    while len(tail) == 1 and isinstance(tail[0], ast.If) and tail[0].col_offset == node.col_offset:
+        arms.append(tail[0].body)
+        tail = tail[0].orelse
+    if tail:
+        arms.append(tail)
+    return arms
+
+
+def _decided_by_a_literal(test: ast.expr) -> bool:
+    """Whether ``test`` holds a ``True``/``False`` that may decide it:
+    anywhere, call arguments included (``isinstance(True, bool)``, ``max(True,
+    h)``, ``any([h, True])`` and ``not_(True)`` each decide the test from the
+    literal alone), and a lookup's default too (``obj.get(k, True)`` on an
+    object whose ``get`` returns its default, ``{}.get(k, True)`` or
+    ``getattr(o, "missing", True)`` all return the literal).
+    """
+    return any(
+        isinstance(node, ast.Constant) and isinstance(node.value, bool) for node in ast.walk(test)
+    )
+
+
+def _decided_tests(tree: ast.AST) -> Counter[tuple[tuple[str, ...], str]]:
+    """``(scope path, test text)`` of each test in ``tree`` that holds a
+    literal (:func:`_decided_by_a_literal`), counted.
+
+    A test is what decides which code of its function runs: an ``if``/``elif``
+    or ``while`` condition, an ``assert``, a ``for`` iterable (an empty one
+    skips the body and runs the ``else:``), a ``match`` subject and its
+    guards. A bare ``while True:`` is left out, since it makes no code inside
+    it dead (:func:`_leaves_early` asks whether the code after it is). A
+    literal anywhere else, an argument or a value, decides a value, which is
+    the same data flow this module never follows (``s = None`` then ``if
+    s:``), and a nested ``def``'s tests are its own function's.
+    """
+    found: Counter[tuple[tuple[str, ...], str]] = Counter()
+    for node, path, _owner in _scoped_statements(tree):
+        if isinstance(node, (ast.If, ast.Assert)):
+            tests = [node.test]
+        elif isinstance(node, ast.While):
+            tests = [] if _bare_true(node.test) else [node.test]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            tests = [node.iter]
+        elif isinstance(node, ast.Match):
+            tests = [node.subject, *(case.guard for case in node.cases if case.guard is not None)]
+        else:
+            continue
+        for test in tests:
+            if _decided_by_a_literal(test):
+                found[(path, ast.unparse(test))] += 1
+    return found
+
+
+def _bare_true(test: ast.expr) -> bool:
+    return isinstance(test, ast.Constant) and test.value is True
+
+
+def _leaves_early(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
+    """Whether a block on the way from the module down to ``node`` holds a
+    statement that always leaves it (:func:`_always_leaves`) and is not that
+    block's last: then the code after it never runs, ``node`` itself or the
+    reads after it. The way crosses the ``def`` around ``node`` and any
+    around that: a ``def`` after a ``return`` is never made."""
+    current = node
+    while (parent := parents.get(id(current))) is not None:
+        for block in _blocks(parent):
+            if any(statement is current for statement in block):  # identity: ast nodes
+                if any(_always_leaves(statement) for statement in block[:-1]):
+                    return True
+        current = parent
+    return False
+
+
+def _always_leaves(statement: ast.AST) -> bool:
+    """Whether control never reaches the statement after ``statement``.
+
+    A ``return``, ``raise``, ``break`` or ``continue``; an ``if`` whose every
+    branch leaves (an ``else:`` included); a ``try`` whose ``finally:`` leaves,
+    or whose body and every handler leave; a ``with`` whose body leaves; a
+    ``match`` whose last case is irrefutable (``case _:`` or a capture, with
+    no guard) and whose every case leaves; and a loop with no ``break`` of its
+    own whose ``else:`` leaves, or a ``while True:`` with no ``break`` (``while
+    not <read>:`` folded the wrong way round). A ``with`` is judged by its body
+    although a context manager can swallow an exception from it, which can
+    only over-refuse.
+    """
+    if isinstance(statement, _JUMPS):
+        return True
+    if isinstance(statement, ast.If):
+        return _block_leaves(statement.body) and _block_leaves(statement.orelse)
+    if isinstance(statement, (ast.Try, ast.TryStar)):
+        if _block_leaves(statement.finalbody):
+            return True
+        return _block_leaves(statement.body) and all(
+            _block_leaves(handler.body) for handler in statement.handlers
+        )
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return _block_leaves(statement.body)
+    if isinstance(statement, ast.Match):
+        last = statement.cases[-1] if statement.cases else None
+        irrefutable = (
+            last is not None
+            and last.guard is None
+            and isinstance(last.pattern, ast.MatchAs)
+            and last.pattern.pattern is None
+        )
+        return irrefutable and all(_block_leaves(case.body) for case in statement.cases)
+    if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+        if _breaks(statement.body):
+            return False
+        if isinstance(statement, ast.While) and _bare_true(statement.test):
+            return True
+        return _block_leaves(statement.orelse)
+    return False
+
+
+def _block_leaves(block: list[ast.stmt]) -> bool:
+    """Whether running ``block`` never reaches its end: some statement in it
+    always leaves. An empty block (no ``else:``) falls through."""
+    return any(_always_leaves(statement) for statement in block)
+
+
+def _breaks(body: list[ast.stmt]) -> bool:
+    """Whether ``body`` holds a ``break`` of its own loop: not one of a nested
+    loop, function or class."""
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Break):
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While, *_OWN_CODE)):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                stack.extend(node.orelse)  # a loop's `else:` belongs to the outer loop
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _plain_bindings(arm: list[ast.stmt], name: str) -> list[ast.stmt]:
+    """The statements directly in ``arm`` binding ``name`` alone."""
+    found = []
+    for statement in arm:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            target = statement.target
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == name:
+            found.append(statement)
+    return found
+
+
+#: Statements that leave an arm without reaching the code after the chain.
+_JUMPS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+#: Where a jump belongs to other code: a nested function or class.
+_OWN_CODE = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _jumps(arm: list[ast.stmt]) -> bool:
+    """Whether ``arm`` holds a ``return``, ``raise``, ``break`` or
+    ``continue`` anywhere outside a nested function or class.
+
+    An arm that may leave before the chain ends may never deliver its value
+    to the reads after it, and then the literal alone reaches them: the fold
+    is unfinished, not settled. Any jump at all disqualifies the arm, which
+    refuses some arms that do fall through on another path.
+    """
+    stack: list[ast.AST] = list(arm)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _JUMPS):
+            return True
+        if isinstance(node, _OWN_CODE):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _arms_settle(
+    owner: ast.AST,
+    chain: ast.If | ast.Match,
+    arms: list[list[ast.stmt]],
+    index: int,
+    statement: ast.stmt,
+    name: str,
+    value: bool,
+) -> bool:
+    """The shape half of :func:`settled_bindings`: the literal is its arm's
+    last binding of ``name``, another arm that falls through ends binding it
+    to something other than the same literal, and every read of it in the
+    function comes after the chain."""
+    if _plain_bindings(arms[index], name)[-1] is not statement:  # identity: ast nodes
+        return False
+    last = [
+        bindings[-1]
+        for position, arm in enumerate(arms)
+        if position != index and not _jumps(arm)
+        if (bindings := _plain_bindings(arm, name))
+    ]
+    if not any(
+        not (isinstance(other.value, ast.Constant) and other.value.value is value)  # identity: bools
+        for other in last
+    ):
+        return False
+    return all(load.lineno > chain.end_lineno for load in _Analysis.loads(name, owner))
+
+
 def unresolved_bindings(before: str, after: str) -> list[tuple[str, int, str]]:
     """``(name, line, why)`` for each name the transform newly bound to a
     literal that :func:`inline_literal_bindings` would leave standing.
@@ -279,7 +657,10 @@ def unresolved_bindings(before: str, after: str) -> list[tuple[str, int, str]]:
     if preexisting is None or analysis is None:
         return []
     found = []
+    settled = new_settled_bindings(before, after)
     for node, name, _value, owner in analysis.candidates(preexisting):
+        if (node.lineno, node.col_offset) in settled:
+            continue
         why = analysis.refusal(name, node, owner)
         if why is None and _whole_lines(analysis.data, analysis.lines, node) is None:
             why = "it shares its line with another statement"

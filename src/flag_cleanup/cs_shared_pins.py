@@ -23,9 +23,10 @@ Everything that has to hold, each checked rather than assumed:
 * The construction passes a plain ``bool`` parameter of its method (no
   ``ref``/``in``/``out``/``params``, no attribute), with a ``true`` or
   ``false`` default or none, and read nowhere else in the method. A comment
-  above it may name it only as ``<paramref name="p"/>``, which becomes
-  ``<c>p</c>``: a dangling ``<paramref>`` is CS1734, a dangling ``<param>``
-  CS1572, and any other mention is prose this cannot rewrite.
+  above it may name it only as ``<paramref name="p"/>``, deleted with its
+  sentence (:mod:`cs_doc_crefs`): a dangling ``<paramref>`` is CS1734, a
+  dangling ``<param>`` CS1572, and any other mention is prose this cannot
+  rewrite.
 * The method is ``public`` or ``internal``, has no attribute, is not generic,
   ``extern`` or ``partial``. Its class is a top-level class that is not
   ``partial`` or generic and that nothing derives from: ``static`` (the
@@ -61,6 +62,8 @@ from flag_cleanup import cs_param_pins, unused
 _OPAQUE = frozenset({"partial", "extern", "abstract", "virtual", "override", "private", "protected"})
 _RAZOR = (".razor", ".cshtml")
 _STRINGS = cs_param_pins._STRINGS
+#: An XML comment in a project file.
+_XML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 @dataclass
@@ -120,11 +123,13 @@ _PARAMREF = r'<paramref\s+name\s*=\s*"{name}"\s*/>'
 
 
 def _pin_of(
-    root: Node, data: bytes, construction: Node, passed: Node
+    root: Node, data: bytes, construction: Node, passed: Node, path: str, repo_dir: str
 ) -> tuple[str, cs_param_pins.CsPin, list[tuple[int, int, str]]] | None:
     """``(owner, pin, doc edits)`` for a construction in a public helper
     passing its parameter ``passed``, when the helper's own shape allows
-    one; the edits turn each ``<paramref>`` to it into ``<c>…</c>``."""
+    one; the edit deletes the sentence of each ``<paramref>`` to it, which
+    must be on a ``///`` line and may not take the whole doc comment from a
+    helper CS1591 would then report (:func:`cs_doc_crefs.refusal`)."""
     method = _method_of(construction)
     if method is None:
         return None
@@ -174,8 +179,21 @@ def _pin_of(
         for match in reference.finditer(comment):
             start = base + len(comment[: match.start()].encode("utf-8"))
             end = base + len(comment[: match.end()].encode("utf-8"))
-            docs.append((start, end, f"<c>{parameter}</c>"))
+            docs.append((start, end, match.group(0)))
         previous = previous.prev_sibling
+    if docs:
+        # A `<paramref>` to the parameter that goes is deleted with its sentence.
+        from flag_cleanup import cs_doc_crefs
+        from flag_cleanup.wrapper_csharp import _doc_block
+
+        block_start, block_end = _doc_block(data, docs[0][0])
+        if any(not (block_start <= s and e <= block_end) for s, e, _ in docs):
+            return None  # references in two doc comments: not told apart here
+        tags = list(dict.fromkeys(t.encode("utf-8") for _, _, t in docs))
+        if cs_doc_crefs.refusal(data, docs[0][0], tags, path, repo_dir) is not None:
+            return None
+        rewritten = cs_doc_crefs.delete_tags(data[block_start:block_end], tags)
+        docs = [(block_start, block_end, rewritten.decode("utf-8"))]
     pin = cs_param_pins.CsPin(
         _text(name_node, data), parameter, index, default, method.start_byte, "static" in words
     )
@@ -201,6 +219,8 @@ def _bound_to_owner(repo_dir: str, owner: str, sources: dict[str, str]) -> bool:
             text = wc._read(f.resolved)
         if text is None:
             return False
+        if name.endswith((".csproj", ".props", ".targets")) and "<![CDATA[" not in text:
+            text = _XML_COMMENT.sub("", text)  # MSBuild reads nothing in a comment (CDATA aside)
         if word.search(text) is None:
             continue
         if not name.endswith(".cs"):
@@ -446,6 +466,19 @@ def _named_only_as_owner(repo_dir: str, owner: str, owner_path: str, sources: di
                 if declarations > 1:
                     return False
                 continue
+            # Its own constructor or finalizer, directly in a class of the name.
+            if (
+                own
+                and parent.type in ("constructor_declaration", "destructor_declaration")
+                and parent.child_by_field_name("name") == node
+                and parent.parent is not None
+                and parent.parent.type == "declaration_list"
+                and parent.parent.parent is not None
+                and parent.parent.parent.type == "class_declaration"
+                and (named := parent.parent.parent.child_by_field_name("name")) is not None
+                and _text(named, data).removeprefix("@") == owner
+            ):
+                continue
             if parent.type == "member_access_expression" and parent.child_by_field_name("expression") == node:
                 continue
             if parent.type == "qualified_name" and parent.child_by_field_name("qualifier") == node:
@@ -686,7 +719,7 @@ def _pins(
             passed = mock_stubs._construction_parameter(node, known, data)
             if passed is None:
                 continue
-            found = _pin_of(root, data, node, passed)
+            found = _pin_of(root, data, node, passed, path, repo_dir)
             if found is not None:
                 owner = _top_level_class(_method_of(node), data)
                 body = owner.child_by_field_name("body")
@@ -844,7 +877,315 @@ def plan(
             result.rows.setdefault(path, []).append((mock_stubs.REBUILT, where))
         for path, spans in deleted.items():
             result.rows.setdefault(path, []).extend((mock_stubs.TEST, name) for _, _, name in spans)
+    for property_pin in _property_pins(repo_dir, helpers, owners):
+        before = {path: list(spans) for path, spans in result.edits.items()}
+        rows_before = {path: list(rows) for path, rows in result.rows.items()}
+        _plan_property(repo_dir, property_pin, kept, sources, helpers, result)
+        if any(_overlap(spans) for spans in result.edits.values()):
+            result.edits, result.rows = before, rows_before  # it would overlap another pin's edit
     return result if result.edits else None
+
+
+def _overlap(edits: list[tuple[int, int, str]]) -> bool:
+    """Whether two of ``edits`` overlap."""
+    ordered = sorted(set(edits))
+    return any(s2 < e1 for (_s1, e1, _), (s2, _e2, _) in zip(ordered, ordered[1:]))
+
+
+@dataclass(frozen=True)
+class _PropertyPin:
+    """A settable ``bool`` auto-property of a sealed host class read only as
+    the argument of the fakes the host builds (``new FixedGate(Gate)``)."""
+
+    path: str
+    owner: str
+    name: str
+    declaration: Node
+    #: The property's initial value, ``"false"`` when it has none.
+    default: str
+    #: Each argument that reads the property, in the host.
+    reads: tuple[Node, ...]
+    owner_span: tuple[int, int]
+
+
+_AUTO_ACCESSORS = (frozenset({"get", "set"}), frozenset({"get", "init"}))
+
+
+def _property_pin(
+    repo_dir: str, path: str, root: Node, data: bytes, owners: dict[str, tuple[str, bool]], passed: Node
+) -> _PropertyPin | None:
+    """The host property ``passed`` (a fake construction's one argument)
+    reads, when the host and the property allow a pin: a sealed,
+    non-partial, non-generic top-level class; a ``public``/``internal``
+    instance auto-property ``bool P { get; set; }`` (or ``init``), with no
+    attribute, a literal initializer or none, that no base may declare; and
+    no mention of ``P`` in the class but the arguments of such
+    constructions."""
+    from flag_cleanup import cross_file_csharp as xcs
+    from flag_cleanup import mock_stubs
+    from flag_cleanup import wrapper_csharp as wc
+
+    name = _text(passed, data).removeprefix("@")
+    owner = passed.parent
+    while owner is not None and owner.type not in _TYPE_DECLARATIONS:
+        owner = owner.parent
+    if owner is None or owner.type != "class_declaration":
+        return None
+    words = cs_param_pins._modifiers(owner, data)
+    if "sealed" not in words or words & {"partial", "static"}:
+        return None
+    if any(c.type in ("type_parameter_list", "attribute_list") for c in owner.children):
+        return None
+    parent = owner.parent
+    while parent is not None and parent.type == "declaration_list":
+        parent = parent.parent
+    if parent is None or parent.type not in ("compilation_unit", "namespace_declaration", "file_scoped_namespace_declaration"):
+        return None
+    owner_name = owner.child_by_field_name("name")
+    body = owner.child_by_field_name("body")
+    if owner_name is None or body is None:
+        return None
+    readers = wc._Readers(repo_dir)
+    readers.add(xcs._Reader(root, path, repo_dir))
+    if wc._pattern_binds(passed, name) or wc._binding(passed, name, readers, path, locals_only=True) is not None:
+        return None  # a local, parameter or primary parameter of the name
+    named = [m for m in body.named_children if name in wc._member_names(m)]
+    if len(named) != 1 or named[0].type != "property_declaration":
+        return None
+    declaration = named[0]
+    modifiers = cs_param_pins._modifiers(declaration, data)
+    if not modifiers & {"public", "internal"} or modifiers - {"public", "internal"}:
+        return None
+    if any(c.type == "attribute_list" for c in declaration.children):
+        return None
+    type_node = declaration.child_by_field_name("type")
+    accessors = declaration.child_by_field_name("accessors")
+    if type_node is None or _text(type_node, data) != "bool" or accessors is None:
+        return None
+    listed = [a for a in accessors.named_children if a.type == "accessor_declaration"]
+    kinds = set()
+    for accessor in listed:
+        if accessor.child_by_field_name("body") is not None or any(
+            c.type in ("arrow_expression_clause", "block", "attribute_list", "modifier") for c in accessor.children
+        ):
+            return None  # not auto, or an accessor of its own access
+        kinds.add(next((_text(c, data) for c in accessor.children if not c.is_named), ""))
+    if len(listed) != 2 or kinds not in _AUTO_ACCESSORS:
+        return None
+    value = declaration.child_by_field_name("value")
+    if value is None:
+        default = "false"
+    elif value.type == "boolean_literal":
+        default = _text(value, data)
+    else:
+        return None
+    if _may_implement(repo_dir, owner, name, data):
+        return None
+    # Every mention in the class: the declaration, or a fake's whole argument.
+    reads: list[Node] = []
+    for node in cs_param_pins._walk(owner):
+        if node.type != "identifier" or _text(node, data).removeprefix("@") != name:
+            continue
+        if node.parent is not None and node.parent.id == declaration.id:
+            continue
+        argument = node.parent
+        construction = argument.parent.parent if argument is not None and argument.parent is not None else None
+        if (
+            construction is None
+            or construction.type != "object_creation_expression"
+            or not _directly_in(node, (owner.start_byte, owner.end_byte))
+            or (found := mock_stubs._construction_parameter(construction, owners, data)) is None
+            or found.id != node.id
+        ):
+            return None
+        reads.append(node)
+    if not reads:
+        return None
+    return _PropertyPin(
+        path, _text(owner_name, data), name, declaration, default, tuple(reads), (owner.start_byte, owner.end_byte)
+    )
+
+
+def _property_pins(
+    repo_dir: str, helpers: dict[str, str], owners: dict[str, dict[str, tuple[str, bool]]]
+) -> list[_PropertyPin]:
+    """Each host property :func:`_property_pin` allows, once."""
+    from flag_cleanup import mock_stubs
+    from flag_cleanup import wrapper_csharp as wc
+
+    found: dict[tuple[str, int], _PropertyPin] = {}
+    for path, text in helpers.items():
+        known = owners.get(path) or {}
+        if not known:
+            continue
+        root = wc.parse(text)
+        if root.has_error:
+            continue
+        data = text.encode("utf-8")
+        for node in cs_param_pins._walk(root):
+            if node.type != "object_creation_expression":
+                continue
+            if mock_stubs._construction_value(node, known, data) is not mock_stubs._UNREADABLE:
+                continue
+            passed = mock_stubs._construction_parameter(node, known, data)
+            if passed is None:
+                continue
+            pin = _property_pin(repo_dir, path, root, data, known, passed)
+            if pin is not None:
+                found.setdefault((path, pin.declaration.start_byte), pin)
+    return list(found.values())
+
+
+def _property_writes(
+    repo_dir: str, pin: _PropertyPin, sources: dict[str, str]
+) -> dict[str, list[tuple[Node, str]]] | None:
+    """absolute path -> ``(statement, literal)`` for each ``recv.P = true|false;``
+    whose receiver is typed as the host (:func:`_receiver_word`); ``None``
+    when a mention through such a receiver (or one this cannot type) is
+    anything else, a string or markup may name it, or a file naming it
+    cannot be read. Another type's member of the name is skipped, and so is
+    a file that cannot hold a value of the host (:func:`_holders`)."""
+    from flag_cleanup import cross_file_csharp as xcs
+    from flag_cleanup import csharp_family
+    from flag_cleanup import source_index
+    from flag_cleanup import wrapper_csharp as wc
+
+    word = re.compile(rf"(?<![\w@])@?{re.escape(pin.name)}(?![\w])")
+    holders = _holders(repo_dir, pin.owner)
+    readers = wc._Readers(repo_dir)
+    found: dict[str, list[tuple[Node, str]]] = {}
+    for f in source_index.files(repo_dir, {".cs", *_RAZOR}, with_ignored=True):
+        text = sources.get(f.resolved)
+        if text is None:
+            text = wc._read(f.resolved)
+        if text is None:
+            return None
+        if word.search(text) is None:
+            continue
+        if not f.path.name.endswith(".cs"):
+            return None  # markup binding it by name
+        root = wc.parse(text)
+        data = text.encode("utf-8")
+        if root.has_error:
+            return None
+        own = f.resolved == pin.path
+        free = csharp_family.family_free(text, root, holders)
+        for node in cs_param_pins._walk(root):
+            if node.type in _STRINGS and word.search(_text(node, data)):
+                return None  # reflection by name may reach it, from any file
+            if free:
+                continue  # no value of the host can be here
+            if node.type != "identifier" or _text(node, data).removeprefix("@") != pin.name:
+                continue
+            if own and pin.owner_span[0] <= node.start_byte < pin.owner_span[1]:
+                continue  # judged by _property_pin
+            parent = node.parent
+            if parent is None:
+                return None
+            if parent.type == "member_binding_expression":
+                return None  # `h?.P`: a receiver this does not type
+            if parent.type == "assignment_expression" and parent.parent is not None and parent.parent.type == "initializer_expression":
+                return None  # `new Host { P = … }`
+            if parent.type != "member_access_expression" or parent.child_by_field_name("name") != node:
+                continue  # a bare name outside the class is something else
+            receiver = parent.child_by_field_name("expression")
+            readers.add(xcs._Reader(root, f.resolved, repo_dir))
+            typed = _receiver_word(receiver, readers, f.resolved, repo_dir, sources, returning=holders.returning)
+            if typed is None or typed == "dynamic":
+                return None
+            if typed != pin.owner:
+                continue  # another type's member of the name
+            assignment = parent.parent
+            literal = assignment.child_by_field_name("right") if assignment is not None else None
+            operator = assignment.child_by_field_name("operator") if assignment is not None else None
+            if (
+                assignment is None
+                or assignment.type != "assignment_expression"
+                or assignment.child_by_field_name("left") != parent
+                or operator is None
+                or _text(operator, data) != "="
+                or literal is None
+                or literal.type != "boolean_literal"
+                or assignment.parent is None
+                or assignment.parent.type != "expression_statement"
+                or assignment.parent.parent is None
+                or assignment.parent.parent.type not in ("block", "switch_section")
+            ):
+                # Read, or written other than as a statement of a literal in a
+                # block (an embedded one's deletion would hand its place to
+                # the next statement).
+                return None
+            found.setdefault(f.resolved, []).append((assignment.parent, _text(literal, data)))
+    return found
+
+
+def _plan_property(
+    repo_dir: str, pin: _PropertyPin, kept: str, sources: dict[str, str], helpers: dict[str, str], result: Plan
+) -> None:
+    """Add ``pin``'s edits and rows to ``result``, or nothing when it is
+    refused: every write of the kept value goes, a test writing the removed
+    one goes, each read takes the kept literal, and the property goes."""
+    from flag_cleanup import mock_stubs
+    from flag_cleanup import wrapper_csharp as wc
+
+    if pin.default != kept:
+        return  # a test relying on the default runs with the removed value it never chose
+    if not _bound_to_owner(repo_dir, pin.owner, sources):
+        return
+    texts = {**sources, **helpers}
+    writes = _property_writes(repo_dir, pin, texts)
+    if writes is None:
+        return
+    edits: dict[str, list[tuple[int, int, str]]] = {}
+    deleted: dict[str, list[tuple[int, int, str]]] = {}
+    statements = 0
+    for path, found in writes.items():
+        text = texts.get(path) or wc._read(path) or ""
+        data = text.encode("utf-8")
+        root = wc.parse(text)
+        for statement, value in found:
+            if value == kept:
+                start, end = unused._expand_to_whole_lines(data, statement.start_byte, statement.end_byte)
+                if cs_param_pins._holds_comment(root, start, end):
+                    return
+                edits.setdefault(path, []).append((start, end, ""))
+                statements += 1
+                continue
+            test = _enclosing_test(statement, data)
+            if test is None:
+                return  # the removed value set outside a test: nothing to delete
+            start, end = unused._expand_to_whole_lines(
+                data, mock_stubs._with_leading_comments(test, data), test.end_byte
+            )
+            if data[:start].endswith(b"\n\n") and data[end:].lstrip(b" \t").startswith(b"}"):
+                start -= 1
+            span = (start, end, _text(test.child_by_field_name("name"), data))
+            if span not in deleted.setdefault(path, []):
+                deleted[path].append(span)
+    for path, spans in deleted.items():
+        kept_edits = [e for e in edits.get(path, []) if not any(s <= e[0] and e[1] <= t for s, t, _ in spans)]
+        statements -= len(edits.get(path, [])) - len(kept_edits)
+        edits[path] = kept_edits + [(s, t, "") for s, t, _ in spans]
+    host = helpers[pin.path].encode("utf-8")
+    start, end = unused._expand_to_whole_lines(
+        host, mock_stubs._with_leading_comments(pin.declaration, host), pin.declaration.end_byte
+    )
+    if host[:start].endswith(b"\n\n") and host[end:].startswith(b"\n"):
+        end += 1
+    for path, spans in edits.items():
+        result.edits.setdefault(path, []).extend(spans)
+    result.edits.setdefault(pin.path, []).extend(
+        [(start, end, "")] + [(r.start_byte, r.end_byte, kept) for r in pin.reads]
+    )
+    said = f"removed with {statements} write{'' if statements == 1 else 's'} of `{kept}`" if statements else "removed"
+    result.rows.setdefault(pin.path, []).append(
+        (
+            mock_stubs.PINNED_PARAMETER,
+            f"{mock_stubs.code_span(f'{pin.owner}.{pin.name}')}: settable property {said}, the fake built with `{kept}`",
+        )
+    )
+    for path, spans in deleted.items():
+        result.rows.setdefault(path, []).extend((mock_stubs.TEST, name) for _, _, name in spans)
 
 
 def _enclosing_test(node: Node, data: bytes) -> Node | None:

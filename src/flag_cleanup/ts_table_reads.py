@@ -115,7 +115,7 @@ def _word(names: set[str]) -> re.Pattern[str]:
     return re.compile("(?<![\\w$])(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + ")(?![\\w$])")
 
 
-def holds(repo_dir: str, flag_key: str) -> dict[str, str]:
+def holds(repo_dir: str, flag_key: str, folding=None) -> dict[str, str]:
     """``{path: reason}`` for every file whose entry for ``flag_key`` must stay."""
     checkout = _Checkout(repo_dir)
     found: dict[str, str] = {}
@@ -143,20 +143,27 @@ def holds(repo_dir: str, flag_key: str) -> dict[str, str]:
                 found.setdefault(path, verdict)
             else:
                 candidates.append((path, verdict, _text(verdict)))
+    from flag_cleanup import ts_table_keys
+
+    keys = ts_table_keys.Prover(repo_dir, checkout.files(), flag_key, folding)
     for path, binder, name in candidates:
         if path in found:
             continue
-        why = _unexplained(checkout, path, binder, name)
+        why = _unexplained(checkout, path, binder, name, keys)
         if why is None and _exported(checkout.files()[path][1], binder, name):
             # Readers in other files: every module that can load this one must be
-            # resolved and read the table by literals only.
+            # resolved and read the table by keys this proves.
             from flag_cleanup import ts_table_importers
 
-            other = ts_table_importers.hold_reason(repo_dir, checkout.files(), path, {name})
+            other = ts_table_importers.hold_reason(
+                repo_dir, checkout.files(), path, {name}, keys=keys, cache=keys.importer_cache
+            )
             if other is not None:
                 why = f"is exported and {other}"
         if why is not None:
-            found[path] = f"the table `{name}` {why}"
+            found[path] = f"the table `{name}` {why}" + (
+                f" ({keys.first_failure})" if keys.first_failure is not None else ""
+            )
     return found
 
 
@@ -227,7 +234,7 @@ def _is_freeze(arguments: Node) -> bool:
     return function is not None and _text(function) == "Object.freeze"
 
 
-def _unexplained(checkout: _Checkout, declaring: str, binder: Node, name: str) -> str | None:
+def _unexplained(checkout: _Checkout, declaring: str, binder: Node, name: str, keys=None) -> str | None:
     """Why some mention of the table in its own file is not explained, else ``None``."""
     source, root = checkout.files()[declaring]
     if not any(c.type in ("import_statement", "export_statement", "export_assignment") for c in root.children):
@@ -240,14 +247,47 @@ def _unexplained(checkout: _Checkout, declaring: str, binder: Node, name: str) -
     data = source.encode("utf-8")
     pattern = _word({name})
     matches = {len(source[: m.start()].encode("utf-8")) for m in pattern.finditer(source)}
-    explained = _explained(root, data, {name}, binder)
-    specifiers = _specifier_ranges(root)
-    if {m for m in matches - explained if not any(a <= m < b for a, b in specifiers)}:
-        return "is mentioned in a way this cannot follow"
+    explained = _explained(root, data, {name}, binder, keys, declaring)
+    from flag_cleanup import ts_table_keys
+
+    skipped = _specifier_ranges(root) + comment_ranges(root) + ts_table_keys.string_ranges(root)
+    unexplained = sorted(m for m in matches - explained if not any(a <= m < b for a, b in skipped))
+    if unexplained:
+        return "is mentioned in a way this cannot follow" + _where(root, data, unexplained[0])
     return None
 
 
-def _explained(root: Node, data: bytes, names: set[str], binder: Node | None) -> set[int]:
+def _where(root: Node, data: bytes, offset: int) -> str:
+    """`` (line N: `text`)`` for the mention at ``offset``: what a reviewer looks for."""
+    line = data[:offset].count(b"\n") + 1
+    node = root.descendant_for_byte_range(offset, offset + 1)
+    if node is None or node.type != "identifier":
+        return f" (line {line})"
+    outer = _outer(node)
+    holder = outer.parent
+    shown = holder if holder is not None and holder.type in ("member_expression", "subscript_expression", "type_query", "spread_element") else outer
+    text = " ".join(_text(shown).split())
+    return f" (line {line}: `{text[:57] + '...' if len(text) > 60 else text}`)"
+
+
+def type_only(node: Node) -> bool:
+    """Whether ``node`` sits in a type query (``typeof X``, ``keyof typeof X``,
+    ``typeof import('./m')``): a type position, erased before the code runs, so
+    it reads and hands on nothing. No expression that runs can sit inside one."""
+    parent = node.parent
+    while parent is not None:
+        if parent.type == "type_query":
+            return True
+        parent = parent.parent
+    return False
+
+
+def comment_ranges(root: Node, shift: int = 0) -> list[tuple[int, int]]:
+    """Byte ranges of the comments under ``root``, moved by ``shift``: prose, not code."""
+    return [(n.start_byte + shift, n.end_byte + shift) for n in ts_syntax._walk(root) if n.type == "comment"]
+
+
+def _explained(root: Node, data: bytes, names: set[str], binder: Node | None, keys=None, path: str | None = None) -> set[int]:
     """Start offsets (in bytes) of the mentions of ``names`` that are acceptable."""
     constants = string_constants(root)
     explained: set[int] = set()
@@ -260,6 +300,9 @@ def _explained(root: Node, data: bytes, names: set[str], binder: Node | None) ->
         if binder is not None and node.id == binder.id:
             explained.add(node.start_byte)
             continue
+        if type_only(node):
+            explained.add(node.start_byte)  # `keyof typeof NAME`: erased
+            continue
         if parent.type == "export_specifier" and parent.child_by_field_name("name") == node and parent.child_by_field_name("alias") is None:
             explained.add(node.start_byte)  # `export { NAME }`: the declaration's own export
             continue
@@ -269,12 +312,19 @@ def _explained(root: Node, data: bytes, names: set[str], binder: Node | None) ->
             continue
         if holder.type == "member_expression" and holder.child_by_field_name("object") == outer:
             prop = holder.child_by_field_name("property")
-            if prop is not None and prop.type == "property_identifier" and _text(prop) not in _OBJECT_MEMBERS:
+            if (
+                prop is not None and prop.type == "property_identifier" and _text(prop) not in _OBJECT_MEMBERS
+                and (keys is None or keys.spelled(_text(prop)) is None)
+            ):
                 explained.add(node.start_byte)
         elif holder.type == "subscript_expression" and holder.child_by_field_name("object") == outer:
             index = holder.child_by_field_name("index")
             key = _key_text(index, constants)
-            if key is not None and key not in _OBJECT_MEMBERS:
+            if key is not None and key not in _OBJECT_MEMBERS and (keys is None or keys.spelled(key) is None):
+                # A read of the removed flag's own entry is no read this run folds.
+                explained.add(node.start_byte)
+            elif key is None and keys is not None and path is not None and keys.key(path, root, index) is None:
+                # Another module's constant, or a parameter whose callers are proven.
                 explained.add(node.start_byte)
     return explained
 

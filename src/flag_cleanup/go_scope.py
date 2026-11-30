@@ -20,6 +20,8 @@ declaration a use sees is not guessed at.
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -557,3 +559,1230 @@ class Packages:
         if len(hits) != 1 or hits[0] is None:
             return None
         return file, hits[0]
+
+
+# --- the key proof's Go profile (see :mod:`flag_cleanup.key_proof`) -----------------
+
+#: Written types a receiver of a read cannot have: strings, collections, patterns and
+#: the packages that test strings.
+_STRING_PACKAGES = frozenset({"strings", "regexp", "bytes", "unicode", "utf8", "strconv", "sort", "slices", "maps", "path", "filepath"})
+_NUMERIC = frozenset(
+    {"bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+     "float32", "float64", "complex64", "complex128", "byte", "rune", "error"}
+)
+_GO_LITERALS = frozenset({"true", "false", "nil", "int_literal", "float_literal", "imaginary_literal"})
+
+
+class KeyProfile:
+    """Go's answers for :func:`flag_cleanup.key_proof.key_refusal`.
+
+    Test code is a ``_test.go`` file or one under ``testdata/``, which Go never
+    compiles into a program. A method in any other file is test-only when its
+    receiver type is named nowhere but in test code and its own file
+    (:meth:`test_only`): no production code can make a value of it, so no
+    production call can run it. Names, directories and generated-code markers
+    decide nothing: Go compiles every such file into the package.
+    """
+
+    language = "go"
+
+    def __init__(self, repo_dir: str) -> None:
+        from flag_cleanup import source_index
+
+        self.repo_dir = repo_dir
+        self.packages = Packages(Path(source_index.checkout_root(repo_dir)))
+        self._declared: dict[str, tuple[list, str | None]] = {}
+        self._tests: dict[str, bool] = {}
+        self._test_types: dict[str, bool] = {}
+        #: The production files' text, read once (the profile lives for one content digest).
+        self._production_texts: list[tuple[str, str | None]] | None = None
+        self._values: dict[str, list[tuple[str, int]]] = {}
+
+    # -- declarations -------------------------------------------------------
+
+    def is_test(self, path: str, repo_dir: str) -> bool:
+        if path not in self._tests:
+            self._tests[path] = _go_test_file(path, repo_dir)
+        return self._tests[path]
+
+    def test_only(self, declaration, repo_dir: str) -> bool:
+        if self.is_test(declaration.path, repo_dir):
+            return True
+        receiver = declaration.node.child_by_field_name("receiver") if declaration.node.type == "method_declaration" else None
+        written = next((p.child_by_field_name("type") for p in receiver.named_children if p.type == "parameter_declaration"), None) if receiver is not None else None
+        if written is None:
+            return False
+        while written.type in ("pointer_type", "generic_type") and written.named_children:
+            written = written.named_children[0] if written.type == "generic_type" else written.named_children[-1]
+        if written.type != "type_identifier":
+            return False
+        return self._type_test_only(_text(written), declaration.path, repo_dir)
+
+    def _type_test_only(self, name: str, own: str, repo_dir: str) -> bool:
+        """Whether no production code can make a value of type ``name``.
+
+        Outside test code the type may be named only by its own declaration, by its
+        methods' receivers, and by functions (a mock's ``NewMock…`` constructor) that
+        themselves are named nowhere outside test code but their own declaration. Any
+        other mention (a ``var``, a composite literal, a conversion, ``new(T)``, a
+        field, another function's body) is a way production code may hold one.
+        """
+        return self._type_confined(name, repo_dir, set())
+
+    def _type_confined(self, name: str, repo_dir: str, pending: set[str]) -> bool:
+        """:meth:`_type_test_only` for ``name``; a mention inside a method of ANOTHER type
+        (a mock's ``EXPECT()`` building its expecter) needs that type confined too. A type
+        still being decided counts as confined: types named only by each other and by
+        tests are all out of production's reach."""
+        if name in self._test_types:
+            return self._test_types[name]
+        if name in pending:
+            return True
+        pending = pending | {name}
+        constructors: set[str] = set()
+        owners: set[str] = set()
+        mock = self._generated_mock(name, repo_dir)
+        # An exported type is the package's API: another module may build one. A
+        # generated mock is the exception, since unconfigured it panics or answers
+        # zero values on every call, so no program runs on one as its provider.
+        only = mock or not name[:1].isupper()
+        if only:
+            only = self._mentions_confined(name, repo_dir, constructors, type_name=name, owners=owners, exported=not mock)
+        if only:
+            only = all(
+                f not in ("main", "init")  # a program's entry runs, whoever names it
+                # An exported constructor is API, unless only a test's `T` can call it.
+                and (mock or not f[:1].isupper() or self._takes_testing(f, repo_dir))
+                and self._mentions_confined(f, repo_dir, set(), function=f)
+                for f in constructors
+            )
+        if only:
+            only = all(self._type_confined(o, repo_dir, pending) for o in owners)
+        if not (pending - {name}):
+            self._test_types[name] = only
+        return only
+
+    def _mentions_confined(
+        self,
+        word: str,
+        repo_dir: str,
+        constructors: set[str],
+        type_name: str | None = None,
+        function: str | None = None,
+        owners: set[str] | None = None,
+        exported: bool = False,
+    ) -> bool:
+        """Whether every production mention of ``word`` is one :meth:`_type_confined`
+        allows; ``exported`` makes a mention inside an exported method of another type
+        (one that may return a value of the type to any caller) production."""
+        pattern = re.compile(rf"(?<![\w]){re.escape(word)}(?![\w])")
+        for path, text in self._production_sources(repo_dir):
+            if text is None:
+                return False
+            if word not in text or not pattern.search(text):
+                continue
+            file = self.packages.file(Path(path), text)
+            if file is None or file.root.has_error:
+                return False
+            for node in cross_file_keys.walk(file.root):
+                if node.type not in ("identifier", "type_identifier", "field_identifier") or _text(node) != word:
+                    continue
+                top = node
+                while top.parent is not None and top.parent.type != "source_file":
+                    top = top.parent
+                if top.type == "type_declaration" and type_name is not None and any(
+                    (n := spec.child_by_field_name("name")) is not None and _text(n) == type_name
+                    for spec in _specs(top, "type_spec")
+                ) and len(_specs(top, "type_spec")) == 1:
+                    continue  # the type's own declaration
+                if top.type == "method_declaration" and type_name is not None:
+                    receiver = top.child_by_field_name("receiver")
+                    if receiver is not None and receiver.start_byte <= node.start_byte < receiver.end_byte:
+                        continue  # a method of the type
+                    receivers = {_text(t) for t in cross_file_keys.walk(receiver) if t.type == "type_identifier"} if receiver is not None else set()
+                    if type_name in receivers:
+                        continue  # inside a method of the type
+                    named = top.child_by_field_name("name")
+                    if exported and named is not None and _text(named)[:1].isupper():
+                        return False  # an exported method may hand one to any caller
+                    if owners is not None and len(receivers) == 1:
+                        owners |= receivers  # inside a method of another type: confined if that type is
+                        continue
+                if top.type == "function_declaration":
+                    named = top.child_by_field_name("name")
+                    if function is not None and named is not None and _text(named) == function:
+                        continue  # the function's own declaration
+                    if type_name is not None and named is not None:
+                        constructors.add(_text(named))
+                        continue
+                return False
+        return True
+
+    def _production_sources(self, repo_dir: str) -> list[tuple[str, str | None]]:
+        """``(path, text)`` of every production ``.go`` file, read once (the profile lives
+        for one content digest); ``None`` for one that cannot be read."""
+        from flag_cleanup import source_index
+
+        if self._production_texts is None:
+            self._production_texts = []
+            for source in source_index.files(repo_dir, (".go",), with_ignored=True):
+                path = str(source.path)
+                if self.is_test(path, repo_dir):
+                    continue
+                try:
+                    self._production_texts.append((path, Path(path).read_text(encoding="utf-8")))
+                except (OSError, UnicodeDecodeError):
+                    self._production_texts.append((path, None))
+        return self._production_texts
+
+    def _takes_testing(self, function: str, repo_dir: str) -> bool:
+        """Whether every declaration of ``function`` takes a ``*testing.T``, ``*testing.B``,
+        ``*testing.F`` or ``testing.TB``: a test helper, which only a test can hand one."""
+        pattern = re.compile(rf"\bfunc\s+{re.escape(function)}\b")
+        found = False
+        for path, text in self._production_sources(repo_dir):
+            if text is None:
+                return False
+            if function not in text or not pattern.search(text):
+                continue
+            file = self.packages.file(Path(path), text)
+            if file is None or file.root.has_error:
+                return False
+            for node in file.root.named_children:
+                if node.type != "function_declaration" or (n := node.child_by_field_name("name")) is None or _text(n) != function:
+                    continue
+                found = True
+                parameters = node.child_by_field_name("parameters")
+                kinds = {
+                    _text(t).replace(" ", "")
+                    for p in (parameters.named_children if parameters is not None else ())
+                    if p.type == "parameter_declaration" and (t := p.child_by_field_name("type")) is not None
+                }
+                if not kinds & {"*testing.T", "*testing.B", "*testing.F", "testing.TB"}:
+                    return False
+        return found
+
+    def _generated_mock(self, name: str, repo_dir: str) -> bool:
+        """Whether every declaration of type ``name`` is a generated mock: its file opens
+        with Go's generated-code marker naming a mock generator, and the type embeds or
+        holds a testify ``mock.Mock`` or holds a ``*gomock.Controller``."""
+        pattern = re.compile(rf"\btype\s+{re.escape(name)}\b|^\s*{re.escape(name)}\s", re.M)
+        found = False
+        for path, text in self._production_sources(repo_dir):
+            if text is None:
+                return False
+            if name not in text or not pattern.search(text):
+                continue
+            file = self.packages.file(Path(path), text)
+            if file is None or file.root.has_error:
+                return False
+            for node in cross_file_keys.walk(file.root):
+                if node.type != "type_spec" or (n := node.child_by_field_name("name")) is None or _text(n) != name:
+                    continue
+                found = True
+                if not _GENERATED_MOCK.search(text.split("\npackage ", 1)[0] if not text.startswith("package ") else ""):
+                    return False
+                body = node.child_by_field_name("type")
+                if body is None or body.type != "struct_type":
+                    return False
+                fields = [f for f in cross_file_keys.walk(body) if f.type == "field_declaration"]
+                if not any(
+                    (t := f.child_by_field_name("type")) is not None
+                    and (_text(t).lstrip("*") == "mock.Mock" or _text(t) == "*gomock.Controller")
+                    for f in fields
+                ):
+                    return False
+        return found
+
+    def base_names(self, declaration, repo_dir: str) -> set[str] | None:
+        """A Go type declares no interface it implements: no external type is known to
+        stand behind a no-op provider."""
+        return set()
+
+    def repository_declares(self, name: str, repo_dir: str) -> bool:
+        return True
+
+    def key_receivers(self, *_args) -> frozenset[str] | None:
+        return None
+
+    def value_bindings(self, repo_dir: str, name: str) -> list[tuple[str, int]]:
+        """Package-level ``var``/``const`` specs and struct fields named ``name``: a call of
+        the name may run the function value one holds."""
+        if name not in self._values:
+            from flag_cleanup import source_index
+
+            word = re.compile(rf"\b{re.escape(name)}\b")
+            found: list[tuple[str, int]] = []
+            for source in source_index.files(repo_dir, (".go",), with_ignored=True):
+                try:
+                    text = Path(source.path).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if name not in text or not word.search(text):
+                    continue
+                file = self.packages.file(Path(source.path), text)
+                if file is None:
+                    continue
+                for node in cross_file_keys.walk(file.root):
+                    if node.type in ("var_spec", "field_declaration"):
+                        if any(_text(n) == name for n in node.children_by_field_name("name")) and _may_hold_function(node):
+                            found.append((str(source.path), node.start_point[0] + 1))
+            self._values[name] = found
+        return self._values[name]
+
+    def declaration_refusal(self, declaration, repo_dir: str) -> str | None:
+        """A ``defer`` that assigns a named result changes what the function returns
+        after its ``return`` ran."""
+        result = declaration.node.child_by_field_name("result")
+        names = {
+            _text(n)
+            for p in (result.named_children if result is not None and result.type == "parameter_list" else ())
+            if p.type == "parameter_declaration"
+            for n in p.children_by_field_name("name")
+        }
+        if not names or declaration.body is None:
+            return None
+        for node in cross_file_keys.walk(declaration.body):
+            if node.type != "defer_statement":
+                continue
+            for inner in cross_file_keys.walk(node):
+                if inner.type in ("assignment_statement", "short_var_declaration", "inc_statement", "dec_statement"):
+                    target = inner.child_by_field_name("left") or (inner.named_children[0] if inner.named_children else None)
+                    if target is not None and any(c.type == "identifier" and _text(c) in names for c in cross_file_keys.walk(target)):
+                        return "assigns a named result in a `defer`, after the read is returned"
+        return None
+
+    def index_refusal(self, index: Node, declaration) -> str | None:
+        """A map built right there (a literal, or a local bound to one) is no flag store."""
+        operand = index.child_by_field_name("operand")
+        while operand is not None and operand.type == "parenthesized_expression" and operand.named_children:
+            operand = operand.named_children[0]
+        if operand is not None and operand.type == "composite_literal":
+            return "indexes a map literal with the key"
+        if operand is not None and operand.type == "identifier":
+            bound = local_binding(operand, _text(operand))
+            if bound is not None and bound.value is not None and bound.value.type in ("composite_literal", "call_expression"):
+                return "indexes a map the function builds itself with the key"
+        return None
+
+    def on_own_receiver(self, call: Node, declaration) -> bool:
+        function = call.child_by_field_name("function")
+        if function is None or function.type == "identifier":
+            return True
+        operand = function.child_by_field_name("operand") if function.type == "selector_expression" else None
+        receiver = declaration.node.child_by_field_name("receiver") if declaration.node.type == "method_declaration" else None
+        names = {_text(n) for p in (receiver.named_children if receiver is not None else ()) for n in p.children_by_field_name("name")}
+        return operand is not None and operand.type == "identifier" and _text(operand) in names
+
+    def visible(self, caller_path: str, declaration) -> bool:
+        return True
+
+    def declarations(self, repo_dir: str, name: str):
+        if name in self._declared:
+            return self._declared[name]
+        import re as _re
+
+        from flag_cleanup import key_proof, source_index
+
+        word = _re.compile(rf"\b{_re.escape(name)}\b")
+        spelled = _re.compile(rf"\bfunc\b[^\n{{]*?\b{_re.escape(name)}\s*[(\[]")
+        found: list = []
+        unparsed: str | None = None
+        for source in source_index.files(repo_dir, (".go",), with_ignored=True):
+            try:
+                text = Path(source.path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if not word.search(text):
+                continue
+            file = self.packages.file(Path(source.path), text)
+            if file is None:
+                continue
+            hits = []
+            for declaration in file.root.named_children:
+                if declaration.type not in ("function_declaration", "method_declaration"):
+                    continue
+                name_node = declaration.child_by_field_name("name")
+                if name_node is None or _text(name_node) != name:
+                    continue
+                hits.append(declaration)
+            if file.root.has_error and len(hits) < len(spelled.findall(text)) or any(h.has_error for h in hits):
+                unparsed = unparsed or str(source.path)
+                continue
+            for declaration in hits:
+                names: list[str | None] = []
+                stringy: list[bool] = []
+                binders: list[Node | None] = []
+                variadic = False
+                parameters = declaration.child_by_field_name("parameters")
+                for parameter in [] if parameters is None else parameters.named_children:
+                    if parameter.type not in ("parameter_declaration", "variadic_parameter_declaration"):
+                        continue
+                    variadic = variadic or parameter.type == "variadic_parameter_declaration"
+                    written = parameter.child_by_field_name("type")
+                    holds = written is None or _holds_string(written)
+                    slots = parameter.children_by_field_name("name") or [None]
+                    for slot in slots:
+                        names.append(None if slot is None else _text(slot))
+                        binders.append(slot)
+                        stringy.append(holds)
+                count = len(names)
+                found.append(
+                    key_proof.Declaration(
+                        str(source.path),
+                        declaration.start_point[0] + 1,
+                        tuple(names),
+                        tuple(stringy),
+                        declaration.child_by_field_name("body"),
+                        declaration,
+                        (count - 1, None) if variadic else (count, count),
+                        (file, binders),
+                        declaration.type == "function_declaration",
+                        variadic,
+                    )
+                )
+        self._declared[name] = (found, unparsed)
+        return found, unparsed
+
+    def uses(self, declaration, parameter: str) -> list[Node]:
+        body = declaration.body
+        return [
+            node
+            for node in cross_file_keys.walk(body)
+            if node.type == "identifier" and _text(node) == parameter
+        ]
+
+    def redeclares(self, node: Node) -> bool:
+        binders = local_binders(node, _text(node))
+        return not (
+            len(binders) == 1
+            and binders[0].parent is not None
+            and binders[0].parent.type in ("parameter_declaration", "variadic_parameter_declaration")
+        )
+
+    def in_closure(self, node: Node, declaration) -> bool:
+        parent = node.parent
+        while parent is not None and parent.id != declaration.node.id:
+            if parent.type == "func_literal":
+                return True
+            parent = parent.parent
+        return False
+
+    # -- shapes ---------------------------------------------------------------
+
+    def unwrap(self, node: Node) -> Node:
+        while node.parent is not None and node.parent.type == "parenthesized_expression":
+            node = node.parent
+        return node
+
+    def index_read(self, node: Node) -> Node | None:
+        parent = node.parent
+        if parent is not None and parent.type == "index_expression" and parent.child_by_field_name("index") == node:
+            return parent
+        return None
+
+    def overrides_index(self, repo_dir: str, tests: bool) -> bool:
+        return False  # Go has no operator overloading
+
+    def call_site(self, node: Node):
+        arguments = node.parent
+        if arguments is None or arguments.type != "argument_list":
+            return None
+        call = arguments.parent
+        if call is None or call.type != "call_expression":
+            return None
+        items = [c for c in arguments.named_children if c.type != "comment"]
+        if any(c.type == "..." for c in arguments.children):
+            return None  # a spread
+        function = call.child_by_field_name("function")
+        if function is None:
+            return None
+        if function.type == "identifier":
+            name = _text(function)
+        elif function.type == "selector_expression" and function.child_by_field_name("field") is not None:
+            name = _text(function.child_by_field_name("field"))
+        else:
+            return None
+        return name, [c.id for c in items].index(node.id), call
+
+    def place(self, node: Node, declaration) -> str | None:
+        node = self.unwrap(node)
+        parent = node.parent
+        if parent is not None and parent.type == "expression_list":
+            holder = parent.parent
+            if holder is not None and holder.type == "return_statement" and len(parent.named_children) == 1:
+                return "result"
+            if holder is not None and holder.type == "short_var_declaration" and holder.child_by_field_name("right") == parent:
+                return "result" if len(parent.named_children) == 1 and _returned_value(holder, declaration) else None
+            return None
+        if parent is not None and parent.type == "return_statement":
+            return "result"
+        if parent is not None and parent.type == "expression_statement":
+            return "discarded"
+        return None
+
+    def arguments(self, call: Node) -> list[Node]:
+        arguments = call.child_by_field_name("arguments")
+        return [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+
+    # -- resolution -------------------------------------------------------------
+
+    def reaches(self, call: Node, candidate, caller) -> bool:
+        """A bare call or one through a package import runs functions; one on a value, methods."""
+        function = call.child_by_field_name("function")
+        if function is not None and function.type == "selector_expression":
+            operand = function.child_by_field_name("operand")
+            on_package = (
+                operand is not None
+                and operand.type == "identifier"
+                and local_binding(operand, _text(operand)) is None
+                and (caller.context[0].clause is None or self.packages.package_var_binding(caller.context[0].directory, caller.context[0].clause, _text(operand)) is None)
+                and _imports(caller.context[0].root, _text(operand))
+            )
+            return candidate.top_level == on_package
+        return candidate.top_level
+
+    def only_repository(self, call: Node, declaration, repo_dir: str) -> bool:
+        """A bare call of a package function, or one through an import of a package of
+        this checkout: it reaches nothing but the repository's declarations."""
+        file = declaration.context[0]
+        function = call.child_by_field_name("function")
+        if function is not None and function.type == "identifier":
+            return local_binding(function, _text(function)) is None
+        if function is not None and function.type == "selector_expression":
+            operand = function.child_by_field_name("operand")
+            if operand is not None and operand.type == "identifier" and local_binding(operand, _text(operand)) is None:
+                return self.packages.imported(file, _text(operand)) is not None
+        return False
+
+    def _written(self, expression: Node, file: File) -> Node | str | None:
+        """What a receiver or argument name is declared as: its written type node, or
+        its value node when it has none. ``"import"`` for a package name."""
+        if expression.type == "identifier":
+            name = _text(expression)
+            bound = local_binding(expression, name)
+            if bound is None:
+                if file.clause is not None:
+                    site = self.packages.package_var_binding(file.directory, file.clause, name)
+                    if site is not None:
+                        return site[1].type if site[1].type is not None else site[1].value
+                return "import" if self.packages.imported(file, name) is not None or _imports(file.root, name) else None
+            return bound.type if bound.type is not None else bound.value
+        if expression.type == "selector_expression":
+            operand = expression.child_by_field_name("operand")
+            field_node = expression.child_by_field_name("field")
+            if operand is None or field_node is None or operand.type != "identifier":
+                return None
+            if local_binding(operand, _text(operand)) is None and (
+                self.packages.imported(file, _text(operand)) is not None or _imports(file.root, _text(operand))
+            ):
+                return "import"
+            owner = self.packages.static_type(operand, file)
+            if owner is None:
+                return None
+            written = self.packages.field_written(owner, _text(field_node))
+            return None if written is None else written[1]
+        return None
+
+    def receiver_refusal(self, call: Node, declaration, repo_dir: str) -> str | None:
+        file = declaration.context[0]
+        function = call.child_by_field_name("function")
+        if function is None or function.type != "selector_expression":
+            return "on no object this can resolve"
+        operand = function.child_by_field_name("operand")
+        while operand is not None and operand.type == "parenthesized_expression" and operand.named_children:
+            operand = operand.named_children[0]
+        if operand is None:
+            return "on no object this can resolve"
+        written = self._written(operand, file)
+        label = _text(operand)
+        field_name = function.child_by_field_name("field")
+        owner = self.packages.static_type(operand, file) if operand.type in ("identifier", "selector_expression") else None
+        if owner is not None and field_name is not None and self.packages.field_written(owner, _text(field_name)) is not None:
+            return f"on `{label}`, whose `{_text(field_name)}` is a field holding a function value, not a method"
+        if written == "import":
+            return f"on the package `{label}` rather than an object"
+        if written is None:
+            return f"on `{label}`, which resolves to no parameter, local, variable or field this can read"
+        kind = _receiver_kind(written)
+        if kind is None:
+            return f"on `{label}`, whose type is neither written nor a composite literal"
+        if _string_type(kind):
+            return f"on `{label}`, a `{_text(kind)}`, which holds or tests strings rather than reading flags"
+        return None
+
+    def declared_return(self, declaration) -> tuple[str, bool] | None:
+        """``(written result, whether it is a boolean)``: ``bool``, or ``(bool, error)``."""
+        result = declaration.node.child_by_field_name("result")
+        if result is None:
+            return ("no value", False)
+        text = re.sub(r"\s+", " ", _text(result)).strip()
+        if text == "bool":
+            return (f"a `{text}`", True)
+        kinds = [c.child_by_field_name("type") for c in result.named_children if c.type == "parameter_declaration"]
+        spelled = [re.sub(r"\s+", "", _text(k)) for k in kinds if k is not None]
+        return (f"a `{text}`", bool(spelled) and spelled[0] == "bool" and all(k == "error" for k in spelled[1:]) and len(spelled) <= 2)
+
+    def callee_name(self, call: Node) -> str:
+        function = call.child_by_field_name("function")
+        if function is None:
+            return ""
+        if function.type == "identifier":
+            return _text(function)
+        if function.type == "selector_expression":
+            field_node = function.child_by_field_name("field")
+            return _text(field_node) if field_node is not None else ""
+        return ""
+
+    def body_parts(self, declaration):
+        body = declaration.body
+        if body is None or body.type != "block":
+            return None
+        holder = next((c for c in body.named_children if c.type == "statement_list"), body)
+        return [c for c in holder.named_children if c.type != "comment"], None
+
+    def classify(self, statement: Node, declaration) -> tuple:
+        kind = statement.type
+        if kind == "return_statement":
+            listed = next((c for c in statement.named_children if c.type == "expression_list"), None)
+            exprs = list(listed.named_children) if listed is not None else [c for c in statement.named_children if c.type != "comment"]
+            return ("return", [_text(e) for e in exprs if e.type == "identifier"], exprs)
+        if kind == "expression_statement" and statement.named_children and statement.named_children[0].type == "call_expression":
+            return ("call", statement.named_children[0])
+        if kind == "defer_statement":
+            call = next((c for c in statement.named_children if c.type == "call_expression"), None)
+            return ("defer", call) if call is not None else ("other",)
+        if kind == "short_var_declaration":
+            left, right = statement.child_by_field_name("left"), statement.child_by_field_name("right")
+            names = [_text(c) for c in (left.named_children if left is not None else ()) if c.type == "identifier"]
+            values = list(right.named_children) if right is not None else []
+            return ("bind", names, values[0] if len(values) == 1 else None)
+        if kind == "if_statement" and statement.child_by_field_name("initializer") is None and statement.child_by_field_name("alternative") is None:
+            condition = statement.child_by_field_name("condition")
+            consequence = statement.child_by_field_name("consequence")
+            inner = []
+            if consequence is not None:
+                holder = next((c for c in consequence.named_children if c.type == "statement_list"), consequence)
+                inner = [c for c in holder.named_children if c.type != "comment"]
+            if (
+                condition is not None and condition.type == "binary_expression" and len(condition.named_children) == 2
+                and condition.named_children[0].type == "identifier" and condition.named_children[1].type == "nil"
+                and any(_text(c) == "!=" for c in condition.children)
+                and len(inner) == 1 and inner[0].type == "return_statement"
+                and all(e.type in _GO_INERT_LITERALS for e in self.classify(inner[0], declaration)[2])
+            ):
+                return ("guard", [_text(condition.named_children[0])])
+        if kind == "empty_statement":
+            return ("skip",)
+        return ("other",)
+
+    def inert(self, node: Node, declaration, names: frozenset[str]) -> bool:
+        while node.type == "parenthesized_expression" and node.named_children:
+            node = node.named_children[0]
+        if node.type in _GO_INERT_LITERALS:
+            return True
+        if node.type == "identifier":
+            return _text(node) in names or self._plain_parameter(declaration, _text(node))
+        if node.type == "binary_expression" and len(node.named_children) == 2 and any(_text(c) == "+" for c in node.children):
+            return all(self.inert(c, declaration, names) for c in node.named_children)
+        return False
+
+    def _plain_parameter(self, declaration, name: str) -> bool:
+        """A parameter (not the receiver) of a basic type, whose printing runs no method."""
+        parameters = declaration.node.child_by_field_name("parameters")
+        for item in parameters.named_children if parameters is not None else ():
+            if item.type != "parameter_declaration":
+                continue
+            if any(_text(n) == name for n in item.children_by_field_name("name")):
+                kind = item.child_by_field_name("type")
+                return kind is not None and _text(kind) in _GO_BASIC_TYPES
+        return False
+
+    def mentions(self, node: Node, name: str) -> bool:
+        return any(n.type == "identifier" and _text(n) == name for n in cross_file_keys.walk(node))
+
+    def returns(self, declaration, allowed: set[int]) -> int:
+        count = 0
+        stack = [declaration.body]
+        while stack:
+            node = stack.pop()
+            if node.id in allowed or node.type == "func_literal":
+                continue
+            if node.type == "return_statement":
+                count += 1
+            stack.extend(node.named_children)
+        return count
+
+    def lock(self, call: Node, declaration) -> bool:
+        return self._typed_method(call, declaration, _GO_LOCKS)
+
+    def sink(self, call: Node, declaration, repo_dir: str, inert: frozenset[str] = frozenset()) -> bool:
+        """A known logging or printing call (``log.Printf``, ``fmt.Println``, ``slog.Info``, a
+        method of a ``*slog.Logger``, ``*zap.Logger`` or ``*zap.SugaredLogger``), or a lock,
+        every argument of which is inert (:meth:`inert`) or a known logging field constructor
+        over inert values. A value of another type may run its ``String`` method when printed."""
+        file = declaration.context[0]
+        function = call.child_by_field_name("function")
+        if function is None or function.type != "selector_expression":
+            return False
+        operand = function.child_by_field_name("operand")
+        field_node = function.child_by_field_name("field")
+        if operand is None or field_node is None or operand.type not in ("identifier", "selector_expression"):
+            return False
+        imports = _go_imports(file.root)
+        if not all(self._sink_argument(a, declaration, inert, imports) for a in self.arguments(call)):
+            return False
+        method = _text(field_node)
+        name = _text(operand)
+        if operand.type == "identifier" and local_binding(operand, name) is None and name in imports:
+            return method in _GO_PACKAGE_SINKS.get(imports[name], ())
+        return self._typed_method(call, declaration, _GO_TYPE_SINKS)
+
+    def _sink_argument(self, argument: Node, declaration, inert: frozenset[str], imports: dict[str, str]) -> bool:
+        if self.inert(argument, declaration, inert):
+            return True
+        if argument.type != "call_expression":
+            return False
+        function = argument.child_by_field_name("function")
+        operand = function.child_by_field_name("operand") if function is not None and function.type == "selector_expression" else None
+        field_node = function.child_by_field_name("field") if function is not None and function.type == "selector_expression" else None
+        if operand is None or field_node is None or operand.type != "identifier" or _text(operand) not in imports:
+            return False
+        if (imports[_text(operand)], _text(field_node)) not in _GO_FIELD_CONSTRUCTORS:
+            return False
+        return all(self.inert(a, declaration, inert) for a in self.arguments(argument))
+
+    def _typed_method(self, call: Node, declaration, table: dict) -> bool:
+        """Whether ``call`` is a method, listed in ``table`` by (import path, type), of a value
+        whose written type is that type."""
+        file = declaration.context[0]
+        function = call.child_by_field_name("function")
+        operand = function.child_by_field_name("operand") if function is not None and function.type == "selector_expression" else None
+        field_node = function.child_by_field_name("field") if function is not None and function.type == "selector_expression" else None
+        if operand is None or field_node is None:
+            return False
+        written = self._written(operand, file)
+        if written is None or isinstance(written, str):
+            return False
+        kind = _receiver_kind(written)
+        while kind is not None and kind.type in ("pointer_type", "parenthesized_type") and kind.named_children:
+            kind = kind.named_children[-1]
+        if kind is None or kind.type != "qualified_type":
+            return False
+        package = kind.child_by_field_name("package")
+        type_name = kind.child_by_field_name("name")
+        root = self._home_root(kind)
+        imports = _go_imports(root) if root is not None else {}
+        if package is None or type_name is None or _text(package) not in imports:
+            return False
+        return _text(field_node) in table.get((imports[_text(package)], _text(type_name)), ())
+
+    def _external_receiver(self, call: Node, file: File) -> bool:
+        """Whether a method call's value is declared as a type of a package that is not this
+        checkout's (``c acme.Checker``)."""
+        function = call.child_by_field_name("function")
+        operand = function.child_by_field_name("operand") if function is not None and function.type == "selector_expression" else None
+        while operand is not None and operand.type == "parenthesized_expression" and operand.named_children:
+            operand = operand.named_children[0]
+        written = self._written(operand, file) if operand is not None else None
+        if written is None or isinstance(written, str):
+            return False
+        kind = _receiver_kind(written)
+        while kind is not None and kind.type in ("pointer_type", "parenthesized_type", "generic_type") and kind.named_children:
+            kind = kind.named_children[0] if kind.type == "generic_type" else kind.named_children[-1]
+        if kind is None or kind.type != "qualified_type":
+            return False
+        package = kind.child_by_field_name("package")
+        if package is None:
+            return False
+        root = self._home_root(kind)
+        home = next((f for f in self.packages._files.values() if f is not None and root is not None and f.root.id == root.id), None)
+        if home is None:
+            return False  # cannot tell which file's imports bind it: judged as before
+        return self.packages.imported(home, _text(package)) is None
+
+    def _home_root(self, node: Node) -> Node | None:
+        """The tree root of the file a written type sits in: a struct field's type may be
+        written in another file of the package, whose imports bind its package name."""
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        return root
+
+    def typed_sdk_read(self, call: Node, name: str, position: int, declaration, repo_dir: str, extensions: bool = True) -> bool:
+        """A known SDK read on a receiver whose written type is the SDK's (``*ld.LDClient``),
+        reached through an import of the SDK's path."""
+        return self._sdk_typed(call, name, position, declaration.context[0], extensions)
+
+    def _sdk_typed(self, call: Node, name: str, position: int, file: File, extensions: bool = True) -> bool:
+        from flag_cleanup import sdk_signatures
+
+        function = call.child_by_field_name("function")
+        operand = function.child_by_field_name("operand") if function is not None and function.type == "selector_expression" else None
+        while operand is not None and operand.type == "parenthesized_expression" and operand.named_children:
+            operand = operand.named_children[0]
+        written = self._written(operand, file) if operand is not None else None
+        if written is None or isinstance(written, str):
+            return False
+        kind = _receiver_kind(written)
+        while kind is not None and kind.type in ("pointer_type", "parenthesized_type") and kind.named_children:
+            kind = kind.named_children[-1]
+        if kind is None or kind.type != "qualified_type":
+            return False
+        package = kind.child_by_field_name("package")
+        type_name = kind.child_by_field_name("name")
+        if package is None or type_name is None:
+            return False
+        home = self._home_root(kind)
+        if home is None:
+            return False
+        for spec in cross_file_keys.walk(home):
+            if spec.type != "import_spec":
+                continue
+            path = spec.child_by_field_name("path")
+            alias = spec.child_by_field_name("name")
+            if path is None:
+                continue
+            imported = _text(path).strip('"`')
+            reads = [r for r in sdk_signatures.go_reads(_text(type_name), imported) if r.reads.get(name) == position]
+            if extensions and any(r.sdk in sdk_signatures.EXTENSIBLE for r in reads):
+                from flag_cleanup import key_proof
+
+                if key_proof.repository_extends_sdk(self.repo_dir, "go", (".go",)):
+                    reads = [r for r in reads if r.sdk not in sdk_signatures.EXTENSIBLE]
+            if not reads:
+                continue
+            spelled = _text(alias) if alias is not None else sdk_signatures.GO_PACKAGE_NAMES.get(reads[0].sdk)
+            if spelled == _text(package):
+                return True
+        return False
+
+    def inert_sibling(self, argument: Node, declaration, repo_dir: str) -> bool:
+        while argument.type == "parenthesized_expression" and argument.named_children:
+            argument = argument.named_children[0]
+        if argument.type in _GO_LITERALS:
+            return True
+        if argument.type not in ("identifier", "selector_expression"):
+            return False
+        written = self._written(argument, declaration.context[0])
+        if written is None or isinstance(written, str):
+            return False
+        kind = _receiver_kind(written)
+        if kind is None:
+            return written.type in _GO_LITERALS
+        return _non_string_type(kind, self.packages, declaration.context[0])
+
+    def describe(self, node: Node) -> str:
+        parent = node.parent
+        kind = parent.type if parent is not None else ""
+        if kind == "binary_expression":
+            operator = parent.child_by_field_name("operator")
+            op = _text(operator) if operator is not None else "?"
+            if op == "+":
+                return "builds another string from the key (`+`)"
+            if op in ("==", "!=", "<", ">", "<=", ">="):
+                return f"compares the key (`{op}`)"
+            return f"uses the key as an operand of `{op}`"
+        if kind in ("expression_switch_statement", "expression_case", "expression_list") and parent.parent is not None and parent.parent.type in ("expression_switch_statement", "expression_case"):
+            return "branches on the key (`switch`)"
+        if kind == "expression_switch_statement":
+            return "branches on the key (`switch`)"
+        if kind == "selector_expression":
+            return "reads a member of the key"
+        if kind in ("index_expression", "slice_expression"):
+            return "indexes into the key"
+        if kind in ("expression_list", "assignment_statement", "short_var_declaration", "var_spec"):
+            return "binds the key to another name"
+        if kind == "argument_list":
+            return "hands the key to a call this cannot follow (a spread, a conversion or a function value)"
+        return f"uses the key in a `{kind}`" if kind else "uses the key where this cannot follow"
+
+    def key_calls(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], opaque: list | None = None):
+        """``{position: arities}`` of the calls of ``accessor`` in one file handed the key (its
+        literal, or a name ending in one of ``constants``) at one of ``positions``; None
+        when the file does not parse whole."""
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        root = syntax._parse(text, "go")
+        if root.has_error:
+            return None
+        found: dict[int, set[int]] = {}
+        for node in cross_file_keys.walk(root):
+            if node.type != "call_expression":
+                continue
+            function = node.child_by_field_name("function")
+            if function is None:
+                continue
+            name = _text(function) if function.type == "identifier" else (
+                _text(function.child_by_field_name("field"))
+                if function.type == "selector_expression" and function.child_by_field_name("field") is not None
+                else ""
+            )
+            if name != accessor:
+                continue
+            items = self.arguments(node)
+            for position in positions:
+                if position >= len(items):
+                    continue
+                if opaque is not None:
+                    opaque.extend(_last_identifier(items[position]))  # a name: does it hold the key?
+                if _spells_key(items[position], key, constants):
+                    found.setdefault(position, set()).add(len(items))
+        return found
+
+
+    def key_call_forms(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]) -> frozenset[str] | None:
+        """How ``path``'s calls of ``accessor`` handed the key are made: ``"function"`` for a bare
+        call or one on an imported package (it runs a package-level function), ``"method"``
+        for one on a value (it runs a method), ``"sdk-method"`` for one on a value declared
+        as a known SDK type whose read of the name takes the key there, ``"unknown"`` when
+        it may be either. None when the file does not parse whole."""
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        file = self.packages.file(Path(path), text)
+        if file is None or file.root.has_error:
+            return None
+        root = file.root
+        imported: set[str] = set()
+        for spec in cross_file_keys.walk(root):
+            if spec.type != "import_spec":
+                continue
+            alias = spec.child_by_field_name("name")
+            written = spec.child_by_field_name("path")
+            if alias is not None:
+                imported.add(_text(alias))
+            elif written is not None:
+                # Only a package clause this can read names the import: the repository's
+                # own package's, or a known SDK's. A guess from the path's last segment
+                # (`…/internal/client` declaring `package ffclient`) is no name.
+                known = _package_clause(_text(written).strip('"`'), path)
+                if known is not None:
+                    imported.add(known)
+        forms: set[str] = set()
+        for node in cross_file_keys.walk(root):
+            if node.type != "call_expression":
+                continue
+            function = node.child_by_field_name("function")
+            if function is None:
+                continue
+            if function.type == "identifier":
+                # A local, a parameter or a short-var binding of the name holds a function
+                # value (`IsEnabled := f.IsEnabled`): it may run a method as well.
+                name = _text(function)
+                form = "unknown" if local_binding(function, name) is not None else "function"
+            elif function.type == "selector_expression" and function.child_by_field_name("field") is not None:
+                name = _text(function.child_by_field_name("field"))
+                operand = function.child_by_field_name("operand")
+                if operand is None:
+                    form = "unknown"
+                elif operand.type != "identifier":
+                    form = "method"  # `a.flags.X()`, `f().X()`: only a value has a selector of its own
+                elif local_binding(operand, _text(operand)) is not None:
+                    form = "method"  # a parameter or local: a value
+                elif _text(operand) in imported:
+                    form = "function"
+                else:
+                    form = "unknown"  # a package-level variable, or a package named unlike its path
+            else:
+                continue
+            if name != accessor:
+                continue
+            items = self.arguments(node)
+            at = [p for p in positions if p < len(items) and _spells_key(items[p], key, constants)]
+            if at and form == "method" and all(self._sdk_typed(node, name, p, file) for p in at):
+                # On a value declared as a known SDK type, whose read of this name takes
+                # the key there (:mod:`flag_cleanup.sdk_signatures`): the method it runs
+                # is the SDK's, or a repository type's implementing that SDK type.
+                form = "sdk-method"
+            elif at and form == "method" and self._external_receiver(node, file):
+                # On a value declared as a type of a package outside the repository (an
+                # interface or a struct): the method it runs is that package's, or an
+                # implementation the repository cannot see, whatever the repository declares.
+                form = "external-method"
+            if at:
+                forms.add(form)
+        return frozenset(forms)
+
+
+#: Logging and printing functions, by import path: their value nothing reads and they write
+#: nothing a flag read sees. `Fatal`/`Panic` stop the program, so they are not here.
+_GO_PACKAGE_SINKS = {
+    "log": frozenset({"Print", "Printf", "Println"}),
+    "fmt": frozenset({"Print", "Printf", "Println"}),
+    "log/slog": frozenset({"Debug", "Info", "Warn", "Error"}),
+}
+#: Locks, by (import path, type): they change no value a read returns, only order it.
+_GO_LOCKS = {
+    ("sync", "Mutex"): frozenset({"Lock", "Unlock"}),
+    ("sync", "RWMutex"): frozenset({"Lock", "Unlock", "RLock", "RUnlock"}),
+}
+_GO_INERT_LITERALS = frozenset(
+    {"interpreted_string_literal", "raw_string_literal", "int_literal", "float_literal", "rune_literal", "true", "false", "nil", "imaginary_literal"}
+)
+_GO_BASIC_TYPES = frozenset(
+    {"string", "bool", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+     "uintptr", "float32", "float64", "byte", "rune"}
+)
+#: Logging methods, by (import path, type); a lock is one too.
+_GO_TYPE_SINKS = {
+    ("sync", "Mutex"): frozenset({"Lock", "Unlock"}),
+    ("sync", "RWMutex"): frozenset({"Lock", "Unlock", "RLock", "RUnlock"}),
+    ("log/slog", "Logger"): frozenset({"Debug", "Info", "Warn", "Error"}),
+    ("go.uber.org/zap", "Logger"): frozenset({"Debug", "Info", "Warn", "Error"}),
+    ("go.uber.org/zap", "SugaredLogger"): frozenset(
+        {"Debug", "Info", "Warn", "Error", "Debugf", "Infof", "Warnf", "Errorf", "Debugw", "Infow", "Warnw", "Errorw"}
+    ),
+}
+#: Field constructors a logging call's arguments may make: (import path, function).
+_GO_FIELD_CONSTRUCTORS = {
+    ("log/slog", n) for n in ("String", "Int", "Int64", "Bool", "Any", "Duration", "Float64")
+} | {("go.uber.org/zap", n) for n in ("String", "Int", "Int64", "Bool", "Any", "Error", "Duration", "Float64", "Strings")}
+
+
+def _go_imports(root: Node) -> dict[str, str]:
+    """Local package name -> import path, for the imports this can name (an alias, or a path
+    whose last element is the package name: the standard library and the logging packages)."""
+    names: dict[str, str] = {}
+    for spec in cross_file_keys.walk(root):
+        if spec.type != "import_spec":
+            continue
+        path = spec.child_by_field_name("path")
+        alias = spec.child_by_field_name("name")
+        if path is None:
+            continue
+        written = _text(path).strip('"`')
+        if alias is not None:
+            if _text(alias) not in ("_", "."):
+                names[_text(alias)] = written
+        elif written in ("log", "fmt", "log/slog", "go.uber.org/zap", "sync"):
+            names[written.rsplit("/", 1)[-1]] = written
+    return names
+
+
+def _package_clause(import_path: str, from_file: str) -> str | None:
+    """The package name an unaliased import of ``import_path`` binds: read from the package
+    clause of the repository's own package (through the nearest ``go.mod``), or a known
+    SDK's documented name; None when neither tells."""
+    from flag_cleanup import sdk_signatures
+
+    for read in sdk_signatures.GO:
+        if any(sdk_signatures.go_path_is(import_path, origin) for origin in read.origins):
+            return sdk_signatures.GO_PACKAGE_NAMES.get(read.sdk)
+    directory = Path(from_file).resolve().parent
+    for parent in (directory, *directory.parents):
+        mod = parent / "go.mod"
+        if not mod.is_file():
+            continue
+        try:
+            module = re.search(r"^\s*module\s+(\S+)", mod.read_text(encoding="utf-8"), re.M)
+        except OSError:
+            return None
+        if module is None or not (import_path == module.group(1) or import_path.startswith(module.group(1) + "/")):
+            return None
+        package_dir = parent / import_path[len(module.group(1)):].lstrip("/")
+        names: set[str] = set()
+        for source in sorted(package_dir.glob("*.go")) if package_dir.is_dir() else ():
+            if source.name.endswith("_test.go"):
+                continue
+            try:
+                clause = re.search(r"^\s*package\s+(\w+)", source.read_text(encoding="utf-8"), re.M)
+            except (OSError, UnicodeDecodeError):
+                return None
+            if clause is not None:
+                names.add(clause.group(1))
+        return names.pop() if len(names) == 1 else None
+    return None
+
+
+#: Go's generated-code marker naming a mock generator, in a file's leading comment.
+_GENERATED_MOCK = re.compile(
+    r"^//\s*Code generated\b[^\n]*\b(?:mockery|MockGen|mockgen|counterfeiter|moq)\b[^\n]*DO NOT EDIT\.\s*$", re.M
+)
+
+
+def _may_hold_function(spec: Node) -> bool:
+    """Whether a ``var`` spec or struct field may hold a function value a call can run: a
+    function type or a named type (which may be one), or a value that is a function
+    literal, a name, a selector or a call. A ``bool``, string, number, pointer, slice, map or
+    channel cannot be called."""
+    written = spec.child_by_field_name("type")
+    if written is not None:
+        if written.type in ("pointer_type", "slice_type", "array_type", "map_type", "channel_type", "struct_type", "interface_type"):
+            return False
+        return _text(written) not in _NUMERIC and _text(written) != "string"
+    value = spec.child_by_field_name("value")
+    items = [] if value is None else [c for c in value.named_children if c.type != "comment"] if value.type == "expression_list" else [value]
+    return any(v.type in ("func_literal", "identifier", "selector_expression", "call_expression", "index_expression") for v in items)
+
+
+def _go_test_file(path: str, repo_dir: str) -> bool:
+    """Whether Go never compiles ``path`` into a program: a ``_test.go`` file, or one under
+    a ``testdata/`` directory."""
+    from flag_cleanup import source_index
+
+    file = Path(path)
+    if file.name.endswith("_test.go"):
+        return True
+    try:
+        relative = file.resolve().relative_to(Path(source_index.checkout_root(repo_dir)).resolve())
+    except ValueError:
+        relative = file
+    return "testdata" in relative.parts[:-1]
+
+
+def _returned_value(declaration_node: Node, declaration) -> bool:
+    """Whether ``v, … := read(…)`` hands the read's value back: ``v`` is never written
+    again, and every ``return`` of the function returns ``v`` or a ``true``/``false``
+    literal (an error path's default), at least one of them ``v``.
+
+    Go's SDK reads return ``(bool, error)``, so ``v, err := client.BoolVariation(key, …)``
+    then ``return v`` is how a read is returned."""
+    left = declaration_node.child_by_field_name("left")
+    names = [] if left is None else [c for c in left.named_children if c.type == "identifier"]
+    if not names or _text(names[0]) == "_":
+        return False
+    value = _text(names[0])
+    guard = _text(names[1]) if len(names) > 1 and _text(names[1]) != "_" else None
+    body = declaration.body
+    returned = 0
+    for node in cross_file_keys.walk(body):
+        if node.type == "func_literal":
+            continue
+        if node.type in ("assignment_statement", "short_var_declaration", "inc_statement", "dec_statement") and node.id != declaration_node.id:
+            target = node.child_by_field_name("left") or (node.named_children[0] if node.named_children else None)
+            if target is not None and any(c.type == "identifier" and _text(c) == value for c in cross_file_keys.walk(target)):
+                return False
+        if node.type == "unary_expression" and _text(node).startswith("&") and _text(node)[1:].strip() == value:
+            return False
+        if node.type == "return_statement":
+            values = node.named_children[0] if node.named_children else None
+            items = [] if values is None else ([c for c in values.named_children] if values.type == "expression_list" else [values])
+            if len(items) != 1:
+                return False
+            if items[0].type == "identifier" and _text(items[0]) == value:
+                returned += 1
+            elif items[0].type not in ("true", "false") or not _error_guarded(node, guard):
+                return False  # a literal only on the read's error path
+    return returned > 0
+
+
+def _error_guarded(node: Node, guard: str | None) -> bool:
+    """Whether ``node`` sits in the consequence of ``if <guard> != nil`` or ``if !<guard>``,
+    ``guard`` being the read's second result (its error, or its ``ok``)."""
+    if guard is None:
+        return False
+    parent = node.parent
+    while parent is not None and parent.type != "if_statement":
+        if parent.type in ("function_declaration", "method_declaration", "func_literal"):
+            return False
+        parent = parent.parent
+    if parent is None:
+        return False
+    condition = parent.child_by_field_name("condition")
+    consequence = parent.child_by_field_name("consequence")
+    if condition is None or consequence is None or not (consequence.start_byte <= node.start_byte < consequence.end_byte):
+        return False
+    text = " ".join(_text(condition).split())
+    return text in (f"{guard} != nil", f"!{guard}")
+
+
+def _imports(root: Node, name: str) -> bool:
+    """Whether a file imports a package bound to ``name`` (any import, of this checkout or not)."""
+    for spec in import_specs(root):
+        alias = spec.child_by_field_name("name")
+        path = spec.child_by_field_name("path")
+        bound = _text(alias) if alias is not None else (_text(path).strip('"`').rsplit("/", 1)[-1] if path is not None else "")
+        if bound == name:
+            return True
+    return False
+
+
+def _receiver_kind(written: Node) -> Node | None:
+    """The type a receiver's declaration names: its written type, or the type of a
+    ``T{…}``, ``&T{…}`` or ``new(T)`` value. None for any other value."""
+    if written.type == "unary_expression":
+        operand = written.child_by_field_name("operand")
+        operator = written.child_by_field_name("operator")
+        if operator is None or _text(operator) != "&" or operand is None:
+            return None
+        written = operand
+    if written.type == "composite_literal":
+        return written.child_by_field_name("type")
+    if written.type == "call_expression":
+        function = written.child_by_field_name("function")
+        arguments = written.child_by_field_name("arguments")
+        if function is not None and _text(function) == "new" and arguments is not None and arguments.named_children:
+            return arguments.named_children[0]
+        return None
+    if written.type.endswith("_type") or written.type in ("type_identifier", "qualified_type"):
+        return written
+    return None
+
+
+def _bare(kind: Node) -> Node:
+    while kind.type in ("pointer_type", "parenthesized_type") and kind.named_children:
+        kind = kind.named_children[-1]
+    return kind
+
+
+def _string_type(kind: Node) -> bool:
+    """Whether a receiver's type holds or tests strings: a string, a slice, array or
+    map, a channel or function, an empty interface, or a type of ``strings``,
+    ``regexp``, ``bytes`` and their kin (``sync.Map`` included)."""
+    kind = _bare(kind)
+    if kind.type in ("slice_type", "array_type", "map_type", "channel_type", "function_type", "interface_type"):
+        return True
+    text = _text(kind)
+    if text in ("string", "any") or text in _NUMERIC:
+        return True
+    if kind.type == "qualified_type":
+        package = kind.child_by_field_name("package")
+        name = kind.child_by_field_name("name")
+        return (package is not None and _text(package) in _STRING_PACKAGES) or (
+            name is not None and _text(name) == "Map" and package is not None and _text(package) == "sync"
+        )
+    return False
+
+
+def _holds_string(written: Node) -> bool:
+    """Whether a parameter of this written type can be handed a string literal: a
+    ``string``, an empty interface, or a named type (which may be a string type)."""
+    if written.type in ("pointer_type", "slice_type", "array_type", "map_type", "channel_type", "function_type", "struct_type"):
+        return False
+    if written.type == "interface_type":
+        return not written.named_children
+    text = _text(written)
+    return text not in _NUMERIC
+
+
+def _non_string_type(kind: Node, packages: "Packages", file: File) -> bool:
+    """Whether a sibling of this type cannot be a string: a number, a bool, a pointer,
+    ``context.Context``, or a struct this checkout declares."""
+    if kind.type in ("pointer_type", "struct_type"):
+        return True
+    text = _text(kind)
+    if text in _NUMERIC or text == "context.Context":
+        return True
+    resolved = packages.resolve_type(kind, file)
+    return resolved is not None and packages.is_struct(resolved)
+
+
+def _last_identifier(argument: Node) -> list[str]:
+    """The name a key argument ends in (``K``, ``keys.K``), the only kind a constant can be."""
+    last = argument
+    if last.type == "selector_expression":
+        last = last.child_by_field_name("field") or last
+    return [_text(last)] if last.type in ("identifier", "field_identifier") else []
+
+
+def _spells_key(argument: Node, key: str, constants: frozenset[str]) -> bool:
+    if argument.type in ("interpreted_string_literal", "raw_string_literal"):
+        return _text(argument)[1:-1] == key
+    last = argument
+    if last.type == "selector_expression":
+        last = last.child_by_field_name("field") or last
+    return last.type in ("identifier", "field_identifier") and _text(last) in constants

@@ -3,7 +3,8 @@
 A wrapper is a top-level function, or a method on a named non-generic type,
 with one unnamed ``bool`` result and no type parameters, whose whole body is
 ``{ return <read> }``. The read is one ``rules/go.toml`` folds in this run:
-``BoolVariation`` (or a named accessor) with the key first, as a literal or
+``BoolVariation`` (or a named accessor) with the key first, or a positioned
+accessor (``GetFlagEnabled[2]``) with the key at its index, as a literal or
 a same-file constant where Gate 2 let the const rules run, or OpenFeature's
 ``Boolean(ctx, key, ...)`` with a literal key.
 
@@ -40,7 +41,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_keys, go_module, go_scope, key_const, syntax, unused
+from flag_cleanup import cross_file_keys, go_module, go_scope, key_const, rule_synthesis, syntax, unused
 from flag_cleanup import wrapper_inline as wi
 
 logger = logging.getLogger(__name__)
@@ -129,12 +130,25 @@ def read_test(
         else set()
     )
     names = _READ_CALLEES | set(accessors)
+    # `GetFlagEnabled[2]`: the key at that index, in a call holding no comment,
+    # as `go_key_positions.toml` matches it.
+    positions = {n: at for n, at in rule_synthesis.positions_of(accessors).items() if isinstance(at, int)}
 
     def is_read(node: Node) -> bool:
         if node.type != "call_expression" or node.child_by_field_name("type_arguments") is not None:
             return False
         name = _callee_name(node)
         args = _arguments(node)
+        if name in positions:
+            arguments = node.child_by_field_name("arguments")
+            named = [] if arguments is None else arguments.named_children
+            at = positions[name]
+            if len(named) <= at or any(n.type == "comment" for n in syntax._walk(node)):
+                return False
+            key = named[at]
+            if _plain_string(key) == flag_key:
+                return True
+            return key.type == "identifier" and (loose or _text(key) in consts)
         if name in names and args:
             first = args[0]
             if _plain_string(first) == flag_key:

@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import git_ops, github_ops, go_setters, inert_calls, inert_load, nesting, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, ts_workspace, wildcard_stubs
+from flag_cleanup import git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -107,9 +107,12 @@ from flag_cleanup.github_ops import (
     UnsafeFlagKeyError,
 )
 from flag_cleanup.run_context import resolve_forge
+from flag_cleanup import ts_table_keys
 from flag_cleanup.piranha_runner import (
+    key_holders_among,
     KNOWN_EXTENSIONS,
     PiranhaTransformError,
+    TABLE_HOLD_PREFIX,
     TransformOutcome,
     UnsafeRewriteError,
     UnsupportedFlagKeyError,
@@ -137,6 +140,7 @@ from flag_cleanup.pr_content import (
     without_inlined,
     note_deleted_tests,
     note_kept,
+    note_deleted_removed_branch_comments,
     note_flag_state_comments,
     note_removed_comments,
     note_call_site_comments,
@@ -774,6 +778,7 @@ def _process_candidate(
         config, config.code_key(candidate.key), unprocessed, sorted_residue
     )
     note_removed_comments(_bindings)
+    note_deleted_removed_branch_comments(_bindings)
     note_reworded_comments(_bindings)
     note_call_site_comments(_bindings)
     note_flag_state_comments(_bindings)
@@ -1143,6 +1148,7 @@ def _process_candidate_for_pr(
             config, config.code_key(candidate.key), unprocessed, sorted_residue
         )
         note_removed_comments(bindings)
+        note_deleted_removed_branch_comments(bindings)
         note_reworded_comments(bindings)
         note_call_site_comments(bindings)
         note_flag_state_comments(bindings)
@@ -1694,6 +1700,7 @@ def piranha_transform(
         try:
             _refuse_ambiguous_code_key(candidate, config, known_flag_keys)
             _refuse_ambiguous_accessors(candidate, config)
+            _refuse_unproven_accessors(candidate, config)
             # Read before any pass writes: a removal may delete a declaration
             # whose name a negated read it could not fold still spells.
             negated_constants = (
@@ -1734,6 +1741,11 @@ def piranha_transform(
                 )
                 if live:
                     first = [entry for o in outcomes for entry in o.entries]
+                    # A table the first run kept is kept by the re-run too,
+                    # which has no entry rules to hold back and so no reason
+                    # to give: carry the first run's, or the table reads as a
+                    # file that still names the key for nothing anyone can see.
+                    held = [row for o in outcomes for row in o.kept if row[1].startswith(TABLE_HOLD_PREFIX)]
                     _undo_transform(config, snapshot, pending=None)
                     with git_ops.guarding_writes(snapshot, ledger):
                         outcomes = _run_plan(
@@ -1751,7 +1763,7 @@ def piranha_transform(
                             "change the value a read that still runs gets",
                         )
                         for path, text in first
-                    ]
+                    ] + held
                     if not any(o.diff for o in outcomes):
                         # The entries WERE the whole removal: every read of the
                         # key is still there. Withholding them leaves an empty
@@ -1811,6 +1823,21 @@ def piranha_transform(
                         refused=sorted(reasons),
                         reasons=reasons,
                     )
+            # A C# test double the stub pass could not settle (a helper's
+            # `Returns(on)`, a lambda, the removed value in a constructor, an
+            # expression-bodied `Verify`) is left describing a read that the
+            # fold took away, and the test around it may now run the branch
+            # this removal deletes or assert a call that is gone: refused
+            # rather than opened with tests that fail. See
+            # `mock_stubs.live_leftovers`.
+            live_doubles = _live_csharp_doubles(plan, config, config.code_key(candidate.key), candidate.treatment, outcomes)
+            if live_doubles:
+                raise UnsafeRewriteError(
+                    f"the removal of {candidate.key!r} was refused: "
+                    + "; ".join(f"{os.path.relpath(path)}: {why}" for path, why in sorted(live_doubles.items())),
+                    refused=sorted(live_doubles),
+                    reasons=live_doubles,
+                )
             # ...and then, ONCE, after every pass has run: the fold of a map read is
             # sound only if the key is spelled nowhere else in the checkout.
             # Anything but an inert document that still holds it refuses the
@@ -1852,6 +1879,9 @@ def piranha_transform(
             # from the diff, so listing it as kept too would contradict it.
             removed_by_rerun = set(entries)
             kept.extend(entry for entry in kept_entries if not _removed_anyway(entry, removed_by_rerun))
+            # Each language pass asks the repository-wide table question, so a
+            # held table arrives once per pass: list it once.
+            kept[:] = list(dict.fromkeys(kept))
         except (PiranhaTransformError, UnsafeRewriteError) as exc:
             # Both are refusals, and both abandon the flag ENTIRELY — note the
             # try wraps the whole directory x language loop, so a refusal in
@@ -1952,6 +1982,249 @@ def _refuse_ambiguous_accessors(candidate: Candidate, config: Config) -> None:
         )
         for path, name in found.items()
     }
+    raise UnsafeRewriteError(
+        f"the removal of {candidate.key!r} was refused: "
+        + "; ".join(f"{os.path.relpath(path)}: {why}" for path, why in sorted(reasons.items())),
+        refused=sorted(reasons),
+        reasons=reasons,
+    )
+
+
+#: Source suffixes whose declarations of an accessor :func:`_refuse_unproven_accessors` judges.
+_KEY_PROOF_SUFFIXES = (".kt", ".kts", ".java")
+def _key_constants(roots: list[str], code_key: str) -> frozenset[str]:
+    """The names the checkout binds to ``code_key`` (:func:`key_constant_names`), once per flag and run.
+
+    Keyed on the flag alone: a run asks for a flag's constants only while that flag's
+    pre-check runs, before its removal writes anything, so the files cannot change
+    between two asks."""
+    memo = source_index.run_memo("orchestrate.key_constants")
+    key = (tuple(roots), code_key)
+    if memo is not None and key in memo:
+        return memo[key]
+    found = frozenset(n.lstrip(".") for n in key_constant_names(roots, code_key))
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _language_sources_list(roots: list[str], suffixes: tuple[str, ...]) -> list[tuple[str, str]]:
+    return [pair for root in roots for pair in _language_sources(root, suffixes)[1]]
+
+
+def _language_sources(root: str, suffixes: tuple[str, ...]) -> tuple[str, list[tuple[str, str]]]:
+    """``(digest, [(path, text)])`` of the files under ``root`` with one of ``suffixes``:
+    the digest names their content, so a memo keyed on it is never stale."""
+    import hashlib
+
+    digest = hashlib.blake2b(digest_size=16)
+    texts: list[tuple[str, str]] = []
+    for source in source_index.files(root, suffixes, with_ignored=True):
+        path = str(source.path)
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        texts.append((path, text))
+        digest.update(path.encode("utf-8", "replace") + b"\0" + text.encode("utf-8", "replace") + b"\0")
+    return digest.hexdigest(), texts
+
+
+#: The key proof's other languages: (profile, the suffixes it judges calls in, the key's
+#: positions for an accessor named without one). A Go accessor reads its key first or second.
+#: The files whose constants a language's operand can name (a Razor `@code` block's
+#: constant is a C# member).
+_KEY_CONSTANT_SUFFIXES = {"go": (".go",), "python": (".py",), "csharp": (".cs", ".razor", ".cshtml")}
+
+_KEY_PROFILES = {
+    "go": (go_scope.KeyProfile, (".go",), frozenset({0, 1})),
+    "python": (wrapper_python.KeyProfile, (".py",), frozenset({0})),
+    "csharp": (wrapper_csharp.KeyProfile, (".cs",), frozenset({0})),
+}
+
+
+_OPENFEATURE_REFUSAL = (
+    "reads the flag through `{name}`, an OpenFeature read, and your repository implements or registers an "
+    "OpenFeature provider or hook, which may answer something other than this flag's value"
+)
+
+
+#: Per key-proof language: a pattern a call of the name must match somewhere in a file's
+#: text, whatever else the file holds (None: no such shortcut). Python: the name, then
+#: only whitespace, line continuations and comments before the `(`.
+_CALL_SPELLINGS = {
+    "python": lambda name: re.compile(rf"(?<!\w){re.escape(name)}(?:\s|\\\n|#[^\n]*)*\("),
+    "go": lambda name: None,
+    "csharp": lambda name: None,
+}
+
+
+def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
+    """Refuse a flag read through an accessor the repository declares when a
+    declaration of it does not hand the key, untouched, to a read.
+
+    ``isEnabled("new-checkout")`` folds to the served value of
+    ``new-checkout``. An ``isEnabled`` that queries ``"android_" + key``, or
+    answers ``when (key)`` / ``key == "x"`` itself, returns something else,
+    and folding the call would write a value the code never had. Kotlin and
+    Java declarations are judged by :func:`jvm_entry_accessors.key_refusal`;
+    Go, Python and C# ones by :func:`key_proof.key_refusal` with that
+    language's profile. A file holding a parsed call of a judged-wrong accessor
+    handed the key (or a constant of it) refuses the flag before anything is
+    written, naming the declaration and what it does with the key. An accessor
+    the repository does not declare is the SDK's and refuses nothing.
+    """
+    languages = set(config.languages)
+    if not config.accessors or not languages & ({"kt", "java"} | set(_KEY_PROFILES)):
+        return
+    roots = sorted({checkout_root(d) for d in config.directories})
+    code_key = config.code_key(candidate.key)
+    positions = dict(config.key_positions)
+    constants: frozenset[str] | None = None
+    reasons: dict[str, str] = {}
+
+    def root_of(path: str) -> str:
+        return next((r for r in roots if os.path.abspath(path).startswith(os.path.abspath(r) + os.sep)), roots[0])
+
+    def refuse(path: str, name: str, finding) -> None:
+        reasons[path] = (
+            f"reads the flag through `{name}`, and the declaration at {os.path.relpath(finding.path)}:{finding.line} "
+            f"{finding.why}, so the call may not return this flag's value"
+        )
+
+    # Kotlin and Java.
+    names = [name for name in rule_synthesis.accessors_for("kt", config.accessors) if name not in positions]
+    if languages & {"kt", "java"} and names:
+        found = {
+            path: name
+            for path, name in accessor_mentions(roots, code_key, names).items()
+            if path.endswith(_KEY_PROOF_SUFFIXES)
+        }
+        constants = _key_constants(roots, code_key) if found else frozenset()
+        for path, name in sorted(found.items()):
+            # A parsed call of the accessor handed the key or one of its constants: the
+            # folded-text mention only narrows which files are parsed.
+            calls = jvm_entry_accessors.key_calls(path, name, code_key, constants)
+            if calls is not None and not calls:
+                continue
+            root = root_of(path)
+            if key_proof.openfeature_read_refused(root, "jvm", name):
+                reasons[path] = _OPENFEATURE_REFUSAL.format(name=name)
+                continue
+            finding = jvm_entry_accessors.key_refusal(
+                root,
+                name,
+                kotlin_caller=path.endswith((".kt", ".kts")),
+                arities=calls or frozenset(),
+                test_caller=jvm_entry_accessors.is_test_path(path, root),
+                caller=path,
+                receivers=jvm_entry_accessors.key_receivers(path, name, code_key, constants),
+            )
+            if finding is not None:
+                refuse(path, name, finding)
+
+    # Go, Python and C#.
+    trusted = frozenset(config.trusted_accessors)
+    for language in sorted(languages & set(_KEY_PROFILES)):
+        make, suffixes, default = _KEY_PROFILES[language]
+        spelled = [
+            name
+            for name in rule_synthesis.accessors_for(language, config.accessors)
+            if isinstance(positions.get(name, 0), int) and (language in ("go", "python") or name not in positions)
+        ]
+        if not spelled:
+            continue
+        # One profile per checkout and CONTENT for the run: it holds parsed declarations,
+        # so it, and every answer memoised from it, is keyed on a digest of the
+        # language's files, and a file a flag's removal changed is never answered from
+        # a stale entry.
+        profiles = source_index.run_memo("orchestrate.key_profiles")
+        if profiles is None:
+            profiles = {}
+        read = {root: _language_sources(root, suffixes) for root in roots}
+        # The files whose names an operand of the language can spell, every checkout's.
+        constant_sources: list[tuple[str, str]] | None = None
+        held_cache: dict = {}  # (the same files and key for this flag's whole pre-check)
+        for root in roots:
+            version, texts = read[root]
+            profile = profiles.get((language, root, version))
+            if profile is None:
+                profile = profiles[(language, root, version)] = make(root)
+            for name in spelled:
+                at = frozenset({positions[name]}) if name in positions else default
+                # Judge the declarations first: a call is refused only for a failing
+                # declaration of its context that its program can load, so a file none of
+                # them is visible from is never read, and an accessor with none never is.
+                if key_proof.openfeature_read_refused(root, language, name):
+                    # A direct read of OpenFeature's, the accessor declared nowhere here:
+                    # the repository's own provider or hook may answer it.
+                    word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+                    for path, text in texts:
+                        if path in reasons or root_of(path) != root or name not in text or not word.search(text):
+                            continue
+                        calls = profile.key_calls(path, name, code_key, frozenset(), at, None)
+                        if calls is None or calls:
+                            reasons[path] = _OPENFEATURE_REFUSAL.format(name=name)
+                    continue
+                failing = key_proof.failing_declarations(profile, root, name, at, version)
+                unparsed = "unparsed" in failing
+                if not unparsed and not failing["production"] and not failing["test"]:
+                    continue
+                word = re.compile(rf"(?<!\w){re.escape(name)}(?![\w$])")
+                called = _CALL_SPELLINGS[language](name)
+                for path, text in [(p, t) for p, t in texts if name in t and word.search(t)]:
+                    if path in reasons or root_of(path) != root or not os.path.exists(path):
+                        continue  # (a file an earlier flag's removal deleted calls nothing)
+                    test_caller = profile.is_test(path, root)
+                    context = failing["test" if test_caller else "production"]
+                    if not unparsed and not any(profile.visible(path, d) for d in context):
+                        continue
+                    opaque: list[str] = []
+                    held: frozenset[str] = frozenset()
+                    calls = profile.key_calls(path, name, code_key, frozenset(), at, opaque)
+                    if calls is not None and opaque:
+                        # A name handed as the key: only the flag's constants say whether it holds it.
+                        if constant_sources is None:
+                            constant_sources = [pair for r in roots for pair in read[r][1]]
+                            extra = tuple(x for x in _KEY_CONSTANT_SUFFIXES[language] if x not in suffixes)
+                            if extra:
+                                constant_sources += _language_sources_list(roots, extra)
+                        held = frozenset(key_holders_among(constant_sources, code_key, opaque, held_cache))
+                        if held:
+                            calls = profile.key_calls(path, name, code_key, held, at)
+                    if calls is not None and not calls:
+                        continue
+                    if calls is None and called is not None and not called.search(text):
+                        continue  # a file that does not parse, but spells no call of the name
+                    if trusted and language == "python" and trusted_accessors.python_calls_trusted(
+                        path, name, code_key, held, at, trusted, root
+                    ):
+                        continue  # every key call is one of the customer's trusted accessors
+                    spelled_with = held
+                    for position in sorted(calls) if calls else sorted(at):
+                        finding = key_proof.key_refusal(
+                            profile,
+                            root,
+                            name,
+                            frozenset({position}),
+                            frozenset(calls[position]) if calls else frozenset(),
+                            test_caller=test_caller,
+                            caller=path,
+                            version=version,
+                            receivers=lambda p=path, n=name, at=frozenset({position}), c=spelled_with: profile.key_receivers(
+                                p, n, code_key, c, at
+                            ),
+                            forms=(
+                                profile.key_call_forms(path, name, code_key, held, frozenset({position}))
+                                if hasattr(profile, "key_call_forms")
+                                else None
+                            ),
+                        )
+                        if finding is not None:
+                            refuse(path, name, finding)
+                            break
+    if not reasons:
+        return
     raise UnsafeRewriteError(
         f"the removal of {candidate.key!r} was refused: "
         + "; ".join(f"{os.path.relpath(path)}: {why}" for path, why in sorted(reasons.items())),
@@ -2114,6 +2387,25 @@ def _run_plan(
     flag_default = plan_registry_default(plan, code_key)
     reads = plan_reads(plan, code_key, config.accessors)
     outcomes: list[TransformOutcome] = []
+    # The files this run rewrites, for the table proof: a call passing the
+    # removed key keeps its table entry unless the run folds that call.
+    folded = ts_table_keys.RUN_FILES.set(
+        frozenset(
+            # Plan files are spelled as the transform is handed them (from the
+            # working directory, the pass's directory included).
+            os.path.realpath(f) for _directory, language, files in plan
+            if language in ("ts", "tsx", "js") for f in files
+        )
+    )
+    try:
+        _run_passes(plan, candidate, config, known_flag_keys, entries, code_key, flag_default, reads, qualify, outcomes)
+    finally:
+        ts_table_keys.RUN_FILES.reset(folded)
+    return outcomes
+
+
+def _run_passes(plan, candidate, config, known_flag_keys, entries, code_key, flag_default, reads, qualify, outcomes) -> None:
+    """The passes of :func:`_run_plan`, appending to ``outcomes``."""
     for directory, language, files in plan:
         if not files:
             continue
@@ -2144,7 +2436,86 @@ def _run_plan(
                 },
             )
         )
-    return outcomes
+
+
+_CSHARP_DIFF_PATH = re.compile(r"^(?:\+\+\+ b|--- a)/.*\.cs$", re.MULTILINE)
+
+
+def _live_csharp_doubles(
+    plan: list[tuple[str, str, list[str]]],
+    config: Config,
+    flag_key: str,
+    treatment: bool,
+    outcomes: list[TransformOutcome],
+) -> dict[str, str]:
+    """``path -> reason`` for each C# file of the plan still holding a mock
+    line of the read that may make a test fail (:func:`mock_stubs.live_leftovers`).
+
+    Asked only of a run that rewrote a C# file, and only while no other C#
+    file of the plan still performs a real read of the key: a stub of a read
+    that still happens is still a stub of something."""
+    if not any(_CSHARP_DIFF_PATH.search(o.diff) for o in outcomes if o.diff):
+        return {}
+    files = [f for _directory, language, paths in plan if language == "csharp" for f in paths]
+    accessors = rule_synthesis.accessors_for("csharp", config.accessors)
+    texts: dict[str, str] = {}
+    for path in dict.fromkeys(files):
+        try:
+            texts[path] = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+    # A verification of every setup may sit in any file (a base class's
+    # `Dispose`), so the whole checkout is asked, an unreadable file counting.
+    # The same walk finds the names another file may spell the key by (a
+    # constant, an enum member), and the files that may spell them in a mock
+    # line: a Moq expression tree is no read of a constant, so neither the
+    # plan nor the stub passes saw it.
+    verified = False
+    names: set[str] = set()
+    spelled: dict[str, str] = {}
+    callee = re.compile(r"\b(?:" + "|".join(re.escape(a) for a in sorted(accessors, key=len, reverse=True)) + r")\s*\(") if accessors else None
+    for root in sorted({checkout_root(d) for d in config.directories}):
+        for listed in source_index.files(root, {".cs"}, with_ignored=False):
+            try:
+                text = Path(listed.resolved).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                verified = True
+                continue
+            if not verified and mock_stubs.verifies_every([text]):
+                verified = True
+            names |= mock_stubs.cs_key_names(text, flag_key)
+            if callee is not None and callee.search(text):
+                spelled[str(listed.resolved)] = text
+    planned = {str(Path(p).resolve()) for p in texts}
+    for resolved, text in spelled.items():
+        if resolved not in planned:
+            texts[resolved] = text
+    key_texts = {path: mock_stubs.cs_key_spellings(text, names) for path, text in texts.items()}
+    lefts = {
+        path: mock_stubs.live_leftovers(text, flag_key, accessors, treatment, verified, key_texts[path])
+        for path, text in texts.items()
+    }
+    # A file holding such a line is a test's: a mock line it holds may read
+    # as a call, so only the others say whether the read still happens.
+    # Asked of the plan's files only, as before the checkout-wide walk: a read
+    # outside the run is no reason to keep a stub of the read it folds.
+    if any(
+        not lefts[path] and mock_stubs.performs_a_read(text, "csharp", flag_key, accessors, key_texts[path])
+        for path, text in texts.items()
+        if str(Path(path).resolve()) in planned
+    ):
+        return {}
+    reasons: dict[str, str] = {}
+    for path, left in lefts.items():
+        if left:
+            reasons[path] = (
+                f"still holds `{left[0]}`"
+                + (f" and {len(left) - 1} more such line(s)" if len(left) > 1 else "")
+                + ": a test double of the read this removal folds, which may make its test take the "
+                "branch the removal deletes or expect a call that no longer happens. Resolve or "
+                "delete those tests by hand, then run again"
+            )
+    return reasons
 
 
 def _live_references(
@@ -2487,6 +2858,18 @@ def _warn_on_unprocessed_references(
             "; ".join(f"{show(path)}: {text}" for path, text in sorted_out.wildcard_stubbed),
         )
     unprocessed = _not_comment_only(unprocessed, sorted_out)
+    if unprocessed and "go" in config.languages:
+        # A Go accessor named without its key's index reads the key first or
+        # second only: name the call and the spelling that would read it.
+        for path, line, callee, index in go_key_slots.hints(
+            unprocessed, flag_key, rule_synthesis.encode_positions(config.accessors, dict(config.key_positions))
+        ):
+            logger.warning(
+                "%s:%d passes flag %r to the accessor `%s` as argument %d (counting from 0), "
+                "and a Go accessor is read with its key first or second unless it is named "
+                "with the index: add `%s[%d]` to `accessors` to remove this read",
+                show(path), line, flag_key, callee, index, callee, index,
+            )
     if unprocessed:
         # Deliberately does NOT name a single cause. The list has three sources
         # — an extension no configured language covers, a file the engine could

@@ -187,6 +187,160 @@ replace = "@treated"
 groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated", "sentinel"]
 
+# --- recv?.@sentinel(…) compared with a literal
+#
+# `x?.read("k")` is a `Boolean?`, so the pre-pass marks it only where it is
+# compared with a literal (`== true`, `!= false`) or defaulted (`?: false`), on
+# a receiver that is a name chain the file does not compute with a getter, in
+# a place `x != null` can stand unparenthesised, and then only its METHOD name
+# (`kotlin_sentinel._optional_read_folds`). The comparison is `true` exactly
+# when the receiver is there and the read returns the literal, so it folds by
+# the served value: served true, `x?.read == true` and `x?.read ?: false`
+# become `x != null`; served false, `false`; `?: true` served false becomes
+# `x == null`.
+[[rules]]
+name = "optional_chain_sentinel_receiver_present_eq"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "=="
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "@treated")
+)"""
+replace_node = "cmp"
+replace = "@recv != null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "treated"]
+
+[[rules]]
+name = "optional_chain_sentinel_false_eq"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "=="
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "@untreated")
+)"""
+replace_node = "cmp"
+replace = "false"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "untreated"]
+
+[[rules]]
+name = "optional_chain_sentinel_receiver_absent_ne"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "!="
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "@treated")
+)"""
+replace_node = "cmp"
+replace = "@recv == null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "treated"]
+
+[[rules]]
+name = "optional_chain_sentinel_true_ne"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "!="
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "@untreated")
+)"""
+replace_node = "cmp"
+replace = "true"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "untreated"]
+
+[[rules]]
+name = "optional_chain_sentinel_treated_elvis"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "?:"
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "@treated")
+)"""
+replace_node = "cmp"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "treated"]
+
+[[rules]]
+name = "optional_chain_sentinel_receiver_present_elvis"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "?:"
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "false")
+  (#eq? @lit "@untreated")
+)"""
+replace_node = "cmp"
+replace = "@recv != null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "untreated"]
+
+[[rules]]
+name = "optional_chain_sentinel_receiver_absent_elvis"
+query = """(
+  (binary_expression
+    left: (call_expression
+      (navigation_expression
+        [(identifier) (this_expression) (navigation_expression)] @recv
+        "?."
+        (identifier) @sdk_fn)
+      (value_arguments))
+    operator: "?:"
+    right: (_) @lit) @cmp
+  (#eq? @sdk_fn "@sentinel")
+  (#eq? @lit "true")
+  (#eq? @lit "@untreated")
+)"""
+replace_node = "cmp"
+replace = "@recv == null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["sentinel", "untreated"]
+
+
 # --- !@sentinel(…) -> !@treated
 #
 # UPSTREAM GRAMMAR BUG (tree-sitter-grammars/tree-sitter-kotlin #3, open,

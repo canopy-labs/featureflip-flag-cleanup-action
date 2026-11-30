@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.23.0"
+version = "2.24.0"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -799,7 +799,74 @@ dependencies = [
     # holding an `#else`/`#elif`/`#endif` it did not open is an ERROR: in a
     # branch the compiler skips, that line ends the branch. Outside every
     # `#if` block nothing is skipped and nothing is refused.
-    "polyglot-piranha==0.66.0",
+    # 0.67.0. The engine's C# grammar is
+    # canopy-labs/tree-sitter-c-sharp 84bed8f. C#: a constant pattern no longer
+    # absorbs `&&`, `||` or any operator looser than `is` (`x is not null && y`
+    # was `x is not (null && y)`, so the fold wrote `x is not false`), `?.` and
+    # every postfix operator take a primary operand (`a && b?.c` was
+    # `(a && b)?.c`), and a generic type after `is` is a type, never
+    # comparisons. The tree-sitter-c-sharp wheel below moves to `+canopy.2`.
+    #
+    # 0.68.0. C#: `x == true` (and `!= true`, `== false`, `!= false`) drops
+    # the comparison only when `x` is provably `bool`, so a `bool?` operand
+    # keeps it (CS0266); a folded local is inlined only when it is declared
+    # `bool` or `var`, any other type keeps the declaration initialised to the
+    # literal; a local function the run strands is deleted in switch
+    # sections, top-level statements and lambdas (initialisers included) too,
+    # counting its calls with shadowing in view, and a name a type member's
+    # fold removed no longer deletes a top-level local function of that name
+    # (CS8321). Python: `bool(<literal>)` is withheld only where the file
+    # binds `bool`, not where a subscript names it (`tuple[int, bool]`).
+    # TypeScript/JavaScript: `Boolean(<literal>)` is withheld on every
+    # position that binds `Boolean` (a destructuring default, a bare arrow
+    # parameter, an abstract class, `import X = A.B`, …). Go/PHP: a
+    # fold-made jump's dead tail is deleted up to a label some `goto` names.
+    # Swift: a `defer` the fold emptied goes, a dead `else if` before an
+    # `else` keeps that branch's indentation, and a comment trailing a dead
+    # arm no longer leaves the kept body a level deep. Ruby: a value-position
+    # `if` whose kept arm is a heredoc folds, opener and body together (ERB
+    # withholds it); an emptied one-line block keeps one space (`{ |i| }`)
+    # and a kept `elsif` leaves no trailing space. No grammar rev moved, so
+    # the grammar pins below stay.
+    #
+    # 0.69.0. Ruby/ERB: a fold that deletes a possible binding of a local
+    # (`y = 1 if false`) is withheld while a later read of that name
+    # survives, since Ruby makes the name a local from that binding on; an
+    # edit that lowers a block's highest implicit parameter (`_1`..`_9`,
+    # `it`) is withheld; `=begin`/`=end` stay at column 0; an ERB statement
+    # heredoc fold goes through when the tag's own line break follows `end`;
+    # and a kept heredoc arm with the same terminator as the dropped one
+    # folds. TypeScript/JavaScript: a `Boolean` named only as a type-level
+    # parameter (a function type, a signature, a tuple label) no longer
+    # withholds `Boolean(<literal>)`. C#: the doubled parentheses a fold
+    # leaves in an `if`/`while`/`do` condition or under `!` are dropped.
+    # Swift: a comment trailing the kept branch stays, and a kept branch
+    # headed by a column-0 `#if` keeps its indentation. No grammar rev moved,
+    # so the grammar pins below stay.
+    #
+    # 0.70.0. Swift: the grammar moves to canopy-labs/tree-sitter-swift
+    # 41d01af, and the Swift wheel below with it to `+canopy.9`. A nested
+    # ternary reads from the right (`a ? b : c ? d : e` is
+    # `a ? b : (c ? d : e)`), so a nested ternary folds instead of being
+    # declined; `if let a = try? Box<Int>(x) {` is a generic initializer,
+    # not two comparisons; any bracketed group starting a line ends the
+    # dotted name before it. The rules that drop a `nil` arm are anchored on
+    # the operand; a ternary followed by a trailing closure is withheld; a
+    # ternary whose two arms are the same folds only when its condition
+    # makes no call. Ruby: long methods run much faster, with the same
+    # output on valid code; a parse error beside a statement is no longer
+    # counted as one. No other grammar rev moved.
+    #
+    # 0.71.0. Swift: a ternary on the flag is folded only when the fold keeps
+    # the expression's type (`swift_ternary_keeps_type`, the twin of
+    # `flag_cleanup.swift_ternary`): a literal kept beside another literal
+    # kind or a name of another type, an untyped `nil`, a tuple or a closure
+    # leaves the literal ternary standing, which the Swift residue count then
+    # refuses as the Action's gate already did. A literal beside a name
+    # declared with its default type (as an untyped binding's value), an
+    # optional name beside `nil` and a collection beside an empty one fold.
+    # No grammar rev moved, so the grammar pins below stay.
+    "polyglot-piranha==0.71.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.
@@ -892,12 +959,17 @@ dependencies = [
     # (`canopy/swift-attribute-name-newline`, sent upstream), so that rule never
     # applies after an attribute: `@Sendable` NEWLINE `(Int) -> Void` stays a
     # function type and `{ @MainActor` NEWLINE `[weak self] (x: Int) in` a
-    # closure. The wheel
+    # closure. `+canopy.9` (`canopy/swift-ternary-generic-newline`) reads a
+    # nested ternary from the right, as Swift does; reads a generic type's
+    # initializer after `try`/`await` in a condition
+    # (`if let a = try? Box<Int>(x) {`) as a call, not the comparisons
+    # `(Box < Int) > (x)`; and ends a dotted name at any bracketed group that
+    # starts a line (`let p = o.q` NEWLINE `(a) == b`). The wheel
     # also carries the generated parser upstream does not commit, so it is the
     # only way to get that grammar until upstream releases. Resolves only from
     # wheels/ (PEP 440 local segment), filled by scripts/fetch_piranha_wheels.py.
     # Bump the segment when the engine's pin moves.
-    "tree-sitter-swift==0.7.4+canopy.8",
+    "tree-sitter-swift==0.7.4+canopy.9",
     "tree-sitter-kotlin>=1.1,<2",
     "tree-sitter-python>=0.23,<0.26",
     # PHP. Capped on minor like the others. NOT pinned exactly to what the
@@ -973,7 +1045,11 @@ dependencies = [
     # whenever the engine's pinned commit does. The test
     # `test_the_csharp_grammar_matches_the_engines_view_of_escaped_braces`
     # fails if the stock grammar is ever installed instead.
-    "tree-sitter-c-sharp==0.24.0+canopy.1",
+    #
+    # `+canopy.2` is 84bed8f: operators bind around patterns and primary
+    # expressions as C# binds them (see the engine pin above), so Gate 1's
+    # misgrouping check (`syntax._misgrouped`) finds nothing to refuse.
+    "tree-sitter-c-sharp==0.24.0+canopy.2",
     # Dart. The ONE grammar here that is NOT the version the engine bundles,
     # and the gap is a whole restructuring rather than a skew: the engine pins
     # `tree-sitter-dart 0.3.0` (0.2.0 until engine 0.38.0: a conventional

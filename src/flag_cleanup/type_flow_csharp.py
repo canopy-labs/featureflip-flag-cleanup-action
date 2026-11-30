@@ -564,6 +564,13 @@ class _Flow:
                                      "anonymous_method_expression"))
         if function is not None and function.type == "lambda_expression":
             return self.lambda_returns(function)
+        if function is not None and function.type == "accessor_declaration":
+            accessor_name = function.child_by_field_name("name")
+            owner = function.parent.parent if function.parent is not None else None
+            if accessor_name is not None and _text(accessor_name) == "get" and owner is not None and owner.type == "property_declaration":
+                function = owner
+        if function is not None and function.type == "property_declaration":
+            return self.property_returns(node, function)
         if function is None or function.type != "method_declaration":
             self.refuse(node, f"returned from {function.type if function is not None else 'nothing'}")
         name = function.child_by_field_name("name")
@@ -608,6 +615,68 @@ class _Flow:
                 if sequence in _KEEPING | _TESTING:
                     continue  # a predicate: its result is not the sequence's
             self.refuse(mention, f"{method_name} is used other than called")
+
+    def property_returns(self, node: Node, prop: Node) -> None:
+        """A private get-only property returns the value: every read of it
+        holds it. Followed like a private method's result: the property is
+        the only member of its name, in a class that is not ``partial`` and
+        has no base list, and every mention is a bare read (or ``this.P``,
+        ``Owner.P``), never written, passed by reference or named."""
+        name = prop.child_by_field_name("name")
+        holder = _enclosing(prop, _TYPES)
+        prop_name = _text(name) if name is not None else None
+        if (
+            prop_name is None
+            or holder is None
+            or "partial" in _modifiers(holder)
+            or any(c.type == "base_list" for c in holder.children)
+            or _modifiers(prop) & (_ACCESS | {"extern", "partial", "abstract", "virtual", "override", "new"})
+            or any(c.type == "attribute_list" for c in prop.children)
+        ):
+            return self.refuse(node, "returned from a property this does not follow")
+        accessors = prop.child_by_field_name("accessors")
+        if accessors is not None and any(
+            c.type == "accessor_declaration" and (n := c.child_by_field_name("name")) is not None and _text(n) != "get"
+            for c in accessors.named_children
+        ):
+            return self.refuse(node, f"{prop_name} can be set")
+        body = holder.child_by_field_name("body")
+        same = [
+            m for m in (body.named_children if body is not None else ())
+            if (n := m.child_by_field_name("name")) is not None and _text(n) == prop_name
+        ]
+        if len(same) != 1:
+            return self.refuse(node, f"{prop_name} is not the only member of its name")
+        if _declares_value(self.root, prop_name) or _declares_local_function(self.root, prop_name):
+            return self.refuse(node, f"{prop_name} is also the name of a value or local function")
+        if prop.id in self.returning:
+            return None
+        self.returning.add(prop.id)
+        self.typed(prop.child_by_field_name("type"), node)
+        self.members.add(prop_name)
+        self.owners.add(_text(holder.child_by_field_name("name")))
+        for mention in _walk(holder):
+            if mention.type != "identifier" or _text(mention).removeprefix("@") != prop_name or mention == name:
+                continue
+            parent = mention.parent
+            target = mention
+            if parent is not None and parent.type == "member_access_expression" and parent.child_by_field_name("name") == mention:
+                receiver = parent.child_by_field_name("expression")
+                if receiver is None or receiver.type not in ("this", "this_expression") and not (
+                    receiver.type == "identifier" and _text(receiver) == _text(holder.child_by_field_name("name"))
+                ):
+                    return self.refuse(mention, f"{prop_name} is reached through another receiver")
+                target = parent
+                parent = parent.parent
+            if parent is not None and parent.type == "argument" and _nameof(parent):
+                continue
+            if parent is not None and parent.type == "assignment_expression" and parent.child_by_field_name("left") == target:
+                return self.refuse(mention, f"{prop_name} is assigned")
+            if parent is not None and parent.type == "argument" and any(
+                not c.is_named and _text(c) in ("ref", "out", "in") for c in parent.children
+            ):
+                return self.refuse(mention, f"{prop_name} is passed by reference")
+            self.held(target)
 
     def lambda_returns(self, lambda_: Node) -> None:
         """The lambda's result holds the value: what it was passed to holds

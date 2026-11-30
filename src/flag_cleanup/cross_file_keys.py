@@ -134,6 +134,11 @@ class KeyDeclaration:
     #: (`static readonly` is TypeScript only): an escape that is not provably
     #: read-only voids every read of the entry.
     mutable_owner: bool = field(default=False, compare=False)
+    #: A Java or Kotlin enum entry whose key an accessor taking the entry WHOLE
+    #: (`isFeatureEnabled(Flags.X)`) can be trusted to read: the key is its
+    #: first constructor argument, or the argument of a property named `key`
+    #: or `flagName`. Whether the accessor takes the enum is asked per read.
+    whole_key: bool = field(default=False, compare=False)
 
     @property
     def entry(self) -> str:
@@ -141,6 +146,11 @@ class KeyDeclaration:
         if self.kind != ENUM_ENTRY:
             return ""
         return self.entry_text or f"{self.owner}.{self.name}"
+
+
+#: The property names that make an enum entry's key readable WHOLE even when
+#: it is not the first constructor argument (:attr:`KeyDeclaration.whole_key`).
+WHOLE_KEY_PROPERTIES = frozenset({"key", "flagName"})
 
 
 @dataclass(frozen=True)
@@ -170,6 +180,10 @@ class Refusal:
     #: and voids nothing. Every other escape of a mutable owner may rewrite
     #: the entry, and voids its reads (:attr:`KeyDeclaration.mutable_owner`).
     harmless: bool = field(default=False, compare=False)
+    #: C#: the key's text, when the mention is the key of a call DESCRIBED to a
+    #: mock (``Setup(x => x.IsEnabled(Keys.X))``), an expression tree no reader
+    #: rule folds. The test-double pass resolves the line by this text.
+    described: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -1754,44 +1768,71 @@ def without_dead_blocks(
 
     negated = NEGATED_READS.get()
 
-    def is_read(call: Node) -> bool:
-        if negated and _callee_name(call) in negated:
-            # It returns the served value's opposite: the block it deletes is
-            # not the one `dead_blocks` would compute, so nothing is set aside.
+    def reads(polarity: bool):
+        def is_read(call: Node) -> bool:
+            # A negated read returns the served value's opposite, so it
+            # deletes the block a positive read deletes under the OTHER
+            # treatment: each polarity is asked with its own value.
+            if (bool(negated) and _callee_name(call) in negated) != polarity:
+                return False
+            stack = [call]
+            while stack:
+                node = stack.pop()
+                # Go spells a package's constant `q.NAME`: a field_identifier.
+                # TypeScript's `Keys.NAME` is a property_identifier.
+                if node.type in ("identifier", "field_identifier", "property_identifier") and node.text.decode("utf-8", "replace") in names:
+                    owner = dead_branches.nearest_call(node, language)
+                    if owner is not None and owner.id == call.id:
+                        return True
+                stack.extend(node.children)
             return False
-        stack = [call]
-        while stack:
-            node = stack.pop()
-            # Go spells a package's constant `q.NAME`: a field_identifier.
-            # TypeScript's `Keys.NAME` is a property_identifier.
-            if node.type in ("identifier", "field_identifier", "property_identifier") and node.text.decode("utf-8", "replace") in names:
-                owner = dead_branches.nearest_call(node, language)
-                if owner is not None and owner.id == call.id:
-                    return True
-            stack.extend(node.children)
-        return False
 
-    blocks = dead_branches.dead_blocks(root, language, treatment, is_read)
+        return is_read
+
+    blocks = dead_branches.dead_blocks(root, language, treatment, reads(False))
+    if negated:
+        blocks += dead_branches.dead_blocks(root, language, not treatment, reads(True))
     if keep:
         # `keep`: the blocks the fold keeps as well. The block deleted under
         # the opposite treatment is the one this treatment leaves.
-        blocks += dead_branches.dead_blocks(root, language, not treatment, is_read)
+        blocks += dead_branches.dead_blocks(root, language, not treatment, reads(False))
+        if negated:
+            blocks += dead_branches.dead_blocks(root, language, treatment, reads(True))
     return dead_branches.blank(source, blocks) if blocks else source
 
 
-#: The NEGATED accessors of the run (``!isDisabled``), for a profile told
-#: them (TypeScript's): their reads are proven like any accessor's, but return
-#: the opposite of the served value, so :func:`without_dead_blocks` never takes
-#: one to decide which block the fold deletes. Set by the runner around the
-#: resolution.
+#: The NEGATED accessors of the run (``!isDisabled``): their reads are proven
+#: like any accessor's, but return the opposite of the served value, so
+#: :func:`without_dead_blocks` gives each one the blocks the OTHER treatment
+#: deletes. Set by the runner around the resolution.
 NEGATED_READS: ContextVar[frozenset[str]] = ContextVar("negated_reads", default=frozenset())
 
 
+#: A callee spelled through a receiver, per grammar of `_DEAD_BLOCK_GRAMMARS`,
+#: and the field holding the called name: TypeScript, Go, C#, Python.
+_CALLEE_MEMBERS = {
+    "member_expression": "property",
+    "selector_expression": "field",
+    "field_expression": "field",
+    "member_access_expression": "name",
+    "member_binding_expression": "name",
+    "attribute": "attribute",
+}
+
+
 def _callee_name(call: Node) -> str | None:
-    """The name a call calls: ``f`` for ``f(...)`` and ``a.b.f(...)``."""
-    function = call.child_by_field_name("function")
-    while function is not None and function.type in ("member_expression", "selector_expression", "field_expression"):
-        function = function.child_by_field_name("property") or function.child_by_field_name("field")
+    """The name a call calls: ``f`` for ``f(...)`` and ``a.b.f(...)``, in each
+    grammar :func:`without_dead_blocks` reads (Java's ``method_invocation``
+    holds it as ``name``; a C# generic name is its identifier)."""
+    function = call.child_by_field_name("function") or call.child_by_field_name("name")
+    while function is not None and function.type in (*_CALLEE_MEMBERS, "conditional_access_expression"):
+        if function.type == "conditional_access_expression":
+            # C#'s `a?.F(...)`: the member is bound after the `?`.
+            function = function.named_children[-1] if function.named_children else None
+            continue
+        function = function.child_by_field_name(_CALLEE_MEMBERS[function.type])
+    if function is not None and function.type == "generic_name":
+        function = next((c for c in function.named_children if c.type == "identifier"), function)
     return function.text.decode("utf-8", "replace") if function is not None else None
 
 

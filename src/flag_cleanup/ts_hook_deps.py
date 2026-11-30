@@ -12,7 +12,8 @@ The element is dropped (``[]`` when it was the only one) when all of this holds:
   (same names, same order), the arrays hold the same number of elements, and
   the element is a boolean literal where the original's was not: only a
   literal the run wrote is touched, never one the customer wrote;
-* the array is on one line and holds no comment.
+* the array holds no comment and is on one line, or has each element alone on
+  its own line (the element's line goes, comma and all).
 
 Anything else is left as the fold wrote it. Placement: Action. Which calls are
 React hooks is policy, and nothing here needs the engine's rewrite machinery.
@@ -155,6 +156,32 @@ def _literal(node: Node) -> bool:
     return node.type in ("true", "false")
 
 
+def _line_cuts(data: bytes, array: Node, dropped: list[Node]) -> list[tuple[int, int, str]] | None:
+    """The cuts that take each of ``dropped`` out of a multi-line array whose
+    elements each stand alone on their own line (``[\\n  true,\\n  items,\\n]``):
+    the element's whole line, its comma with it. None when an element shares
+    its line with another element or a bracket, or the array has a hole: it is
+    then left as the fold wrote it."""
+    slots = _slots(array)
+    if any(n is None for n in slots):
+        return None
+    cuts: list[tuple[int, int, str]] = []
+    for node in slots:
+        start = data.rfind(b"\n", 0, node.start_byte) + 1
+        end = data.find(b"\n", node.end_byte)
+        if start <= array.start_byte or end < 0 or end >= array.end_byte:
+            return None  # on the bracket's line
+        line = data[start:end].decode("utf-8")
+        own = data[node.start_byte : node.end_byte].decode("utf-8")
+        if line.strip().rstrip(",").strip() != own:
+            return None  # another element, or a comment, on its line
+        if node in dropped:
+            cuts.append((start, end + 1, ""))
+    if len(cuts) == len(slots):
+        return [(array.start_byte, array.end_byte, "[]")]  # every element went
+    return cuts
+
+
 def drop_literal_dependencies(original: str, rewritten: str, grammar: str) -> str:
     """``rewritten`` with each literal the run wrote out of a hook's dependency
     array taken out; ``rewritten`` itself when there is none."""
@@ -171,12 +198,17 @@ def drop_literal_dependencies(original: str, rewritten: str, grammar: str) -> st
     cuts: list[tuple[int, int, str]] = []
     for (_, old), (_, new) in zip(before, after, strict=True):
         olds, news = old.named_children, new.named_children
-        if len(olds) != len(news) or b"\n" in data[new.start_byte : new.end_byte]:
+        if len(olds) != len(news):
             continue
         if any(c.type == "comment" for c in news):
             continue
         drop = [i for i, (o, n) in enumerate(zip(olds, news, strict=True)) if _literal(n) and not _literal(o)]
         if not drop:
+            continue
+        if b"\n" in data[new.start_byte : new.end_byte]:
+            cut = _line_cuts(data, new, [news[i] for i in drop])
+            if cut is not None:
+                cuts.extend(cut)
             continue
         dropped = {news[i].start_byte for i in drop}
         keep = [n for n in _slots(new) if n is None or n.start_byte not in dropped]

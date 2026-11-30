@@ -1,0 +1,93 @@
+# Templates for a Go accessor whose key is not its first argument, read through
+# a key hoisted to a constant: `GetFlagEnabled[2]` in the `accessors` input is
+# `GetFlagEnabled(ctx, store, oldCheckout)`.
+#
+# Never run as written, and never staged into the engine's config directory:
+# `rule_synthesis.with_accessor_const_rules` clones each block once per such
+# accessor, with `__ACCESSOR_TEMPLATE__` replaced by its name and
+# `__KEY_POSITION__` by one anchored wildcard per argument before the key. The
+# clones land before `go_const.toml`'s declaration deletes, like every other
+# accessor clone.
+#
+# The two blocks are `go_const.toml`'s `Boolean` pair with the anchor widened,
+# in the same order, with the same declaration resolution and filters, plus the
+# comment filter `go_key_positions.toml` explains. The gate is the safety
+# argument, as for the rest of the const rules: `key_const._go_is_removable_read`
+# admits a constant at the accessor's index only, in a call holding no comment,
+# so a read these rules decline withholds the file and its declaration stays.
+
+[[rules]]
+name = "accessor_template__delete_discarded_const_key_at_position_statement"
+# accessor-template: key-position
+query = """(
+  (expression_statement
+    (call_expression
+      function: [(selector_expression field: (field_identifier) @sdk_fn)
+                 (identifier) @sdk_fn]
+      arguments: (argument_list . __KEY_POSITION__(identifier) @key_const))) @statement
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+)"""
+replace_node = "statement"
+replace = ""
+holes = ["stale_flag_name"]
+
+[[rules.filters]]
+enclosing_node = """(
+  [(source_file
+     (const_declaration
+       (const_spec
+         name: (identifier) @decl_name
+         value: (expression_list . (interpreted_string_literal . (_) @flag_name .) .))))
+   (statement_list
+     (const_declaration
+       (const_spec
+         name: (identifier) @decl_name
+         value: (expression_list . (interpreted_string_literal . (_) @flag_name .) .))))] @scope
+  (#eq? @flag_name "@stale_flag_name")
+  (#eq? @decl_name "@key_const")
+)"""
+
+[[rules.filters]]
+contains = """((argument_list) @arg_list)"""
+at_most = 1
+
+[[rules.filters]]
+not_contains = ["""((unary_expression) @receive_or_negation)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+name = "accessor_template__const_key_at_position"
+# accessor-template: key-position
+query = """(
+  (call_expression
+    function: [(selector_expression field: (field_identifier) @sdk_fn)
+               (identifier) @sdk_fn]
+    arguments: (argument_list . __KEY_POSITION__(identifier) @key_const)
+  ) @call
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+enclosing_node = """(
+  [(source_file
+     (const_declaration
+       (const_spec
+         name: (identifier) @decl_name
+         value: (expression_list . (interpreted_string_literal . (_) @flag_name .) .))))
+   (statement_list
+     (const_declaration
+       (const_spec
+         name: (identifier) @decl_name
+         value: (expression_list . (interpreted_string_literal . (_) @flag_name .) .))))] @scope
+  (#eq? @flag_name "@stale_flag_name")
+  (#eq? @decl_name "@key_const")
+)"""
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]

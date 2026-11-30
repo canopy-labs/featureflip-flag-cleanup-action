@@ -52,8 +52,9 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import appsettings_edit, cs_param_pins, ctor_param_csharp, file_deletion, git_ops, source_index, syntax
+from flag_cleanup import appsettings_edit, cs_param_pins, csharp_memo, ctor_param_csharp, file_deletion, git_ops, source_index, syntax
 from flag_cleanup import cross_file_csharp as xcs
+from flag_cleanup import csharp_config_reads
 from flag_cleanup import wrapper_inline as wi
 from flag_cleanup.cross_file_dotnet_guest import DOTNET_GUEST_EXTENSIONS
 from flag_cleanup.ctor_param_model import (
@@ -100,7 +101,7 @@ _MEMBER_LISTS = frozenset({"GetMethods", "GetProperties", "GetEvents", "GetNeste
 _OBJECT_NAMES = frozenset({"object", "Object", "System.Object", "global::System.Object"})
 _CREF = re.compile(rb"""cref\s*=\s*["']([^"']*)["']""")
 #: A self-closing ``<see>`` or ``<seealso>`` whose only attribute is a cref:
-#: the one shape rewritten to ``<c>…</c>`` when what it names goes.
+#: the one shape deleted with its sentence when what it names goes.
 _SEE = re.compile(rb"""<(?:see|seealso)\s+cref\s*=\s*(["'])([^"'<>]*)\1\s*/>""")
 #: A cref target that is a dotted name, a method's empty parameter list
 #: allowed. An ID string (``T:Ns.I``), generics and ``global::`` are not.
@@ -159,10 +160,10 @@ class Residue:
     rows: list[tuple[str, int, str]] = field(default_factory=list)
     #: ``(path, line, text)`` for each prose mention left.
     prose: list[tuple[str, int, str]] = field(default_factory=list)
-    #: Resolved path -> ``(tag, text)`` for each doc-comment reference to a
-    #: deleted type rewritten to plain text: ``<see cref="I"/>`` becomes
-    #: ``<c>I</c>``.
-    rewrites: dict[str, list[tuple[bytes, bytes]]] = field(default_factory=dict)
+    #: Resolved path -> ``(tag, None)`` for each doc-comment reference to a
+    #: deleted type or member, whose sentence goes (:mod:`cs_doc_crefs`), or
+    #: ``(old, new)`` for a base-list edit.
+    rewrites: dict[str, list[tuple[bytes, bytes | None]]] = field(default_factory=dict)
     #: Resolved path -> the configuration file's new text, for each
     #: ``appsettings*.json`` whose binding the run deletes.
     config: dict[str, str] = field(default_factory=dict)
@@ -171,6 +172,9 @@ class Residue:
     #: Simple names of every type the transaction deletes, for the comment
     #: pass that runs after it.
     names: set[str] = field(default_factory=set)
+    #: Names another outer type also gives a private nested type of its own:
+    #: a bare spelling inside that outer is about that one.
+    namesakes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -289,7 +293,9 @@ def _inert_constructor(member: Node, fields: set[str]) -> bool:
     return True
 
 
-def _member_less(declaration: Node, kind: str, knob: str | None = None) -> str | None:
+def _member_less(
+    declaration: Node, kind: str, knob: str | None = None, skip: frozenset[int] = frozenset()
+) -> str | None:
     """Why ``declaration`` still holds something, or ``None`` when all it
     declares is private fields and inert constructors (or, for the
     interface, nothing). A test fake's ``knob`` -- the field or
@@ -300,7 +306,7 @@ def _member_less(declaration: Node, kind: str, knob: str | None = None) -> str |
     members = [
         m
         for m in (body.named_children if body is not None else [])
-        if m.type != "comment" and not (knob is not None and _is_knob(m, knob))
+        if m.type != "comment" and not (knob is not None and _is_knob(m, knob)) and m.id not in skip
     ]
     if kind == "interface":
         return f"it still declares {_text(members[0]).split(chr(10))[0][:60]}" if members else None
@@ -411,12 +417,18 @@ def _targets(wrapper: wi.Wrapper, repo_dir: str) -> list[Target]:
         if any(c.type in ("type_parameter_list", "attribute_list") for c in node.children):
             raise Kept(where, line, f"{name} is generic or carries an attribute")
         bases = _base_names(node)
+        # A memo wrapper's class keeps what held the value; checked on its
+        # own, it goes with the class (`csharp_memo.machinery`).
+        machinery = csharp_memo.machinery(node) if kind == "wrapper" and wrapper.memo else None
+        extra = machinery.bases if machinery is not None else frozenset()
         if kind == "interface" and bases:
             raise Kept(where, line, f"{name} extends another interface")
-        if kind != "interface" and (interface is None or bases != [interface]):
+        if kind != "interface" and (
+            interface is None or bases[:1] != [interface] or not set(bases[1:]) <= extra or len(set(bases)) != len(bases)
+        ):
             raise Kept(where, line, f"{name}'s base list holds more than the family interface")
         knob = sibling.knob if sibling is not None and sibling.test and not sibling.knob_primary else None
-        reason = _member_less(node, kind, knob)
+        reason = _member_less(node, kind, knob, machinery.members if machinery is not None else frozenset())
         if reason is not None:
             raise Kept(where, line, f"{name}: {reason}")
         if wrapper_csharp.published(path, repo_dir):
@@ -912,10 +924,17 @@ def _dotnet_directories(repo_dir: str) -> frozenset[Path]:
     return xcs._project_dirs(source_index.checkout_root(repo_dir))
 
 
-def _scan(names: frozenset[str], repo_dir: str, residue: Residue) -> list[str]:
+def _scan(
+    names: frozenset[str], repo_dir: str, residue: Residue, nested: dict[str, frozenset[str]] | None = None
+) -> list[str]:
     """The C# files spelling any of ``names``. Every other file that does
     is prose (reported) or keeps the family. Prose is Markdown, and the
-    source of another language outside every .NET project's directory."""
+    source of another language outside every .NET project's directory.
+
+    ``nested`` maps a name that only private nested types have to their
+    outer types' names: outside C# (and its guest files), such a type is
+    named only through its outer one (``Outer+On`` to reflection), so a
+    bare ``On`` in a workflow's prose is no mention of it."""
     word = _word(names)
     cs: list[str] = []
     projects: frozenset[Path] | None = None
@@ -928,6 +947,12 @@ def _scan(names: frozenset[str], repo_dir: str, residue: Residue) -> list[str]:
             continue
         spelled = str(path.resolve())
         suffix = path.suffix.lower()
+        if nested and suffix != ".cs" and not path.name.lower().endswith(_GUESTS):
+            skipped = [m for m in word.finditer(data) if not _names_nested(data, m, nested)]
+            if skipped:
+                data = _blanked(data, skipped)
+                if word.search(data) is None:
+                    continue
         if suffix == ".cs":
             cs.append(spelled)
         elif suffix in _PROSE_SUFFIXES:
@@ -953,6 +978,144 @@ def _scan(names: frozenset[str], repo_dir: str, residue: Residue) -> list[str]:
                 f"a {suffix or 'suffix-less'} file names {match.group().decode()} (type-name configuration?)",
             )
     return cs
+
+
+def _names_nested(data: bytes, match: re.Match[bytes], nested: dict[str, frozenset[str]]) -> bool:
+    """Whether ``match`` may name a family type: any name but a private
+    nested one's, and that one only right after one of its outer types'
+    names and a ``.`` or ``+``."""
+    name = match.group().decode()
+    outers = nested.get(name)
+    if outers is None:
+        return True
+    return _after_outer(data[: match.start()], outers)
+
+
+def _after_outer(before: bytes, outers: frozenset[str]) -> bool:
+    """Whether ``before`` ends with an outer type's name and a ``.`` or
+    ``+``, a generic one's arity (``Outer`1+``) allowed."""
+    return any(re.search(re.escape(o.encode()) + rb"(?:`\d+)?[.+]\Z", before) for o in outers)
+
+
+def _private_nested_span(info, repo_dir: str) -> tuple[str, tuple[int, int]] | None:
+    """``(resolved path, span)`` of the outer type that declares ``info`` (a
+    checkout type) as a PRIVATE nested type, when nothing outside that outer
+    can name it: no type around it is ``partial``, and no ``using static``
+    of the outer or alias of the nested type is spelled anywhere. ``None``
+    otherwise: it may be the name's meaning anywhere."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    if "." not in info.chain or info.partial:
+        return None
+    path = str(Path(info.path).resolve())
+    try:
+        file = _read(path)
+    except (OSError, UnicodeDecodeError):
+        return None
+    declaration = wc._find_type(file.root, info.chain)
+    if declaration is None:
+        return None
+    words = _modifiers(declaration)
+    if "private" not in words or words & {"protected", "internal", "public", "partial"}:
+        return None
+    name = info.chain.rsplit(".", 1)[-1]
+    # The span of the type directly around it, as for a nested target; none
+    # when a type around it is `partial`.
+    span = _outer_span(
+        Target(name, info.namespace, path, declaration.start_byte + file.offset, declaration.end_byte + file.offset,
+               declaration.start_point[0] + 1, "sibling", info.chain),
+        repo_dir,
+    )
+    if span is None:
+        return None
+    # Only the outer's body is the nested type's scope: its attributes, base
+    # list, constraints and primary-constructor parameters are outside it.
+    outer = next(
+        (
+            n for n in _walk(file.root)
+            if n.type in ("class_declaration", "struct_declaration", "record_declaration", "interface_declaration")
+            and (n.start_byte + file.offset, n.end_byte + file.offset) == span
+        ),
+        None,
+    )
+    body = outer.child_by_field_name("body") if outer is not None else None
+    if body is None:
+        return None
+    span = (body.start_byte + file.offset, body.end_byte + file.offset)
+    outer_name = info.chain.rsplit(".", 2)[-2]
+    reach = re.compile(
+        rb"\busing\s+static\s+[\w.:]*\b" + re.escape(outer_name.encode()) + rb"\b"
+        rb"|\busing\s+\w+\s*=\s*[\w.:]*\b" + re.escape(outer_name.encode()) + rb"\s*\.\s*" + re.escape(info.chain.rsplit(".", 1)[-1].encode()) + rb"\b"
+    )
+    for listed in source_index.files(repo_dir, {".cs"}, with_ignored=True):
+        try:
+            data = Path(listed.resolved).read_bytes()
+        except OSError:
+            return None
+        if reach.search(data):
+            return None
+    return path, span
+
+
+def _own_nested_namesake(node: Node) -> bool:
+    """Whether a type around ``node`` declares its own private nested type
+    of ``node``'s name, which a bare spelling there names."""
+    name = _text(node)
+    current = node.parent
+    while current is not None:
+        if current.type in ("class_declaration", "struct_declaration", "record_declaration", "interface_declaration"):
+            body = current.child_by_field_name("body")
+            if body is None or not (body.start_byte <= node.start_byte < body.end_byte):
+                current = current.parent
+                continue  # its attributes, bases, constraints: outside its scope
+            for member in body.named_children if body is not None else []:
+                if member.type in ("class_declaration", "struct_declaration", "record_declaration", "interface_declaration") and _text(
+                    member.child_by_field_name("name") or member
+                ) == name:
+                    return "private" in _modifiers(member)
+        current = current.parent
+    return False
+
+
+def _bare(node: Node) -> bool:
+    """A simple name, not the right side of ``A.Name`` or ``A::Name``."""
+    parent = node.parent
+    if parent is not None and parent.type in ("qualified_name", "member_access_expression", "alias_qualified_name"):
+        return parent.child_by_field_name("name") != node
+    return True
+
+
+def _outer_span(target: Target, repo_dir: str) -> tuple[int, int] | None:
+    """The span (byte-order mark included) of the type declaration directly
+    around the nested ``target``; ``None`` when any type around it is
+    ``partial``, whose other parts share its scope."""
+    try:
+        file = _read(target.path)
+    except (OSError, UnicodeDecodeError):
+        return None
+    best = None
+    for node in _walk(file.root):
+        if node.type not in ("class_declaration", "struct_declaration", "record_declaration", "interface_declaration"):
+            continue
+        name = node.child_by_field_name("name")
+        if name is None or _text(name) == target.name:
+            continue
+        span = (node.start_byte + file.offset, node.end_byte + file.offset)
+        if span[0] < target.start and target.end <= span[1]:
+            if "partial" in _modifiers(node):
+                return None  # another part, in another file, may name it bare
+            if best is None or span[0] >= best[0]:
+                best = span
+    return best
+
+
+def _blanked(data: bytes, matches: list[re.Match[bytes]]) -> bytes:
+    """``data`` with each of ``matches`` overwritten by spaces, so later
+    checks see only the words that may name a family type."""
+    out = bytearray(data)
+    for match in matches:
+        out[match.start() : match.end()] = b" " * (match.end() - match.start())
+    return bytes(out)
 
 
 def _line_text(data: bytes, offset: int) -> str:
@@ -1336,12 +1499,231 @@ def _supertype_test(term: Node, param: str, names: frozenset[str]) -> bool:
     return spelled not in _OBJECT_NAMES and simple not in names
 
 
-def _scan_filtered(scan: Node, names: frozenset[str]) -> bool:
+#: A namespace literal a culture-sensitive ``StartsWith`` compares like an
+#: ordinal one: identifier characters and dots only.
+_PLAIN_NAMESPACE = re.compile(r"[A-Za-z0-9_.]+")
+#: A namespace spelled exactly as ``Type.Namespace`` reads at run time: plain
+#: ASCII identifier words and dots, no verbatim ``@`` and no escape.
+_NAMESPACE_SPELLING = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)?")
+_ORDINAL = frozenset({"StringComparison.Ordinal", "System.StringComparison.Ordinal", "global::System.StringComparison.Ordinal"})
+
+
+def _plain_literal(node: Node | None) -> str | None:
+    """The value of a regular string literal with no escape sequence."""
+    if node is None or node.type != "string_literal":
+        return None
+    text = _text(node)
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"') or "\\" in text:
+        return None
+    return text[1:-1]
+
+
+def _namespace_test(term: Node, param: str, namespaces: tuple[str, ...]) -> bool:
+    """``t.Namespace == "N"`` (either side), or ``t.Namespace.StartsWith("P")``
+    (with ``StringComparison.Ordinal``, or a literal of identifier
+    characters and dots), where no family type's namespace is ``N`` or
+    starts with ``P`` as a string. ``==`` on strings is ordinal; a family
+    type in the global namespace has a null ``Namespace``, which ``==``
+    rejects and ``StartsWith`` throws on, so it refuses that form. A
+    namespace is compared as its source spells it, so one spelled other than
+    as plain ASCII words (a verbatim ``@``, an escape, a formatting
+    character) refuses every form."""
+
+    def is_namespace(node: Node | None) -> bool:
+        if node is None or node.type != "member_access_expression":
+            return False
+        receiver = node.child_by_field_name("expression")
+        name = node.child_by_field_name("name")
+        return (
+            receiver is not None and receiver.type == "identifier" and _text(receiver) == param
+            and name is not None and name.type == "identifier" and _text(name) == "Namespace"
+        )
+
+    if any(_NAMESPACE_SPELLING.fullmatch(n) is None for n in namespaces):
+        return False  # `@App.Gates`, `\u0047`, a formatting character: not the run-time name as written
+    operator = term.child_by_field_name("operator")
+    if term.type == "binary_expression" and operator is not None and _text(operator) == "==":
+        left, right = term.child_by_field_name("left"), term.child_by_field_name("right")
+        literal = _plain_literal(right) if is_namespace(left) else _plain_literal(left) if is_namespace(right) else None
+        return literal is not None and literal not in namespaces
+    if term.type != "invocation_expression":
+        return False
+    receiver, name, generic = _call_name(term)
+    if generic is not None or name is None or _text(name) != "StartsWith" or not is_namespace(receiver):
+        return False
+    arguments = term.child_by_field_name("arguments")
+    items = ctor_param_csharp._items(arguments) if arguments is not None else []
+    if not 1 <= len(items) <= 2 or any(i.child_by_field_name("name") is not None for i in items):
+        return False
+    prefix = _plain_literal(ctor_param_csharp._expression(items[0]))
+    if prefix is None or not prefix or any(not n for n in namespaces):
+        return False
+    if len(items) == 2:
+        comparison = ctor_param_csharp._expression(items[1])
+        if comparison is None or _text(comparison) not in _ORDINAL:
+            return False
+    elif _PLAIN_NAMESPACE.fullmatch(prefix) is None or not all(n.isascii() for n in namespaces):
+        return False
+    return not any(n.startswith(prefix) for n in namespaces)
+
+
+#: ``Type`` properties a guard before the interface test may read: none throws.
+_SAFE_TYPE_FLAGS = frozenset({"IsGenericType", "IsConstructedGenericType", "IsInterface", "IsPublic"})
+_GENERIC_GUARDS = frozenset({"IsGenericType", "IsConstructedGenericType"})
+
+
+def _implemented_names(repo_dir: str, targets: list[Target]) -> frozenset[str] | None:
+    """The simple names of every type a deleted type derives from or
+    implements: what ``GetInterfaces()`` on one can return. Each base is
+    bound the way the compiler binds it from the file declaring it
+    (``wrapper_csharp._supertypes_of``), and followed up its own bases.
+    ``None`` when that is not all there is: a target the index does not hold
+    once, or one that is ``partial`` (a source generator may add a part with
+    more interfaces), a base that may be a library type or is ``partial``,
+    or a chain a file not parsed whole may hold. Two things are known
+    without a declaration to read: a record (class or struct) adds the
+    ``IEquatable<T>`` the compiler gives it, unspelled; and the runtime's
+    ``IDisposable`` and ``IAsyncDisposable``, which extend no interface,
+    spelled where nothing in the checkout can mean another type by the name
+    (``wrapper_csharp._known_library_interface``), add their own name. Any
+    other library base still makes it ``None``."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    index = xcs.csharp_index(repo_dir)
+    readers = wc._Readers(repo_dir)
+    names: set[str] = set()
+    for target in targets:
+        infos = index.by_full.get(target.full, ())
+        if len(infos) != 1 or infos[0].partial or infos[0].generic:
+            return None
+        declarations = [(infos[0], _declaration_of(infos[0], readers))]
+        supertypes = (
+            wc._supertypes_of(readers, infos[0].path, declarations[0][1]) if declarations[0][1] is not None else None
+        )
+        if supertypes is None:
+            return None
+        known = [info for info in supertypes if _known_leaf_interface(info)]
+        declarations += [(info, _declaration_of(info, readers)) for info in supertypes if info not in known]
+        for info, declaration in declarations:
+            if declaration is None or info.partial or "partial" in _modifiers(declaration):
+                return None
+            if declaration.type in ("record_declaration", "record_struct_declaration"):
+                names.add("IEquatable")
+        names |= {info.chain.rsplit(".", 1)[-1] for info in supertypes}
+    if index.chain_may_be_unparsed(names):
+        return None
+    return frozenset(names)
+
+
+def _known_leaf_interface(info) -> bool:
+    """A base ``wrapper_csharp._known_library_interface`` stood in for: the
+    runtime's ``IDisposable``/``IAsyncDisposable``, which no checkout file
+    declares."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    return not info.path and info.namespace == "System" and info.chain in wc._KNOWN_INTERFACES and not info.supertypes
+
+
+def _declaration_of(info, readers) -> Node | None:
+    """The type declaration a checkout index entry stands for."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    reader = readers.get(info.path)
+    return wc._find_type(reader.root, info.chain) if reader is not None else None
+
+
+def _member_call(node: Node | None, param: str, member: str) -> bool:
+    """``param.member()`` with no arguments."""
+    if node is None or node.type != "invocation_expression":
+        return False
+    receiver, name, generic = _call_name(node)
+    arguments = node.child_by_field_name("arguments")
+    return (
+        generic is None and receiver is not None and receiver.type == "identifier" and _text(receiver) == param
+        and name is not None and _text(name) == member
+        and arguments is not None and not ctor_param_csharp._items(arguments)
+    )
+
+
+def _flag_read(node: Node, param: str) -> str | None:
+    """``F`` in ``param.F``."""
+    if node.type != "member_access_expression":
+        return None
+    receiver, name = node.child_by_field_name("expression"), node.child_by_field_name("name")
+    if receiver is None or receiver.type != "identifier" or _text(receiver) != param or name is None:
+        return None
+    return _text(name) if name.type == "identifier" else None
+
+
+def _definition_tests(node: Node, param: str) -> list[str] | None:
+    """The simple names ``X`` of ``param.GetGenericTypeDefinition() ==
+    typeof(X<…>)`` (either side), or of each disjunct of a ``||`` of them;
+    ``None`` for anything else."""
+    if node.type == "parenthesized_expression" and len(node.named_children) == 1:
+        return _definition_tests(node.named_children[0], param)
+    if node.type != "binary_expression" or (operator := node.child_by_field_name("operator")) is None:
+        return None
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None:
+        return None
+    if _text(operator) == "||":
+        a, b = _definition_tests(left, param), _definition_tests(right, param)
+        return a + b if a is not None and b is not None else None
+    if _text(operator) != "==":
+        return None
+    call, typed = (left, right) if left.type == "invocation_expression" else (right, left)
+    if not _member_call(call, param, "GetGenericTypeDefinition") or typed.type != "typeof_expression":
+        return None
+    tested = next((c for c in typed.named_children), None)
+    if tested is not None and tested.type == "qualified_name":
+        tested = tested.child_by_field_name("name")
+    if tested is None or tested.type != "generic_name" or not tested.named_children:
+        return None
+    return [_text(tested.named_children[0]).removeprefix("@")]
+
+
+def _interface_test(term: Node, param: str, implemented: frozenset[str] | None, names: frozenset[str]) -> bool:
+    """``t.GetInterfaces().Any(i => …)`` whose conjunction is safe guards
+    (``i.IsGenericType`` among them) and then a generic-definition test
+    (:func:`_definition_tests`) against generic types no deleted type
+    implements, by its base lists (:func:`_implemented_names`). For a
+    deleted type the guard is false, or the test is, so it is never
+    found."""
+    if implemented is None or term.type != "invocation_expression":
+        return False
+    receiver, name, generic = _call_name(term)
+    if generic is not None or name is None or _text(name) != "Any" or not _member_call(receiver, param, "GetInterfaces"):
+        return False
+    found = _lambda_body(term)
+    if found is None:
+        return False
+    inner, body = found
+    guarded = False
+    for conjunct in _conjuncts(body):
+        flag = _flag_read(conjunct, inner)
+        if flag is not None and flag in _SAFE_TYPE_FLAGS:
+            guarded = guarded or flag in _GENERIC_GUARDS
+            continue
+        tested = _definition_tests(conjunct, inner)
+        return guarded and tested is not None and not any(x in implemented or x in names for x in tested)
+    return False
+
+
+def _scan_filtered(
+    scan: Node,
+    names: frozenset[str],
+    namespaces: tuple[str, ...] = (),
+    implemented: frozenset[str] | None = None,
+) -> bool:
     """Whether what an assembly scan finds provably never held a family
     type: its next step is a ``Where`` whose condition is a conjunction
-    with a supertype test against another type, or a ``SelectMany`` over
-    the members a family type does not declare (``DeclaredOnly`` methods,
-    properties, events or nested types)."""
+    with a supertype test against another type, or whose FIRST conjunct
+    tests the namespace against a literal no family type's namespace
+    matches (:func:`_namespace_test`; first, so nothing before it runs on a
+    family type) or tests the interfaces it implements against generic ones
+    no family type implements (:func:`_interface_test`), or a ``SelectMany`` over the members a family type does
+    not declare (``DeclaredOnly`` methods, properties, events or nested
+    types)."""
     holder = scan.parent
     if holder is not None and holder.type == "member_access_expression" and holder.parent is not None:
         call = holder.parent
@@ -1357,7 +1739,11 @@ def _scan_filtered(scan: Node, names: frozenset[str]) -> bool:
         return False
     param, body = found
     if _text(name) == "Where":
-        return any(_supertype_test(term, param, names) for term in _conjuncts(body))
+        terms = list(_conjuncts(body))
+        return any(_supertype_test(term, param, names) for term in terms) or (
+            bool(terms)
+            and (_namespace_test(terms[0], param, namespaces) or _interface_test(terms[0], param, implemented, names))
+        )
     if _text(name) == "SelectMany" and body.type == "invocation_expression":
         receiver, member, _ = _call_name(body)
         return (
@@ -1382,6 +1768,11 @@ def _assembly_scans(repo_dir: str, targets: list[Target], names: frozenset[str])
         projects=frozenset(p for home in homes for p in home),
         homeless=any(not home for home in homes),
     )
+    namespaces = tuple(t.namespace for t in targets)
+    # `Any` must be LINQ's: a checkout extension of the name could bind instead.
+    from flag_cleanup import wrapper_csharp
+
+    implemented = None if wrapper_csharp._checkout_extension(repo_dir, "Any") else _implemented_names(repo_dir, targets)
     needle = re.compile(rb"\b(?:GetTypes|GetExportedTypes|DefinedTypes|ExportedTypes|Scan|AddClasses|RegisterAssemblyTypes|FromAssembl\w*|FromApplicationDependencies)\b")
     for source in source_index.files(repo_dir, (".cs",), with_ignored=True):
         try:
@@ -1409,7 +1800,7 @@ def _assembly_scans(repo_dir: str, targets: list[Target], names: frozenset[str])
                 scan = node.parent
             elif spelled in _SCAN_PROPERTIES and (node.parent is None or node.parent.type != "invocation_expression"):
                 scan = node
-            if scan is not None and not _scan_filtered(scan, names):
+            if scan is not None and not _scan_filtered(scan, names, namespaces, implemented):
                 raise Kept(
                     _rel(source.resolved, repo_dir), node.start_point[0] + 1,
                     f"an assembly scan ({spelled}) whose filter cannot be proven blind to the family",
@@ -1436,16 +1827,28 @@ class _Mention:
     kind: str
     text: str
     #: For a cref inside a self-closing ``<see>``/``<seealso>`` naming a
-    #: dotted target: ``(tag, plain text)`` to write in its place.
-    rewrite: tuple[bytes, bytes] | None = None
+    #: dotted target: ``(tag, None)``, the ``<see cref/>`` whose sentence
+    #: goes (:mod:`cs_doc_crefs`).
+    rewrite: tuple[bytes, bytes | None] | None = None
 
 
-def _mentions(file: _File, word: re.Pattern[bytes], fulls: frozenset[str]) -> list[_Mention]:
-    """Each mention inside a comment or a string literal."""
+def _mentions(
+    file: _File,
+    word: re.Pattern[bytes],
+    fulls: frozenset[str],
+    hidden: Callable[[bytes, int, re.Match[bytes], str], bool] | None = None,
+) -> list[_Mention]:
+    """Each mention inside a comment or a string literal. ``hidden`` says a
+    match cannot name a family type there (a private nested one's bare name
+    outside its outer class): such a match is blanked first."""
     found: list[_Mention] = []
     for node in _walk(file.root):
         start = node.start_byte + file.offset
         text = node.text
+        if hidden is not None and node.type in ("comment", *_STRINGS):
+            skipped = [m for m in word.finditer(text) if hidden(text, start, m, node.type)]
+            if skipped:
+                text = _blanked(text, skipped)
         if node.type == "comment":
             claimed: list[tuple[int, int]] = []
             for match in _INHERITDOC.finditer(text):
@@ -1462,7 +1865,7 @@ def _mentions(file: _File, word: re.Pattern[bytes], fulls: frozenset[str]) -> li
                     )
                     rewrite = None
                     if tag is not None and _CREF_TARGET.fullmatch(target):
-                        rewrite = (tag.group(0), b"<c>" + match.group(1) + b"</c>")
+                        rewrite = (tag.group(0), None)  # deleted: it names a type that goes
                     found.append(_Mention(file.path, start + match.start(), node.start_point[0] + _line(text, match.start()),
                                           "cref", target, rewrite))
                     claimed.append(tag.span() if tag is not None else match.span())
@@ -1568,7 +1971,7 @@ def _fake_fields(
     """Delete each test project field holding a family type (see
     :func:`_fake_field`) whose every use, where it can be seen
     (:func:`_visible_in`), lies inside a span this pass deletes; a
-    ``<see cref="…"/>`` naming it becomes text. Returns ``(path, spelling
+    ``<see cref="…"/>`` naming it goes with its sentence. Returns ``(path, spelling
     start) -> (path, field name)`` for each one deleted."""
     from flag_cleanup import wrapper_csharp
 
@@ -1597,7 +2000,7 @@ def _fake_fields(
         uses = [n for n in _walk(scope) if n.type == "identifier" and _text(n) == name and n != own]
         if any(not _inside(spans, n.start_byte + file.offset) for n in uses):
             continue
-        rewrites: list[tuple[bytes, bytes]] = []
+        rewrites: list[tuple[bytes, bytes | None]] = []
         owner = _enclosing(field, _TYPE_DECLARATIONS)
         owner_name = _text(owner.child_by_field_name("name")) if owner is not None else ""
         targets = {name.encode(), f"{owner_name}.{name}".encode()}
@@ -1610,7 +2013,7 @@ def _fake_fields(
                 if tag is None:
                     clean = False
                     break
-                rewrites.append((tag.group(0), b"<c>" + match.group(1) + b"</c>"))
+                rewrites.append((tag.group(0), None))  # deleted with its sentence
         if not clean:
             continue
         start, end = ctor_param_csharp.declaration_span(field, file.data[file.offset :])
@@ -1618,7 +2021,7 @@ def _fake_fields(
         residue.rows.append((path, field.start_point[0] + 1, f"field {owner_name}.{name}"))
         for rewrite in dict.fromkeys(rewrites):
             residue.rewrites.setdefault(path, []).append(rewrite)
-            residue.prose.append((path, field.start_point[0] + 1, f"{rewrite[0].decode()} is now {rewrite[1].decode()}"))
+            residue.prose.append((path, field.start_point[0] + 1, _deleted_cref(rewrite[0], "member")))
         gone[(path, node.start_byte)] = (path, name)
     return gone
 
@@ -1842,9 +2245,18 @@ def prove(
     # name is one of the targets: two private fakes nested in different test
     # classes may share one, and both go.
     target_fulls = frozenset(t.full for t in targets)
+    #: `(path, name)` -> the spans of other outer types that declare their
+    #: own private nested type of the name: a bare spelling there names it.
+    namesakes: dict[tuple[str, str], list[tuple[int, int]]] = {}
     for target in targets:
-        if any(i.full not in target_fulls for i in index.by_last.get(target.name, ())):
-            raise Kept(_rel(target.path, repo_dir), target.line, f"another type is also named {target.name}")
+        for other in index.by_last.get(target.name, ()):
+            if other.full in target_fulls:
+                continue
+            hidden = _private_nested_span(other, repo_dir)
+            if hidden is None:
+                raise Kept(_rel(target.path, repo_dir), target.line, f"another type is also named {target.name}")
+            namesakes.setdefault((hidden[0], target.name), []).append(hidden[1])
+            residue.namesakes.add(target.name)
     whole, partial = _whole_files(targets, repo_dir)
     residue.delete = whole
     for path, held in partial.items():
@@ -1860,7 +2272,22 @@ def prove(
         residue.rows.append((path, 1, "file deleted: nothing else was declared in it"))
 
     word = _word(names)
-    cs_files = _scan(names, repo_dir, residue)
+    # A name only private nested targets have: outside C#, only `Outer+Name`.
+    nested: dict[str, frozenset[str]] = {}
+    for name in {t.name for t in targets}:
+        held = [t for t in targets if t.name == name]
+        if all(t.chain for t in held):
+            nested[name] = frozenset(t.chain.rsplit(".", 2)[-2] for t in held)
+    cs_files = _scan(names, repo_dir, residue, nested)
+    #: path -> the spans of the classes the nested targets are declared in.
+    outer_spans: dict[str, list[tuple[int, int]]] = {}
+    for target in targets:
+        if target.name in nested:
+            outer = _outer_span(target, repo_dir)
+            if outer is None:
+                nested.pop(target.name, None)  # not told apart: every spelling counts
+            else:
+                outer_spans.setdefault(target.path, []).append(outer)
     protected: dict[str, list[tuple[int, int]]] = {}
     for target in targets:
         protected.setdefault(target.path, []).append((target.start, target.end))
@@ -1905,10 +2332,35 @@ def prove(
         if file.root.has_error:
             raise Kept(_rel(path, repo_dir), 1, "does not parse")
         own = protected.get(path, [])
-        mentions += [m for m in _mentions(file, word, fulls) if not _inside(own, m.at)]
+        outers = outer_spans.get(path, [])
+
+        def hidden(text: bytes, base: int, match: re.Match[bytes], kind: str = "", outers=outers, path=path) -> bool:
+            """A private nested target's bare name outside its outer class,
+            or a bare word in a comment inside another outer's body that
+            nests its own private type of the name. A qualified spelling
+            (`NS.On`, `Outer+On`, `global::…On`) still names the target, and
+            so does any string: reflection reads one from no scope
+            (`t.Name == "On"`, `Type.GetType("On, App")`)."""
+            name = match.group().decode("utf-8", "replace")
+            if kind == "comment" and _inside(namesakes.get((path, name), []), base + match.start()) and not re.search(
+                rb"[.+:`\w]\Z", text[: match.start()]
+            ):
+                return True
+            if name not in nested or _inside(outers, base + match.start()):
+                return False
+            return not _after_outer(text[: match.start()], nested[name])
+
+        mentions += [
+            m for m in _mentions(file, word, fulls, hidden)
+            if not _inside(own, m.at)
+        ]
         for node in _spellings(file, names):
             if _inside(own, node.start_byte + file.offset):
                 continue
+            if _text(node) in nested and not _inside(outers, node.start_byte + file.offset):
+                continue  # outside its outer class a private nested type cannot be named
+            if _bare(node) and _inside(namesakes.get((path, _text(node)), []), node.start_byte + file.offset):
+                continue  # inside another outer type, its own nested type of the name
             rebase = _shared_base(node, shared)
             if rebase is not None:
                 bases, entry = rebase
@@ -2158,10 +2610,7 @@ def prove(
             continue
         if mention.kind == "cref" and mention.rewrite is not None:
             residue.rewrites.setdefault(mention.path, []).append(mention.rewrite)
-            residue.prose.append(
-                (mention.path, mention.line,
-                 f"{mention.rewrite[0].decode('utf-8', 'replace')} is now {mention.rewrite[1].decode('utf-8', 'replace')}")
-            )
+            residue.prose.append((mention.path, mention.line, _deleted_cref(mention.rewrite[0])))
             continue
         if mention.kind == "cref":
             blockers.append(Kept(where, mention.line, f"a doc comment cref names it, not as <see cref=\"…\"/> ({mention.text})"))
@@ -2370,7 +2819,11 @@ def _postcondition(
         expected = before_args - sum(1 for m in marks.get(path, ()) if m[2] == "argument")
         if _arguments(root) != expected:
             return f"{path}: lost a different number of arguments than it had marks"
-        left = [n for n in _walk(root) if n.type == "identifier" and _text(n) in names]
+        left = [
+            n for n in _walk(root)
+            if n.type == "identifier" and _text(n) in names
+            and not (_text(n) in residue.namesakes and _bare(n) and _own_nested_namesake(n))
+        ]
         if left:
             return f"{path}:{left[0].start_point[0] + 1}: {_text(left[0])} is still spelled"
     for removal in residue.removals:
@@ -2380,22 +2833,55 @@ def _postcondition(
     return None
 
 
-def _rewrite_crefs(path: str, rewrites: list[tuple[bytes, bytes]]) -> str | None:
-    """Write each ``(tag, text)`` of ``path`` in place, on the file as the
-    deletions left it. A tag is found by its own bytes, which must occur
-    exactly as often as it is to be rewritten: the copies inside a deleted
-    span are gone with it."""
+def _deleted_cref(tag: bytes, what: str = "type") -> str:
+    return f"the sentence holding {tag.decode('utf-8', 'replace')} deleted: it named a {what} this removes"
+
+
+def _rewrite_crefs(path: str, rewrites: list[tuple[bytes, bytes | None]]) -> str | None:
+    """Write each ``(old, new)`` of ``path`` in place, on the file as the
+    deletions left it; a ``new`` of ``None`` deletes a doc reference with
+    what only introduced it (:func:`cs_doc_crefs.delete`). Each ``old`` is
+    found by its own bytes, which must occur exactly as often as it is to be
+    rewritten: the copies inside a deleted span are gone with it."""
+    from flag_cleanup import cs_doc_crefs
+
     if not rewrites:
         return None
     data = Path(path).read_bytes()
-    counts: dict[tuple[bytes, bytes], int] = {}
+    counts: dict[tuple[bytes, bytes | None], int] = {}
     for rewrite in rewrites:
         counts[rewrite] = counts.get(rewrite, 0) + 1
     for (tag, text), count in counts.items():
         if data.count(tag) != count:
             return f"{path}: a doc reference to rewrite occurs {data.count(tag)} times, not {count}"
-        data = data.replace(tag, text)
+    for (tag, text), count in counts.items():
+        if text is None:
+            # One sentence may hold several: what an earlier deletion took is gone.
+            data = cs_doc_crefs.delete_tags(data, [tag])
+        else:
+            data = data.replace(tag, text)
     Path(path).write_bytes(data)
+    return None
+
+
+def _undeletable_cref(path: str, data: bytes, residue: Residue, repo_dir: str) -> Kept | None:
+    """A refusal for the first doc reference of ``path`` planned for
+    deletion, outside every span that goes, which
+    :func:`cs_doc_crefs.refusal` refuses: not on a ``///`` line, or taking a
+    whole doc comment CS1591 would then miss. Judged before anything is
+    written, on the file as it is, with every reference planned for it."""
+    from flag_cleanup import cs_doc_crefs
+
+    tags = list(dict.fromkeys(tag for tag, text in residue.rewrites.get(path, []) if text is None))
+    spans = [(s, e) for s, e, _ in residue.spans.get(path, [])]
+    for tag in tags:
+        at = data.find(tag)
+        while at >= 0:
+            if not _inside(spans, at):
+                reason = cs_doc_crefs.refusal(data, at, tags, path, repo_dir)
+                if reason is not None:
+                    return Kept(_rel(path, repo_dir), data.count(b"\n", 0, at) + 1, reason)
+            at = data.find(tag, at + 1)
     return None
 
 
@@ -2425,6 +2911,10 @@ def apply(
     everything = sorted(set(edited) | residue.delete | set(configured))
     git_ops.before_writing(everything)
     before = {path: Path(path).read_bytes() for path in everything}
+    for path in edited:
+        refused = _undeletable_cref(path, before[path], residue, repo_dir)
+        if refused is not None:
+            raise refused
     marks = {path: _normalised(residue.spans.get(path, [])) for path in marked_paths}
     sentinel = choose_sentinel(before.values())
     if sentinel is None:
@@ -2827,6 +3317,99 @@ def _construct_only(method: Node, names: frozenset[str]) -> bool:
     return built
 
 
+#: Moq's verifications, which assert on the double they are called on.
+_VERIFIES = frozenset({"Verify", "VerifyGet", "VerifySet", "VerifyAdd", "VerifyRemove", "VerifyAll", "VerifyNoOtherCalls"})
+
+
+def _exercises_only(method: Node, names: frozenset[str]) -> bool:
+    """A test whose only subject is one value of a family class it builds:
+    ``[Fact]``/``[Theory]`` (test attributes only), one ``var g = new F(…)``
+    of a family class, every other local a double or a value built before
+    ``g``, every use of ``g`` a call of one of its own members
+    (``g.Dispose();``), and every other statement such a call or a Moq
+    verification on a local passed to ``new F(…)``. All it checks is how
+    ``F`` treats what it was given; once ``F`` is deleted it has nothing to
+    check, so it goes, as a test that only builds one does
+    (:func:`_construct_only`)."""
+    from flag_cleanup import wrapper_csharp
+
+    if method.type != "method_declaration":
+        return False
+    attributes = set(wrapper_csharp._attributes(method))
+    if not attributes & {"Fact", "Theory"} or attributes - _TEST_ATTRIBUTES:
+        return False
+    body = method.child_by_field_name("body")
+    if body is None or body.type != "block":
+        return False
+    built: str | None = None
+    given: set[str] = set()
+    for statement in body.named_children:
+        if statement.type == "comment":
+            continue
+        if statement.type == "local_declaration_statement":
+            if any(not c.is_named and _text(c) in ("using", "await") for c in statement.children):
+                return False
+            declarators = _declarators(statement)
+            if len(declarators) != 1:
+                return False
+            name = ctor_param_csharp._declarator_name(declarators[0])
+            value = _initial_value(declarators[0])
+            if name is None or value is None:
+                return False
+            if value.type == "object_creation_expression" and ctor_param_csharp._simple_type(value.child_by_field_name("type")) in names:
+                if built is not None or value.child_by_field_name("initializer") is not None:
+                    return False
+                built = name
+                arguments = value.child_by_field_name("arguments")
+                for argument in ctor_param_csharp._items(arguments) if arguments is not None else []:
+                    expression = ctor_param_csharp._expression(argument)
+                    if expression is None:
+                        return False
+                    for n in _walk(expression):
+                        if n.type == "identifier":
+                            given.add(_text(n))
+                continue
+            if built is not None:
+                return False  # computed after the value: may test something else
+            if any(n.type == "identifier" and _text(n) in names for n in _walk(value)):
+                return False
+            continue
+        if statement.type != "expression_statement" or len(statement.named_children) != 1 or built is None:
+            return False
+        call = statement.named_children[0]
+        if call.type != "invocation_expression":
+            return False
+        receiver, member, _ = _call_name(call)
+        if receiver is None or receiver.type != "identifier" or member is None:
+            return False
+        if _text(receiver) == built:
+            continue
+        if _text(receiver) in given and _text(member) in _VERIFIES:
+            continue
+        return False
+    if built is None:
+        return False
+    # The value is never handed on: every mention is a call's receiver.
+    for n in _walk(body):
+        if n.type != "identifier" or _text(n) != built:
+            continue
+        parent = n.parent
+        if parent is not None and parent.type == "variable_declarator":
+            continue
+        if not (
+            parent is not None
+            and parent.type == "member_access_expression"
+            and parent.child_by_field_name("expression") == n
+            and parent.parent is not None
+            and parent.parent.type == "invocation_expression"
+            and parent.parent.child_by_field_name("function") == parent
+            and parent.parent.parent is not None
+            and parent.parent.parent.type == "expression_statement"
+        ):
+            return False
+    return True
+
+
 def _type_assertion_only(method: Node, names: frozenset[str]) -> bool:
     """A test whose only subject is a family type: ``[Fact]`` or
     ``[Theory]`` (test attributes only), every statement an ``Assert.*(…)``
@@ -2921,6 +3504,24 @@ def _test_doubles(
                 residue.rows.append((path, method.start_point[0] + 1, f"test {label}{_text(method.child_by_field_name('name'))}"))
                 touched.add(path)
             continue
+        if (
+            creation is not None
+            and creation.type == "object_creation_expression"
+            and creation.child_by_field_name("type") == spelled
+            and method is not None
+            and _exercises_only(method, names)
+        ):
+            start, end = ctor_param_csharp.declaration_span(method, file.data[file.offset :])
+            if (path, start + file.offset, end + file.offset, "member") not in {(path, *s) for s in residue.spans.get(path, [])}:
+                residue.spans.setdefault(path, []).append((start + file.offset, end + file.offset, "member"))
+                owner = _enclosing(method, ("class_declaration",))
+                label = f"{_text(owner.child_by_field_name('name'))}." if owner is not None else ""
+                residue.rows.append((
+                    path, method.start_point[0] + 1,
+                    f"test {label}{_text(method.child_by_field_name('name'))} (it tests only a deleted type)",
+                ))
+                touched.add(path)
+            continue
         typed = _enclosing(node, ("typeof_expression",))
         if typed is not None and method is not None and _type_assertion_only(method, names):
             data = file.data[file.offset :]
@@ -2940,6 +3541,38 @@ def _test_doubles(
         if binding is not None:
             name, scope = binding
             bindings.setdefault((path, name, scope.start_byte), (name, scope))
+
+    # A private static helper that only builds a double of a family type,
+    # every call of which the residue deletes (an argument of a removed
+    # parameter, a deleted test), goes too: nothing else can call it.
+    from flag_cleanup import method_param_csharp
+
+    helpers: dict[tuple[str, int], Node] = {}
+    for path, node in pending:
+        file = files[path]
+        if covered(path, node.start_byte + file.offset) or not in_tests(path):
+            continue
+        method = _enclosing(node, ("method_declaration",))
+        if method is not None and method_param_csharp.double_helper(method):
+            helpers.setdefault((path, method.start_byte), method)
+    for (path, _), method in sorted(helpers.items(), key=lambda kv: kv[0]):
+        file = files[path]
+        owner = _enclosing(method, ("class_declaration", "struct_declaration"))
+        name = method.child_by_field_name("name")
+        if owner is None or name is None or "partial" in _modifiers(owner):
+            continue
+        sites = [(s.start, s.end) for r in residue.removals for s in r.sites if s.path == path]
+        gone = sites + [(s, e) for s, e, _ in residue.spans.get(path, [])]
+        mentions = [
+            n for n in _walk(owner)
+            if n.type == "identifier" and _text(n) == _text(name) and n.id != name.id
+        ]
+        if any(not _inside(gone, n.start_byte + file.offset) for n in mentions):
+            continue
+        start, end = ctor_param_csharp.declaration_span(method, file.data[file.offset :])
+        residue.spans.setdefault(path, []).append((start + file.offset, end + file.offset, "member"))
+        residue.rows.append((path, method.start_point[0] + 1, f"test double helper {_text(owner.child_by_field_name('name'))}.{_text(name)}"))
+        touched.add(path)
 
     for (path, name, _), (_, scope) in sorted(bindings.items(), key=lambda kv: kv[0]):
         file = files[path]
@@ -3177,7 +3810,19 @@ def _emptied_test_classes(residue: Residue, originals: dict[str, str], repo_dir:
             name = _text(declaration.child_by_field_name("name"))
             if not wc._top_level(declaration) or _inside(spans, declaration.start_byte + file.offset):
                 continue
-            if any(m.type != "comment" for m in (body.named_children if body is not None else [])):
+            members = [m for m in (body.named_children if body is not None else []) if m.type != "comment"]
+            # With no test left, what supported the tests runs no more: no
+            # runner calls it, and anything else naming the class keeps it
+            # (`_named_elsewhere`). An attribute may make a member run.
+            # A nested type a runner may find (a public `WhenDisabled` with its
+            # own `[Fact]`s) is a test class of its own, so an attribute
+            # anywhere below, or a nested type that is not private, keeps it.
+            support_only = bool(members) and not any(
+                n.type == "attribute_list" for m in members for n in _walk(m)
+            ) and not any(
+                m.type in _NESTED_TYPES and "private" not in _modifiers(m) for m in members
+            )
+            if members and not support_only:
                 continue
             if "partial" in _modifiers(declaration) or any(
                 c.type in ("base_list", "attribute_list", "type_parameter_list") for c in declaration.children
@@ -3194,6 +3839,11 @@ def _emptied_test_classes(residue: Residue, originals: dict[str, str], repo_dir:
             old_body = had.child_by_field_name("body") if had is not None else None
             if old_body is None or not any(m.type != "comment" for m in old_body.named_children):
                 continue
+            if members and not any(
+                m.type == "method_declaration" and set(wrapper_csharp._attributes(m)) & _TEST_METHOD_ATTRIBUTES
+                for m in old_body.named_children
+            ):
+                continue  # it held no test before either: not a test class this run emptied
             own = ctor_param_csharp.declaration_span(declaration, file.data[file.offset :])
             if _named_elsewhere(name, path, (own[0] + file.offset, own[1] + file.offset), repo_dir):
                 continue
@@ -3214,6 +3864,17 @@ def _emptied_test_classes(residue: Residue, originals: dict[str, str], repo_dir:
             residue.rows.append((path, 1, "file deleted: nothing else was declared in it"))
         else:
             residue.spans.setdefault(path, []).extend((s, e, "type") for s, e in cut)
+
+
+_NESTED_TYPES = frozenset(
+    {
+        "class_declaration", "struct_declaration", "record_declaration", "record_struct_declaration",
+        "interface_declaration", "enum_declaration", "delegate_declaration",
+    }
+)
+
+#: Attributes that make a method a test some runner calls.
+_TEST_METHOD_ATTRIBUTES = frozenset({"Fact", "Theory", "Test", "TestCase", "TestMethod", "DataTestMethod"})
 
 
 def _named_elsewhere(name: str, path: str, span: tuple[int, int], repo_dir: str) -> bool:
@@ -3258,7 +3919,7 @@ class _Options:
     delete: set[str] = field(default_factory=set)
     rows: list[tuple[str, int, str]] = field(default_factory=list)
     prose: list[tuple[str, int, str]] = field(default_factory=list)
-    rewrites: dict[str, list[tuple[bytes, bytes]]] = field(default_factory=dict)
+    rewrites: dict[str, list[tuple[bytes, bytes | None]]] = field(default_factory=dict)
     config: dict[str, str] = field(default_factory=dict)
 
     def merge(self, residue: Residue) -> None:
@@ -3976,7 +4637,7 @@ def _options_tier(wrapper: wi.Wrapper, residue: Residue, targets: list[Target], 
                 continue
             if mention.kind == "cref" and mention.rewrite is not None:
                 options.rewrites.setdefault(spelled, []).append(mention.rewrite)
-                options.prose.append((spelled, mention.line, f"{mention.rewrite[0].decode()} is now {mention.rewrite[1].decode()}"))
+                options.prose.append((spelled, mention.line, _deleted_cref(mention.rewrite[0])))
             elif mention.kind == "prose":
                 options.prose.append((spelled, mention.line, mention.text))
             else:
@@ -3989,6 +4650,57 @@ def _options_tier(wrapper: wi.Wrapper, residue: Residue, targets: list[Target], 
     return options
 
 
+#: ASP.NET Core attributes whose strings name routes, tags, endpoints and
+#: content types: none reads configuration.
+_INERT_ATTRIBUTES = frozenset(
+    {
+        "Tags", "Route", "HttpGet", "HttpPost", "HttpPut", "HttpDelete", "HttpPatch", "HttpHead", "HttpOptions",
+        "Produces", "Consumes", "EndpointName", "EndpointGroupName", "EndpointSummary", "EndpointDescription",
+    }
+)
+
+
+def _inert_attribute_string(data: bytes, at: int, repo_dir: str) -> bool:
+    """Whether the C# string at byte ``at`` is a positional argument of one
+    of :data:`_INERT_ATTRIBUTES`, spelled where the checkout declares no
+    type of that name (bare or with ``Attribute``)."""
+    bom = 3 if data.startswith(b"\xef\xbb\xbf") else 0
+    try:
+        text = data[bom:].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    root = _parse(text, "csharp")
+    if at < bom or root.has_error:
+        return False
+    node = root.descendant_for_byte_range(at - bom, at - bom + 1)
+    while node is not None and node.type not in ("string_literal", "verbatim_string_literal", "raw_string_literal"):
+        node = node.parent
+    argument = node.parent if node is not None else None
+    if (
+        argument is None
+        or argument.type != "attribute_argument"
+        or argument.child_by_field_name("name") is not None
+        or any(c.type in ("name_equals", "name_colon") or not c.is_named and _text(c) in ("=", ":") for c in argument.children)
+    ):
+        return False
+    attribute = argument.parent.parent if argument.parent is not None else None
+    name = attribute.child_by_field_name("name") if attribute is not None and attribute.type == "attribute" else None
+    if name is None:
+        return False
+    simple = re.sub(r"\s+", "", _text(name)).removeprefix("global::").rsplit(".", 1)[-1].removesuffix("Attribute")
+    if simple not in _INERT_ATTRIBUTES:
+        return False
+    from flag_cleanup import wrapper_csharp as wc
+
+    index = xcs.csharp_index(repo_dir)
+    return (
+        not index.may_declare_type(simple)
+        and not index.may_declare_type(simple + "Attribute")
+        # `using Route = My.ConfigSectionAttribute;` makes the name another type.
+        and not wc.aliased_anywhere(repo_dir, frozenset({simple, simple + "Attribute"}))
+    )
+
+
 def _config_keys(
     options: _Options,
     section: str,
@@ -3998,6 +4710,7 @@ def _config_keys(
     repo_dir: str,
     exempt: dict[str, list[tuple[int, int]]] | None = None,
     whole: bool = True,
+    bound: dict[str, list[tuple[int, int]]] | None = None,
 ) -> None:
     """Remove ``section:knob`` from every ``appsettings*.json`` of a project
     that can load the binding, or keep the options tier: a configuration key
@@ -4030,6 +4743,12 @@ def _config_keys(
     # key itself, can reach the removed property.
     tail = rb"""(?::[^"']*)?""" if whole else rb"""(?::""" + re.escape(knob.encode()) + rb""")?"""
     quoted = re.compile(rb"""["']""" + re.escape(section.encode()) + tail + rb"""["']""", re.IGNORECASE)
+    # A JSON file sets a section only under it as an object KEY: a data file
+    # listing the word as an array element or a string value is none.
+    # The .NET JSON provider reads comments, so one may sit before the colon.
+    json_key = re.compile(
+        rb'"' + re.escape(section.encode()) + tail + rb'"(?:\s|/\*.*?\*/|//[^\n]*)*:', re.IGNORECASE | re.DOTALL
+    )
     graph = csharp_family.project_graph(repo_dir)
     projects = xcs._project_dirs(repo_dir)
     homes = {p for b in bindings for p in csharp_family._enclosing(b, projects, repo_dir)}
@@ -4049,6 +4768,29 @@ def _config_keys(
             pending.extend(graph.get(current, ()))
         return False
 
+    # The checkout's configuration reads as a closed world: when every key
+    # they read is known, only one of them can read the section, and a string
+    # that merely spells it (a constant naming something else, a tag) reads
+    # nothing. When one is not known, every such string counts, as before.
+    skip: dict[str, list[tuple[int, int]]] = {}
+    for spans in (
+        {p: [(a, b) for a, b, _ in v] for p, v in residue.spans.items()},
+        {p: [(a, b) for a, b, _ in v] for p, v in options.spans.items()},
+        exempt or {},
+        bound or {},
+    ):
+        for p, v in spans.items():
+            skip.setdefault(p, []).extend(v)
+    reads, open_world = csharp_config_reads.closed_keys(
+        repo_dir, skip, set(residue.delete) | set(options.delete), csharp_config_reads.in_process(repo_dir, bindings)
+    )
+    if reads is not None:
+        read = csharp_config_reads.reads_section(reads, section, None if whole else knob)
+        if read is not None:
+            raise Kept(
+                _rel(read.path, repo_dir), read.line,
+                f"a configuration read of the key {read.key!r} may read the section {section}",
+            )
     for file in _text_files(repo_dir):
         try:
             data = file.read_bytes()
@@ -4067,7 +4809,9 @@ def _config_keys(
             covered = [(s, e) for s, e, _ in residue.spans.get(resolved, []) + options.spans.get(resolved, [])]
             covered += (exempt or {}).get(resolved, [])
             for match in quoted.finditer(data):
-                if not _inside(covered, match.start()):
+                if reads is not None and not csharp_config_reads.string_argument(data, match.start(), repo_dir, resolved):
+                    continue  # a closed world: only a string handed to another call may be a key
+                if not _inside(covered, match.start()) and not _inert_attribute_string(data, match.start(), repo_dir):
                     raise Kept(
                         _rel(resolved, repo_dir), _line(data, match.start()),
                         f"a string reads the configuration section {section}",
@@ -4104,7 +4848,12 @@ def _config_keys(
             continue
         match = spelled.search(data)
         if match is None and suffix in (".json", ".yaml", ".yml", ".xml", ".config"):
-            match = quoted.search(data) or (yaml_key.search(data) if suffix in (".yaml", ".yml") else None)
+            if suffix == ".json":
+                match = json_key.search(data)
+                if match is not None and not whole and not _json_may_set(data, [*path_keys, knob]):
+                    match = None
+            else:
+                match = quoted.search(data) or (yaml_key.search(data) if suffix in (".yaml", ".yml") else None)
         if match is not None:
             raise Kept(
                 _rel(resolved, repo_dir), _line(data, match.start()),
@@ -4259,19 +5008,31 @@ def _options_property(
     # The class stays, and so do its bindings: they tell which key it read.
     sections: set[str] = set()
     bindings: set[str] = set()
+    bound_spans: dict[str, list[tuple[int, int]]] = {}
     scratch = Residue(residue.label, targets)
     for spelled in _scan(frozenset({name}), repo_dir, scratch):
         current = _read(spelled)
         for node_ in _spellings(current, frozenset({name})):
-            bound = _binding(
-                node_, name, consts, _rooted(repo_dir), full=full,
-                section_local=lambda held: _section_local(held, knob, repo_dir),
-            )
+            locals_: list[Node] = []
+
+            def section_local(held: Node, locals_: list[Node] = locals_) -> Node | str | None:
+                found = _section_local(held, knob, repo_dir)
+                if isinstance(found, Node):
+                    locals_.append(found)
+                return found
+
+            bound = _binding(node_, name, consts, _rooted(repo_dir), full=full, section_local=section_local)
             if isinstance(bound, str):
                 raise Kept(_rel(spelled, repo_dir), node_.start_point[0] + 1, bound)
             if bound is not None:
                 sections.add(bound[2])
                 bindings.add(spelled)
+                # The class's own binding reads the section: what is judged is
+                # every other read.
+                for held in (bound[0], *locals_):
+                    bound_spans.setdefault(str(Path(spelled).resolve()), []).append(
+                        (held.start_byte + current.offset, held.end_byte + current.offset)
+                    )
     if len(sections) > 1:
         raise Kept("", 1, f"{name} is bound to more than one section ({', '.join(sorted(sections))})")
     for mention_path, mention_line, text in wrapper_csharp.leftovers(repo_dir, stand_in):
@@ -4281,6 +5042,12 @@ def _options_property(
         if any(a <= mention_line <= b for a, b in lines.get(resolved, [])):
             continue
         if len(sections) == 1 and _other_section_key(resolved, mention_line, text, next(iter(sections)), knob, repo_dir):
+            continue
+        if (
+            _json_literal(text)
+            and _json_inert(repo_dir, name) is None
+            and not _json_written_to_a_source(repo_dir, name, resolved)
+        ):
             continue
         raise Kept(
             _rel(resolved, repo_dir), mention_line,
@@ -4303,7 +5070,7 @@ def _options_property(
         own = ctor_param_csharp.declaration_span(node, file.data[file.offset :])
         _config_keys(
             options, sections.pop(), knob, bindings, residue, repo_dir,
-            exempt={path: [(own[0] + file.offset, own[1] + file.offset)]}, whole=False,
+            exempt={path: [(own[0] + file.offset, own[1] + file.offset)]}, whole=False, bound=bound_spans,
         )
     return options
 
@@ -4348,6 +5115,8 @@ def _other_section_key(path: str, line: int, text: str, section: str, knob: str,
     holder = argument.parent
     if holder is None:
         return False
+    if holder.type == "element_binding_expression":
+        return _in_memory_key(holder, repo_dir)
     items = ctor_param_csharp._items(holder)
     if holder.type == "bracketed_argument_list":
         return (
@@ -4363,6 +5132,559 @@ def _other_section_key(path: str, line: int, text: str, section: str, knob: str,
     if receiver is None or method is None or _text(method) not in _CONFIG_READS:
         return False
     return _repository_methods(repo_dir, frozenset({_text(method)})) is None
+
+
+def _in_memory_key(binding: Node, repo_dir: str) -> bool:
+    """Whether ``binding`` (``["K"]`` of an object initializer) is a key of
+    ``new Dictionary<string, string>`` (``string?`` values too) passed
+    straight to ``AddInMemoryCollection(…)``, with no checkout method of that
+    name: it sets the configuration value of that key, and nothing else
+    reads the dictionary."""
+    assignment = binding.parent
+    if assignment is None or assignment.type != "assignment_expression" or assignment.child_by_field_name("left") != binding:
+        return False
+    initializer = assignment.parent
+    creation = initializer.parent if initializer is not None and initializer.type == "initializer_expression" else None
+    if creation is None or creation.type != "object_creation_expression":
+        return False
+    type_node = creation.child_by_field_name("type")
+    spelled = re.sub(r"\s+", "", _text(type_node)) if type_node is not None else ""
+    if spelled.removeprefix("System.Collections.Generic.") not in (
+        "Dictionary<string,string>", "Dictionary<string,string?>",
+    ) or creation.child_by_field_name("arguments") is not None and ctor_param_csharp._items(creation.child_by_field_name("arguments")):
+        return False
+    argument = creation.parent
+    arguments = argument.parent if argument is not None and argument.type == "argument" else None
+    call = arguments.parent if arguments is not None and arguments.type == "argument_list" else None
+    if call is None or call.type != "invocation_expression" or argument.child_by_field_name("name") is not None:
+        return False
+    _, method, _ = _call_name(call)
+    if method is None or _text(method) != "AddInMemoryCollection":
+        return False
+    return _repository_methods(repo_dir, frozenset({"AddInMemoryCollection"})) is None
+
+
+# --- a JSON text that names the setting (K7b) ----------------------------------
+#
+# `"{\"enabled\":true}"` spells the options class's knob as a JSON property.
+# A JSON text reaches a member by that name only through something that reads
+# it as JSON into a type: a configuration provider fed in-memory text, a
+# deserializer, or model binding a request body to a parameter. When none of
+# them in the checkout can produce a value of the options class (or of a type
+# leading to it), the literal is a string like any other, and the knob's
+# removal cannot change what it means.
+
+#: Configuration sources that read JSON (or another format) from text the
+#: program holds rather than from a file the options class is bound to.
+_STREAM_SOURCES = re.compile(
+    r"\b(?:AddJsonStream|JsonConfigurationSource|JsonStreamConfigurationSource|StreamConfigurationSource"
+    r"|AddIniStream|AddXmlStream|AddKeyPerFile)\b|\bAdd\w*Stream\s*\("
+)
+#: Calls that build a value of a type out of JSON (System.Text.Json,
+#: Newtonsoft.Json, System.Net.Http.Json and the like).
+_DESERIALIZERS = frozenset(
+    {
+        "Deserialize", "DeserializeAsync", "DeserializeAsyncEnumerable", "DeserializeObject", "DeserializeAnonymousType",
+        "PopulateObject", "Populate", "GetFromJsonAsync", "GetFromJsonAsAsyncEnumerable", "ReadFromJsonAsync",
+        "ReadFromJsonAsAsyncEnumerable", "ReadAsAsync", "ToObject", "FromJson", "ReceiveJson", "GetJsonAsync",
+    }
+)
+_DESERIALIZER_WORDS = re.compile(r"\b(?:" + "|".join(sorted(_DESERIALIZERS)) + r")\b")
+#: Types a JSON text may fill with anything.
+_OPEN_TYPES = frozenset({"object", "Object", "System.Object", "dynamic"})
+#: Wrappers the container fills, never a request body.
+_OPTIONS_WRAPPERS = re.compile(r"^(?:global::)?(?:Microsoft\.Extensions\.Options\.)?IOptions(?:Monitor|Snapshot)?<.+>$")
+_JSON_INERT: dict[tuple[str, str], str | None] = {}
+#: Whether code in reach of the options class adds a JSON file as a
+#: configuration source (``AddJsonFile``), per :func:`_json_inert`'s key.
+_JSON_FILE_SOURCES: dict[tuple[str, str], bool] = {}
+_ADDS_JSON_FILE = re.compile(r"\bAddJsonFile\b")
+#: A file this C# file's code may write text to.
+_WRITES_FILES = re.compile(
+    r"\bFile\s*\.\s*(?:WriteAll|AppendAll|Create|OpenWrite|Open\b|Copy|Move|Replace)\w*"
+    r"|\bStreamWriter\b|\bFileStream\b|\bFileInfo\b"
+)
+
+
+def _json_written_to_a_source(repo_dir: str, name: str, path: str) -> bool:
+    """Whether a JSON literal in ``path`` may be written to a file that
+    configuration then reads: the file writes files, and code in reach of
+    the options class adds a JSON file as a source."""
+    _json_inert(repo_dir, name)
+    if not _JSON_FILE_SOURCES.get((repo_dir, name), True):
+        return False
+    try:
+        text = Path(path).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return True
+    return _WRITES_FILES.search(text) is not None
+
+
+class _JsonPairs(list):
+    """A JSON object's ``(key, value)`` pairs, in order, duplicates kept."""
+
+
+def _json_may_set(data: bytes, path: list[str]) -> bool:
+    """Whether a JSON file may set the configuration key ``path`` (its
+    section's parts, then the key): unless it parses as strict JSON, yes;
+    else whether some value's configuration path, flattened the way the
+    .NET JSON provider flattens one (object keys and array indexes joined by
+    ``:``, an empty object or array a value of its own), holds ``path`` as a
+    run of parts at any depth, ignoring case."""
+    import json
+
+    try:
+        # Every pair kept: a key written twice is read for each.
+        tree = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_JsonPairs)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return True
+    wanted = [p.lower() for p in path]
+
+    def holds(parts: list[str]) -> bool:
+        return any(parts[i : i + len(wanted)] == wanted for i in range(len(parts) - len(wanted) + 1))
+
+    stack: list[tuple[object, list[str]]] = [(tree, [])]
+    while stack:
+        value, parts = stack.pop()
+        children = (
+            [(str(k), v) for k, v in value] if isinstance(value, _JsonPairs)
+            else [(str(i), v) for i, v in enumerate(value)] if isinstance(value, list)
+            else None
+        )
+        if not children:
+            if holds(parts):
+                return True
+            continue
+        for key, child in children:
+            stack.append((child, parts + [p.lower() for p in key.split(":")]))
+    return False
+
+
+def _json_literal(text: str) -> bool:
+    """Whether ``text`` is a C# string literal whose value is a JSON object
+    or array (regular with only ``\\"``/``\\\\`` escapes, verbatim, or raw)."""
+    import json
+
+    literal = text.strip()
+    value: str | None = None
+    if literal.startswith('"""') and literal.endswith('"""') and len(literal) >= 6:
+        value = literal[3:-3]
+    elif literal.startswith('@"') and literal.endswith('"') and len(literal) >= 3:
+        value = literal[2:-1].replace('""', '"')
+    elif literal.startswith('"') and literal.endswith('"') and len(literal) >= 2:
+        body = literal[1:-1]
+        if re.search(r'\\[^"\\]', body):
+            return False
+        value = re.sub(r'\\(["\\])', r"\1", body)
+    if value is None or not value.strip().startswith(("{", "[")):
+        return False
+    try:
+        return isinstance(json.loads(value), (dict, list))
+    except ValueError:
+        return False
+
+
+def _json_inert(repo_dir: str, name: str) -> str | None:
+    """``None`` when no JSON text in the checkout can become a value of the
+    options class ``name``; else what may (a file and a reason). Refused:
+    any configuration source built from in-memory text; any deserializer
+    call (``Deserialize<T>``, ``Deserialize(…, typeof(T))``,
+    ``GetFromJsonAsync<T>``, ``ReadFromJsonAsync<T>``, …) whose ``T`` spells
+    the class or a type that leads to it, is ``object``/``dynamic``, names a
+    type parameter, or cannot be read (no type argument and no ``typeof``, a
+    ``Populate``); any parameter of a method, local function or lambda (what
+    model binding fills from a request body) whose type spells the class or
+    a type leading to it, an ``IOptions…<T>`` aside; any file that does not
+    parse whole or cannot be read, and any Razor or other .NET markup file
+    spelling one of these words. Only files whose project can reference the
+    class's (:func:`csharp_family.reaches`) are read: no other code can make
+    a value of the class or configure it."""
+    key = (repo_dir, name)
+    if key in _JSON_INERT:
+        return _JSON_INERT[key]
+    from flag_cleanup import csharp_family
+
+    index = xcs.csharp_index(repo_dir)
+    taint = csharp_family._taint(repo_dir, frozenset({name}), frozenset(index.by_last), frozenset(index.by_full))
+    leads = frozenset(taint.family | taint.tainting) | {name}
+    # Only code whose project can reference the class's can make a value of
+    # it, or configure it (`reaches`, as for assembly scans).
+    projects_all = xcs._project_dirs(repo_dir)
+    homes = [csharp_family._enclosing(info.path, projects_all, repo_dir) for info in index.by_last.get(name, ())]
+    family = types.SimpleNamespace(
+        projects=frozenset(p for home in homes for p in home),
+        homeless=not homes or any(not home for home in homes),
+    )
+    leading = re.compile(r"(?<![\w@])@?(?:" + "|".join(re.escape(n) for n in sorted(leads)) + r")(?!\w)")
+    reason: str | None = None
+    # Read first, judged after: whether a `JsonTypeInfo` argument may make a
+    # value of the class depends on every source-generation context in reach.
+    readers: list[tuple[str, Node]] = []
+    adds_json_file = False
+    for source in source_index.files(repo_dir, None, with_ignored=True):
+        lowered = source.path.name.lower()
+        csharp = lowered.endswith(".cs")
+        if not csharp and not lowered.endswith(DOTNET_GUEST_EXTENSIONS["dotnet_guest"]):
+            continue
+        try:
+            text = Path(source.resolved).read_bytes().decode("utf-8", "replace")
+        except OSError:
+            reason = f"{source.path}: could not be read"
+            break
+        streams = _STREAM_SOURCES.search(text) is not None
+        deserializes = _DESERIALIZER_WORDS.search(text) is not None
+        spells = leading.search(text) is not None
+        contexts = _TYPE_INFO_WORDS.search(text) is not None
+        json_file = _ADDS_JSON_FILE.search(text) is not None
+        if not (streams or deserializes or spells or contexts or json_file) or not csharp_family.reaches(
+            repo_dir, source.resolved, family
+        ):
+            continue
+        if json_file:
+            adds_json_file = True
+        if streams:
+            reason = f"{source.path}: a configuration source built from in-memory text"
+            break
+        if not csharp:
+            reason = f"{source.path}: a markup file this cannot read deserializes or names {name}"
+            break
+        root = _parse(text.lstrip("\ufeff"), "csharp")
+        if root.has_error:
+            reason = f"{source.path}: does not parse whole"
+            break
+        readers.append((str(source.path), root))
+    if reason is None:
+        type_info = None
+        for where, root in readers:
+            type_info = _type_info_reason(root, leads, where)
+            if type_info is not None:
+                break
+        for where, root in readers:
+            reason = _json_reader(root, leads, where, type_info, repo_dir)
+            if reason is not None:
+                break
+    _JSON_INERT[key] = reason
+    # A stop above leaves the rest unread: count a JSON file source then.
+    _JSON_FILE_SOURCES[key] = adds_json_file or reason is not None
+    return reason
+
+
+#: What makes or resolves a `JsonTypeInfo` other than a source-generation
+#: context's own properties.
+_TYPE_INFO_WORDS = re.compile(
+    r"\b(?:JsonSerializable|GetTypeInfo|CreateJsonTypeInfo|CreateObjectInfo|JsonTypeInfoResolver|DefaultJsonTypeInfoResolver|TypeInfoResolver\w*)\b"
+)
+
+
+def _type_info_reason(root: Node, leads: frozenset[str], where: str) -> str | None:
+    """Why a ``JsonTypeInfo`` in reach may describe a type leading to the
+    options class: a ``[JsonSerializable(typeof(T))]`` whose ``T`` spells
+    one (or is open), or a resolver or factory this does not follow."""
+    for node in _walk(root):
+        if node.type == "identifier" and _text(node) in (
+            "GetTypeInfo", "CreateJsonTypeInfo", "CreateObjectInfo", "JsonTypeInfoResolver", "DefaultJsonTypeInfoResolver",
+        ) or node.type == "identifier" and _text(node).startswith("TypeInfoResolver"):
+            return f"{where}:{node.start_point[0] + 1}: {_text(node)} resolves type information this does not follow"
+        if node.type != "attribute":
+            continue
+        name = node.child_by_field_name("name")
+        if name is None or _text(name).rsplit(".", 1)[-1].removesuffix("Attribute") != "JsonSerializable":
+            continue
+        typeofs = [t for n in _walk(node) if n.type == "typeof_expression" for t in n.named_children[:1]]
+        if not typeofs:
+            return f"{where}:{node.start_point[0] + 1}: a [JsonSerializable] whose type this cannot read"
+        for type_node in typeofs:
+            spelled = re.sub(r"\s+", "", _text(type_node))
+            words = set(re.findall(r"[A-Za-z_]\w*", spelled))
+            if words & {"object", "dynamic", "Object"} or _spells_any(spelled, leads):
+                return f"{where}:{node.start_point[0] + 1}: [JsonSerializable(typeof({_text(type_node)}))]"
+    return None
+
+
+def _may_bind_a_body(parameter: Node, root: Node) -> bool:
+    """Whether model binding may fill ``parameter`` from a request body: a
+    lambda's (a minimal-API handler), or a method's that may be an MVC
+    action (public, in public non-abstract types, the class named
+    ``…Controller`` or with a base or an attribute) or a minimal-API handler
+    (its name used other than as a call). Anything unrecognised may."""
+    holder = parameter.parent.parent if parameter.parent is not None else None
+    if holder is None:
+        return True
+    if holder.type in ("lambda_expression", "anonymous_method_expression", "local_function_statement", "delegate_declaration"):
+        return True
+    if holder.type != "method_declaration":
+        return holder.type not in ("indexer_declaration", "operator_declaration", "conversion_operator_declaration")
+    name = _text(holder.child_by_field_name("name") or holder)
+    owner = holder.parent.parent if holder.parent is not None else None
+    # Its name used as a value (a method group a `Map…` may take): an
+    # argument, an initializer, an assignment's right side, a return.
+    for node in _walk(owner if owner is not None else root):
+        if node.type != "identifier" or _text(node) != name or node.id == (holder.child_by_field_name("name") or holder).id:
+            continue
+        target = node.parent if node.parent is not None and node.parent.type == "generic_name" else node
+        if target.parent is not None and target.parent.type == "member_access_expression" and target.parent.child_by_field_name("name") == target:
+            target = target.parent
+        parent = target.parent
+        if parent is None:
+            continue
+        if (
+            parent.type in ("argument", "return_statement", "arrow_expression_clause", "equals_value_clause")
+            or parent.type == "variable_declarator" and parent.child_by_field_name("name") != target
+            or parent.type == "assignment_expression" and parent.child_by_field_name("right") == target
+        ):
+            return True
+    if "public" not in ctor_param_csharp._modifiers(holder) or "static" in ctor_param_csharp._modifiers(holder):
+        return False
+    current = owner
+    while current is not None and current.type in ("class_declaration", "struct_declaration", "record_declaration"):
+        words = ctor_param_csharp._modifiers(current)
+        if "public" not in words or "abstract" in words:
+            return False
+        current = current.parent.parent if current.parent is not None and current.parent.type == "declaration_list" else None
+    if owner is None:
+        return True
+    return (
+        _text(owner.child_by_field_name("name") or owner).endswith("Controller")
+        or any(c.type in ("base_list", "attribute_list") for c in owner.children)
+    )
+
+
+_USING_STATIC = re.compile(r"\busing\s+static\b")
+
+
+def _own_method(call: Node, name: str) -> bool:
+    """Whether a type enclosing ``call`` declares a method ``name``, or a
+    block around it a local function of the name: a bare call binds to it
+    before any library method (no ``using static`` aside)."""
+    holder = call.parent
+    while holder is not None:
+        if holder.type == "block" and any(
+            c.type == "local_function_statement" and _text(c.child_by_field_name("name") or c) == name
+            for c in holder.named_children
+        ):
+            return True
+        if holder.type in ("class_declaration", "struct_declaration", "record_declaration"):
+            body = holder.child_by_field_name("body")
+            if any(
+                m.type == "method_declaration" and _text(m.child_by_field_name("name") or m) == name
+                for m in (body.named_children if body is not None else [])
+            ):
+                return True
+        holder = holder.parent
+    return False
+
+
+def _type_info_argument(argument: Node, call: Node) -> bool:
+    """``Ctx.Default.Prop``, or a name declared as ``JsonTypeInfo<…>`` (a
+    parameter or local of the enclosing member)."""
+    value = ctor_param_csharp._expression(argument)
+    if value is None:
+        return False
+    if value.type == "member_access_expression":
+        inner = value.child_by_field_name("expression")
+        return (
+            inner is not None
+            and inner.type == "member_access_expression"
+            and _text(inner.child_by_field_name("name") or inner) == "Default"
+        )
+    if value.type != "identifier":
+        return False
+    wanted = _text(value)
+    scope = call.parent
+    while scope is not None and scope.type not in ("method_declaration", "local_function_statement", "constructor_declaration"):
+        scope = scope.parent
+    if scope is None:
+        return False
+    for node in _walk(scope):
+        declared = None
+        if node.type == "parameter" and _text(node.child_by_field_name("name") or node) == wanted:
+            declared = node.child_by_field_name("type")
+        elif node.type == "variable_declaration":
+            if any(d.type == "variable_declarator" and _text(d.child_by_field_name("name") or d) == wanted for d in node.named_children):
+                declared = node.child_by_field_name("type")
+        if declared is not None:
+            return re.sub(r"\s+", "", _text(declared)).removeprefix("System.Text.Json.Serialization.Metadata.").startswith("JsonTypeInfo<")
+    return False
+
+
+def _spells_any(text: str, names: Iterable[str]) -> bool:
+    pattern = re.compile(r"(?<![\w@])@?(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")(?!\w)")
+    return pattern.search(text) is not None
+
+
+def _checkout_method(repo_dir: str, receiver: Node, name: str) -> bool:
+    """Whether ``receiver.name(…)`` calls a method of a checkout type: the
+    receiver is a bare name that the checkout declares as exactly one type,
+    not ``partial`` nor generic, every member of that name in it is a
+    non-generic method, and nothing in the calling file declares a
+    variable, parameter, field or property of the receiver's name (which
+    would make it a value, not the type)."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    if receiver.type != "identifier":
+        return False
+    spelled = _text(receiver)
+    index = xcs.csharp_index(repo_dir)
+    infos = index.by_last.get(spelled, ())
+    if len(infos) != 1 or infos[0].partial or infos[0].generic or name not in infos[0].members:
+        return False
+    file_root = receiver
+    while file_root.parent is not None:
+        file_root = file_root.parent
+    for n in _walk(file_root):
+        if n.type in ("variable_declarator", "parameter", "property_declaration") and _text(
+            n.child_by_field_name("name") or n
+        ) == spelled:
+            return False
+    try:
+        declaring = _read(str(Path(infos[0].path).resolve()))
+    except (OSError, UnicodeDecodeError):
+        return False
+    declaration = wc._find_type(declaring.root, infos[0].chain)
+    body = declaration.child_by_field_name("body") if declaration is not None else None
+    members = [
+        m for m in (body.named_children if body is not None else [])
+        if _text(m.child_by_field_name("name") or m) == name
+    ]
+    return bool(members) and all(
+        m.type == "method_declaration" and m.child_by_field_name("type_parameters") is None
+        and not any(c.type == "type_parameter_list" for c in m.children)
+        for m in members
+    )
+
+
+def _json_reader(
+    root: Node, leads: frozenset[str], where: str, type_info: str | None = "unknown", repo_dir: str = ""
+) -> str | None:
+    """Why something in this file may read JSON into a type that leads to
+    the options class (see :func:`_json_inert`), or ``None``."""
+
+    def type_parameters(node: Node) -> set[str]:
+        found: set[str] = set()
+        current = node.parent
+        while current is not None:
+            for child in current.children:
+                if child.type == "type_parameter_list":
+                    found |= {_text(p.child_by_field_name("name") or p) for p in child.named_children if p.type == "type_parameter"}
+            current = current.parent
+        return found
+
+    def closed_text(spelled: str) -> bool:
+        words = set(re.findall(r"[A-Za-z_]\w*", spelled))
+        return not (spelled in _OPEN_TYPES or words & {"object", "dynamic", "Object"} or _spells_any(spelled, leads))
+
+    def bound_arguments(method: Node, parameter: str) -> list[str] | None:
+        """What every call binds a private generic method's type parameter
+        to, when each call writes its type arguments: ``None`` otherwise."""
+        if ctor_param_csharp._modifiers(method) & {"public", "protected", "internal", "partial", "virtual", "override", "abstract", "extern"}:
+            return None
+        holder = method.parent.parent if method.parent is not None else None
+        if holder is None or holder.type not in ("class_declaration", "struct_declaration", "record_declaration"):
+            return None
+        if "partial" in ctor_param_csharp._modifiers(holder):
+            return None
+        name = method.child_by_field_name("name")
+        parameters = next((c for c in method.children if c.type == "type_parameter_list"), None)
+        names = [_text(p.child_by_field_name("name") or p) for p in parameters.named_children if p.type == "type_parameter"] if parameters else []
+        if name is None or parameter not in names:
+            return None
+        position = names.index(parameter)
+        found: list[str] = []
+        for mention in _walk(holder):
+            if mention.type != "identifier" or _text(mention) != _text(name) or mention.id == name.id:
+                continue
+            generic = mention.parent
+            if generic is None or generic.type != "generic_name":
+                return None
+            arguments = next((c for c in generic.named_children if c.type == "type_argument_list"), None)
+            given = [c for c in arguments.named_children] if arguments is not None else []
+            if len(given) != len(names):
+                return None
+            found.append(re.sub(r"\s+", "", _text(given[position])))
+        return found
+
+    def open_type(type_node: Node, at: Node) -> bool:
+        spelled = re.sub(r"\s+", "", _text(type_node))
+        words = set(re.findall(r"[A-Za-z_]\w*", spelled))
+        if not closed_text(spelled):
+            return True
+        unbound = words & type_parameters(at)
+        if not unbound:
+            return False
+        # A type parameter of the enclosing private method, bound by every
+        # call to closed types: those are what it reads into.
+        method = at.parent
+        while method is not None and method.type not in ("method_declaration", "local_function_statement", "lambda_expression"):
+            method = method.parent
+        if method is None or method.type != "method_declaration" or spelled not in unbound:
+            return True
+        bound = bound_arguments(method, spelled)
+        return bound is None or not bound or not all(
+            closed_text(b) and not set(re.findall(r"[A-Za-z_]\w*", b)) & type_parameters(method) for b in bound
+        )
+
+    for node in _walk(root):
+        if node.type == "invocation_expression":
+            function = node.child_by_field_name("function")
+            named = function.child_by_field_name("name") if function is not None and function.type == "member_access_expression" else function
+            if named is None:
+                continue
+            simple = named.named_children[0] if named.type == "generic_name" and named.named_children else named
+            if _text(simple) not in _DESERIALIZERS:
+                continue
+            line = node.start_point[0] + 1
+            if function.type in ("identifier", "generic_name") and _own_method(node, _text(simple)) and not _USING_STATIC.search(_text(root)):
+                continue  # the class's own method of the name: its body is read as it stands
+            if (
+                repo_dir
+                and function.type == "member_access_expression"
+                and named.type == "identifier"
+                and (receiver := function.child_by_field_name("expression")) is not None
+                and _checkout_method(repo_dir, receiver, _text(simple))
+            ):
+                # `Payload.FromJson(json)`: a checkout type's own non-generic
+                # method, whose body is read where it calls the library (its
+                # file is in reach, or cannot name the options class).
+                continue
+            if _text(simple) in ("PopulateObject", "Populate"):
+                return f"{where}:{line}: {_text(simple)} fills a value it is given"
+            arguments_of_type = [
+                c for c in (named.named_children if named.type == "generic_name" else [])
+                if c.type == "type_argument_list"
+            ]
+            types = [t for a in arguments_of_type for t in a.named_children]
+            arguments = node.child_by_field_name("arguments")
+            typeofs = [
+                t for n in (_walk(arguments) if arguments is not None else [])
+                if n.type == "typeof_expression" for t in n.named_children[:1]
+            ]
+            if not types and not typeofs:
+                # A `JsonTypeInfo<T>` (a context's `Ctx.Default.T`, or a value
+                # declared as one) makes only what some context in reach was
+                # generated for, when every one of those is known.
+                if type_info is None and arguments is not None and any(
+                    _type_info_argument(a, node) for a in ctor_param_csharp._items(arguments)
+                ):
+                    continue
+                return f"{where}:{line}: {_text(simple)} with a type this cannot read" + (
+                    f" ({type_info})" if type_info not in (None, "unknown") else ""
+                )
+            for type_node in types + typeofs:
+                if open_type(type_node, node):
+                    return f"{where}:{line}: {_text(simple)} into {_text(type_node)}"
+        elif node.type == "parameter":
+            type_node = node.child_by_field_name("type")
+            if type_node is None:
+                continue
+            holder = node.parent.parent if node.parent is not None else None
+            if holder is not None and holder.type == "constructor_declaration":
+                continue  # the container fills a constructor, never a request body
+            spelled = re.sub(r"\s+", "", _text(type_node))
+            if _OPTIONS_WRAPPERS.match(spelled):
+                continue
+            if _spells_any(spelled, leads) and _may_bind_a_body(node, root):
+                return f"{where}:{node.start_point[0] + 1}: a parameter of type {_text(type_node)} a request body may bind"
+    return None
 
 
 def _declares_string_indexer(repo_dir: str) -> bool:
@@ -4453,13 +5775,15 @@ def _flows_only_into_reads(
                         use.parent is not None and use.parent.type == "lambda_expression" and use.parent.child_by_field_name("parameters") == use
                     ):
                         continue
-                    if not _known_read(use, properties, False, name):
+                    if not _known_read(use, properties, False, name, repo_dir):
                         raise Kept(
                             where, use.start_point[0] + 1,
                             f"a value of {name} flows where the removed setting may be seen ({_text(use.parent)[:50]})",
                         )
                 continue
             if _wrapped_into_a_judged_parameter(node, name, properties, repo_dir):
+                continue
+            if _private_helper_value(node, name, properties, repo_dir, spelled):
                 continue
             binding = _value_binding(node)
             if binding is None:
@@ -4468,7 +5792,7 @@ def _flows_only_into_reads(
             for use in (n for n in _walk(scope) if n.type == "identifier" and _text(n) == bound):
                 if use.parent is not None and use.parent.type in ("variable_declarator", "parameter") and use.parent.child_by_field_name("name") == use:
                     continue
-                if not _known_read(use, properties, wrapped, name):
+                if not _known_read(use, properties, wrapped, name, repo_dir):
                     raise Kept(
                         where, use.start_point[0] + 1,
                         f"a value of {name} flows where the removed setting may be seen ({_text(use.parent)[:50]})",
@@ -4558,8 +5882,28 @@ def _wrapped_into_a_judged_parameter(node: Node, name: str, properties: set[str]
         left = item.child_by_field_name("left") if item.type == "assignment_expression" else None
         if left is None or left.type != "identifier" or _text(left) not in properties:
             return False
-    argument = creation.parent
-    wrap = argument.parent.parent if argument is not None and argument.type == "argument" and argument.parent is not None else None
+    return _created_into_judged_parameter(creation, name, repo_dir)
+
+
+#: `Options.Create`'s owner, spelled bare or qualified.
+_OPTIONS_OWNERS = frozenset(
+    {"Options", "Microsoft.Extensions.Options.Options", "global::Microsoft.Extensions.Options.Options"}
+)
+
+
+def _created_into_judged_parameter(value: Node, name: str, repo_dir: str) -> bool:
+    """``value`` is the only argument of ``Options.Create(…)`` (bare or
+    ``Microsoft.Extensions.Options``-qualified, while no other ``Options``
+    type is the checkout's) passed straight into a checkout class's only
+    constructor, whose parameter there is declared ``IOptions<O>`` for the
+    options class ``name``: that parameter spells it, and is judged with the
+    rest."""
+    argument = value.parent
+    if argument is None or argument.type != "argument" or argument.child_by_field_name("name") is not None:
+        return False
+    if any(not c.is_named and _text(c) in ("ref", "out", "in") for c in argument.children):
+        return False
+    wrap = argument.parent.parent if argument.parent is not None else None
     if wrap is None or wrap.type != "invocation_expression":
         return False
     receiver, method, generic = _call_name(wrap)
@@ -4567,7 +5911,7 @@ def _wrapped_into_a_judged_parameter(node: Node, name: str, properties: set[str]
     index = xcs.csharp_index(repo_dir)
     if (
         receiver is None
-        or _text(receiver) != "Options"
+        or re.sub(r"\s+", "", _text(receiver)) not in _OPTIONS_OWNERS
         or method is None
         or _text(method) != "Create"
         or wrap_arguments is None
@@ -4577,11 +5921,39 @@ def _wrapped_into_a_judged_parameter(node: Node, name: str, properties: set[str]
         return False
     outer = wrap.parent
     built = outer.parent.parent if outer is not None and outer.type == "argument" and outer.parent is not None else None
-    if built is None or built.type != "object_creation_expression" or outer.child_by_field_name("name") is not None:
+    if built is None or outer.child_by_field_name("name") is not None:
         return False
+    if built.type == "object_creation_expression":
+        created_type = built.child_by_field_name("type")
+    elif built.type == "implicit_object_creation_expression":
+        # `=> new(…)` (or `return new(…);`) of a method: its declared return
+        # type is what it builds.
+        method = _enclosing(built, ("method_declaration",))
+        created_type = method.child_by_field_name("returns") if method is not None and _helper_returned(method) is not None and _helper_returned(method).id == built.id else None
+    else:
+        return False
+    if created_type is None:
+        return False
+    if created_type.type == "generic_name" and _text(created_type.named_children[0]) == "Mock" and not index.by_last.get("Mock"):
+        # Moq's `new Mock<T>(args)` hands its arguments to `T`'s constructor.
+        mocked = _type_arguments(created_type)
+        if len(mocked) != 1:
+            return False
+        created_type = mocked[0]
+        mock = True
+    else:
+        mock = False
     position = ctor_param_csharp._items(outer.parent).index(outer)
     count = len(ctor_param_csharp._items(outer.parent))
-    simple = ctor_param_csharp._simple_type(built.child_by_field_name("type"))
+    if mock and count and re.fullmatch(
+        r"(?:global::)?(?:Moq\.)?MockBehavior\.\w+",
+        re.sub(r"\s+", "", _text(ctor_param_csharp._items(outer.parent)[0])),
+    ):
+        # `new Mock<T>(MockBehavior.Strict, args…)`: the behaviour is Moq's own.
+        if position == 0:
+            return False
+        position, count = position - 1, count - 1
+    simple = ctor_param_csharp._simple_type(created_type)
     infos = [i for i in index.by_last.get(simple or "", ()) if not i.generic]
     if simple is None or len(infos) != 1:
         return False
@@ -4594,18 +5966,369 @@ def _wrapped_into_a_judged_parameter(node: Node, name: str, properties: set[str]
         None,
     )
     body = declaration.child_by_field_name("body") if declaration is not None else None
-    constructors = [m for m in (body.named_children if body is not None else []) if m.type == "constructor_declaration"]
-    if len(constructors) != 1 or any(c.type == "parameter_list" for c in declaration.children if c.type == "parameter_list"):
+    constructors = [
+        m for m in (body.named_children if body is not None else [])
+        if m.type == "constructor_declaration" and "static" not in _modifiers(m)
+    ]
+    if not constructors or any(c.type == "parameter_list" for c in declaration.children):
         return False
-    listed = constructors[0].child_by_field_name("parameters")
-    parameters = [p for p in (listed.named_children if listed is not None else []) if p.type == "parameter"]
-    if len(parameters) != count:
+    # The one constructor these arguments can reach: of their arity, while
+    # no other could take that many (a default or a `params` widens one).
+    fitting = []
+    for constructor in constructors:
+        listed = constructor.child_by_field_name("parameters")
+        own = [p for p in (listed.named_children if listed is not None else []) if p.type == "parameter"]
+        loose = [
+            p for p in own
+            if any(c.type == "equals_value_clause" or (not c.is_named and _text(c) == "=") for c in p.children)
+            or "params" in _text(p).split()
+        ]
+        if len(own) == count or (loose and len(own) - len(loose) <= count):
+            fitting.append((constructor, own, bool(loose)))
+    if len(fitting) != 1:
+        return False
+    # One constructor fits: a positional argument binds to its parameter at
+    # that position, so long as it is not the `params` one.
+    parameters = fitting[0][1]
+    if position >= len(parameters) or "params" in _text(parameters[position]).split():
         return False
     declared = parameters[position].child_by_field_name("type")
     if declared is None or declared.type != "generic_name" or _text(declared.named_children[0]) != "IOptions":
         return False
     wrapped = _type_arguments(declared)
     return len(wrapped) == 1 and ctor_param_csharp._simple_type(wrapped[0]) == name
+
+
+_HELPER_OPAQUE = frozenset({"public", "protected", "internal", "partial", "virtual", "override", "abstract", "extern", "async", "new"})
+
+
+def _private_helper(method: Node | None) -> bool:
+    """A private method of a non-``partial`` class, struct or record, with no
+    attribute or type parameter and nothing that lets another declaration
+    stand for it: every call of it is in that type's text."""
+    if method is None or method.type != "method_declaration":
+        return False
+    if _modifiers(method) & _HELPER_OPAQUE:
+        return False
+    if any(c.type in ("attribute_list", "type_parameter_list") for c in method.children):
+        return False
+    owner = method.parent.parent if method.parent is not None and method.parent.type == "declaration_list" else None
+    return owner is not None and owner.type in ("class_declaration", "struct_declaration", "record_declaration") and "partial" not in _modifiers(owner)
+
+
+def _helper_returned(method: Node) -> Node | None:
+    """The one expression a method returns: ``=> e`` or ``{ return e; }``."""
+    body = method.child_by_field_name("body")
+    if body is None:
+        body = next((c for c in method.children if c.type == "arrow_expression_clause"), None)
+    if body is None:
+        return None
+    if body.type == "arrow_expression_clause":
+        parts = [c for c in body.named_children if c.type != "comment"]
+        return parts[0] if len(parts) == 1 else None
+    statements = [c for c in body.named_children if c.type != "comment"]
+    if len(statements) != 1 or statements[0].type != "return_statement":
+        return None
+    parts = [c for c in statements[0].named_children if c.type != "comment"]
+    return parts[0] if len(parts) == 1 else None
+
+
+def _sole_return(method: Node) -> Node | None:
+    """What a method returns when it has one way to: its expression body,
+    or the one ``return e;`` of its block (none inside a lambda, anonymous
+    method or local function counts as the method's, and there must be no
+    other), as the block's last statement."""
+    single = _helper_returned(method)
+    if single is not None:
+        return single
+    body = method.child_by_field_name("body")
+    if body is None or body.type != "block":
+        return None
+    returns = [
+        n for n in _walk(body)
+        if n.type == "return_statement"
+        and _enclosing(n, ("method_declaration", "lambda_expression", "anonymous_method_expression", "local_function_statement")) == method
+    ]
+    statements = [c for c in body.named_children if c.type != "comment"]
+    if len(returns) != 1 or not statements or statements[-1].id != returns[0].id:
+        return None
+    parts = [c for c in returns[0].named_children if c.type != "comment"]
+    return parts[0] if len(parts) == 1 else None
+
+
+def _known_creation(created: Node | None, name: str, properties: set[str]) -> bool:
+    """``new O { P = … }`` or a target-typed ``new() { … }`` with no
+    constructor argument, setting only the class's other ``properties``."""
+    if created is None or created.type not in ("object_creation_expression", "implicit_object_creation_expression"):
+        return False
+    if created.type == "object_creation_expression" and ctor_param_csharp._simple_type(created.child_by_field_name("type")) != name:
+        return False
+    arguments = created.child_by_field_name("arguments") or next((c for c in created.children if c.type == "argument_list"), None)
+    if arguments is not None and ctor_param_csharp._items(arguments):
+        return False
+    initializer = created.child_by_field_name("initializer") or next(
+        (c for c in created.children if c.type == "initializer_expression"), None
+    )
+    for item in initializer.named_children if initializer is not None else []:
+        if item.type == "comment":
+            continue
+        left = item.child_by_field_name("left") if item.type == "assignment_expression" else None
+        if left is None or left.type != "identifier" or _text(left) not in properties:
+            return False
+    return True
+
+
+#: Container lookups whose `IOptions<O>` value is the configured instance.
+_SERVICE_LOOKUPS = frozenset({"GetRequiredService", "GetService"})
+
+
+def _resolved_options(expression: Node | None, name: str) -> Node | None:
+    """``x.GetRequiredService<IOptions<O>>().Value`` (``GetService`` too):
+    the configured instance, read from the container. Returns the ``O``
+    spelling inside it."""
+    if expression is None or expression.type != "member_access_expression":
+        return None
+    member = expression.child_by_field_name("name")
+    call = expression.child_by_field_name("expression")
+    if member is None or _text(member) != "Value" or call is None or call.type != "invocation_expression":
+        return None
+    arguments = call.child_by_field_name("arguments")
+    if arguments is not None and ctor_param_csharp._items(arguments):
+        return None
+    _receiver, method, generic = _call_name(call)
+    if method is None or _text(method) not in _SERVICE_LOOKUPS or generic is None:
+        return None
+    wrapped = _type_arguments(generic)
+    if len(wrapped) != 1 or wrapped[0].type != "generic_name" or _text(wrapped[0].named_children[0]) != "IOptions":
+        return None
+    inner = _type_arguments(wrapped[0])
+    return inner[0] if len(inner) == 1 and ctor_param_csharp._simple_type(inner[0]) == name else None
+
+
+def _private_helper_value(node: Node, name: str, properties: set[str], repo_dir: str = "", path: str = "") -> bool:
+    """A value of the options class ``name`` that only private code of one
+    type makes and hands on, so that every use of it is seen:
+
+    * a private helper's (``private static O Options() => new() { P = … };``,
+      or one returning ``sp.GetRequiredService<IOptions<O>>().Value``): its
+      return type, the ``new O`` it returns and the ``O`` it resolves are
+      accepted together when every call of it is handed on
+      (:func:`_handed_to_a_parameter`);
+    * ``var o = new O { P = … };``, the local handed on the same way.
+
+    A creation sets only the class's other ``properties`` and passes no
+    constructor argument. Every receiving parameter spells the class, so
+    where the value goes from there is judged with the rest."""
+    spelled = _type_position(node)
+    holder = spelled.parent
+    method = None
+    if holder is not None and holder.type == "method_declaration" and holder.child_by_field_name("returns") == spelled:
+        method = holder
+    elif holder is not None and holder.type == "object_creation_expression" and holder.child_by_field_name("type") == spelled:
+        declarator = holder.parent
+        if declarator is not None and declarator.type == "variable_declarator" and declarator.child_by_field_name("name") != holder:
+            # `var o = new O { … };` handed on.
+            if not _known_creation(holder, name, properties):
+                return False
+            outermost = _outermost_type(holder)
+            return outermost is not None and _handed_to_a_parameter(holder, name, properties, outermost, repo_dir, path)
+        method = _enclosing(holder, ("method_declaration",))
+        if method is None or _helper_returned(method) is None or _helper_returned(method).id != holder.id:
+            return False
+    else:
+        # The `O` of `GetRequiredService<IOptions<O>>()` a helper returns `.Value` of.
+        method = _enclosing(spelled, ("method_declaration",))
+        returned = _sole_return(method) if method is not None else None
+        inside = _resolved_options(returned, name)
+        if inside is None or _type_position(inside).id != spelled.id:
+            return False
+    returns = method.child_by_field_name("returns") if method is not None else None
+    if returns is None or ctor_param_csharp._simple_type(returns) != name or re.sub(r"\s+", "", _text(returns)).endswith("?") and False:
+        return False
+    if not _private_helper(method):
+        return False
+    returned = _helper_returned(method)
+    if not _known_creation(returned, name, properties) and _resolved_options(_sole_return(method), name) is None:
+        return False
+    helper_name = _text(method.child_by_field_name("name") or method)
+    owner = method.parent.parent
+    body = owner.child_by_field_name("body")
+    if sum(1 for m in (body.named_children if body is not None else []) if _text(m.child_by_field_name("name") or m) == helper_name) != 1:
+        return False
+    # Every call of the helper is in the text of its outermost type.
+    outermost = _outermost_type(owner)
+    if outermost is None:
+        return False
+    calls = 0
+    for mention in _walk(outermost):
+        if mention.type != "identifier" or _text(mention) != helper_name or mention.id == method.child_by_field_name("name").id:
+            continue
+        target = mention
+        parent = mention.parent
+        if parent is not None and parent.type in ("member_access_expression", "qualified_name") and parent.child_by_field_name("name") == mention:
+            receiver = parent.child_by_field_name("expression") or parent.child_by_field_name("qualifier")
+            if receiver is None or receiver.type not in ("this", "this_expression") and _text(receiver) != _text(owner.child_by_field_name("name")):
+                continue  # another thing's member of the name (`Microsoft.Extensions.Options.Options`)
+            target = parent
+        elif parent is not None and parent.type in ("member_access_expression", "qualified_name"):
+            continue  # the receiver of another member access: a namespace or type of the name
+        call = target.parent
+        if call is None or call.type != "invocation_expression" or call.child_by_field_name("function") != target:
+            return False
+        if not _handed_to_a_parameter(call, name, properties, outermost, repo_dir, path):
+            return False
+        calls += 1
+    return calls > 0
+
+
+def _outermost_type(node: Node) -> Node | None:
+    """The outermost type around ``node`` (``node`` itself when it is one),
+    or ``None`` when a type on the way is ``partial``: another part, in any
+    file, could use what this reads as private."""
+    kinds = ("class_declaration", "struct_declaration", "record_declaration")
+    current = node if node.type in kinds else _enclosing(node, kinds)
+    outermost = None
+    while current is not None:
+        if "partial" in _modifiers(current):
+            return None
+        outermost = current
+        current = _enclosing(current, kinds)
+    return outermost
+
+
+def _handed_to_a_parameter(
+    value: Node, name: str, properties: set[str], outermost: Node, repo_dir: str, path: str
+) -> bool:
+    """Whether the value ``value`` (a helper's call) is only handed, as a
+    whole positional argument, to a method declared in ``outermost``'s text
+    whose parameter there is declared exactly ``name``, or wrapped by
+    ``Options.Create`` into a judged constructor parameter
+    (:func:`_created_into_judged_parameter`): straight, or through
+    a ``var`` local every later use of which is such an argument or a write
+    of one of the class's other ``properties`` (``o.P = …;``)."""
+    holder = value.parent
+    if holder is not None and holder.type == "variable_declarator" and holder.child_by_field_name("name") != value:
+        declaration = holder.parent
+        statement = declaration.parent if declaration is not None else None
+        local = holder.child_by_field_name("name")
+        if (
+            statement is None
+            or statement.type != "local_declaration_statement"
+            or len(_declarators(declaration)) != 1
+            or local is None
+            or any(c.type == "modifier" or not c.is_named and _text(c) in ("using", "await") for c in statement.children)
+        ):
+            return False
+        declared = declaration.child_by_field_name("type")
+        if declared is None or declared.type != "implicit_type" and re.sub(r"\s+", "", _text(declared)) != name:
+            return False
+        block = statement.parent
+        uses = 0
+        for use in _walk(block):
+            if use.type != "identifier" or _text(use) != _text(local) or use.id == local.id:
+                continue
+            if use.start_byte < statement.end_byte:
+                return False
+            access = use.parent
+            if (
+                access is not None
+                and access.type == "member_access_expression"
+                and access.child_by_field_name("expression") == use
+                and _text(access.child_by_field_name("name") or access) in properties
+                and (
+                    access.parent is None
+                    or access.parent.type != "assignment_expression"
+                    or access.parent.child_by_field_name("left") != access
+                    or access.parent.parent is not None and access.parent.parent.type == "expression_statement"
+                )
+            ):
+                continue  # `o.P` read, or `o.P = …;` written, for another setting
+            if not _argument_of_a_parameter(use, name, outermost, repo_dir, path) and not (
+                repo_dir and _created_into_judged_parameter(use, name, repo_dir)
+            ):
+                return False
+            uses += 1
+        return True  # every use read or wrote another setting, or handed it on
+    access = value.parent
+    if (
+        access is not None
+        and access.type == "member_access_expression"
+        and access.child_by_field_name("expression") == value
+        and _text(access.child_by_field_name("name") or access) in properties
+        and not (access.parent is not None and access.parent.type == "assignment_expression" and access.parent.child_by_field_name("left") == access)
+    ):
+        return True  # `Make().P`: another setting read
+    return _argument_of_a_parameter(value, name, outermost, repo_dir, path) or bool(
+        repo_dir and _created_into_judged_parameter(value, name, repo_dir)
+    )
+
+
+def _argument_of_a_parameter(value: Node, name: str, outermost: Node, repo_dir: str, path: str) -> bool:
+    """``value`` is a whole positional argument of a call to a method
+    declared in ``outermost``'s text (bare in its own type, ``Nested.M``, or
+    ``x.M`` with ``x`` statically a type nested there), the only member of
+    its name in that type, whose parameter there is declared exactly
+    ``name``: that parameter spells the class, and is judged with the rest."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    argument = value.parent
+    if argument is None or argument.type != "argument" or argument.child_by_field_name("name") is not None:
+        return False
+    if any(not c.is_named and _text(c) in ("ref", "out", "in") for c in argument.children):
+        return False
+    call = argument.parent.parent if argument.parent is not None else None
+    if call is None or call.type != "invocation_expression":
+        return False
+    function = call.child_by_field_name("function")
+    types = {
+        _text(n.child_by_field_name("name")): n
+        for n in _walk(outermost)
+        if n.type in ("class_declaration", "struct_declaration", "record_declaration") and n.child_by_field_name("name") is not None
+    }
+    declaring: Node | None = None
+    method_name: str | None = None
+    if function is not None and function.type == "identifier":
+        method_name = _text(function)
+        declaring = _enclosing(call, ("class_declaration", "struct_declaration", "record_declaration"))
+    elif function is not None and function.type == "member_access_expression":
+        receiver = function.child_by_field_name("expression")
+        member = function.child_by_field_name("name")
+        method_name = _text(member) if member is not None and member.type == "identifier" else None
+        if receiver is not None and receiver.type == "identifier" and _text(receiver) in types:
+            declaring = types[_text(receiver)]
+        elif receiver is not None and repo_dir and path:
+            typed = wc._static_type(receiver, wc._Readers(repo_dir), path)
+            spelled = _text(typed.node) if typed is not None else None
+            if spelled in types and len(xcs.csharp_index(repo_dir).by_last.get(spelled, ())) == 1:
+                declaring = types[spelled]
+    if declaring is None or method_name is None or "partial" in _modifiers(declaring):
+        return False
+    body = declaring.child_by_field_name("body")
+    named = [m for m in (body.named_children if body is not None else []) if _text(m.child_by_field_name("name") or m) == method_name]
+    if len(named) != 1 or named[0].type != "method_declaration" or any(c.type == "type_parameter_list" for c in named[0].children):
+        return False
+    # Visible only in the outermost type's text: private itself, or in a
+    # type nested privately there.
+    hidden = not _modifiers(named[0]) & {"public", "protected", "internal"}
+    current = declaring
+    while not hidden and current is not None and current.id != outermost.id:
+        if not _modifiers(current) & {"public", "protected", "internal"}:
+            hidden = True
+        current = _enclosing(current, ("class_declaration", "struct_declaration", "record_declaration"))
+    if not hidden or _modifiers(named[0]) & {"virtual", "override", "abstract", "new", "partial", "extern"}:
+        return False
+    items = ctor_param_csharp._items(call.child_by_field_name("arguments"))
+    listed = named[0].child_by_field_name("parameters")
+    params = [p for p in (listed.named_children if listed is not None else []) if p.type == "parameter"]
+    if any(any(c.type == "modifier" for c in p.children) for p in params):
+        return False
+    position = items.index(argument)
+    if position >= len(params) or len(items) > len(params):
+        return False
+    if any(c.type == "equals_value_clause" for p in params[: len(items)] for c in p.children):
+        return False
+    declared = params[position].child_by_field_name("type")
+    return declared is not None and re.sub(r"\s+", "", _text(declared)).removesuffix("?") == name
 
 
 def _value_binding(node: Node) -> tuple[str, Node, bool] | None:
@@ -4651,7 +6374,9 @@ def _value_binding(node: Node) -> tuple[str, Node, bool] | None:
     return None
 
 
-def _known_read(use: Node, properties: set[str], wrapped: bool, options_name: str) -> bool:
+def _known_read(
+    use: Node, properties: set[str], wrapped: bool, options_name: str, repo_dir: str | None = None
+) -> bool:
     """``o.X`` (``o.Value.X`` when wrapped) for a known property ``X``, a
     store ``_f = o`` / ``_f = o.Value`` into another binding of the class,
     or this binding stored into (its value is judged where it comes from:
@@ -4672,6 +6397,8 @@ def _known_read(use: Node, properties: set[str], wrapped: bool, options_name: st
     ):
         operator = next((c for c in target.children if not c.is_named), None)
         return operator is not None and _text(operator) == "="
+    if not wrapped and repo_dir is not None and _created_into_judged_parameter(use, options_name, repo_dir):
+        return True  # wrapped straight into a judged `IOptions<O>` parameter
     if wrapped:
         if access is None or access.type != "member_access_expression" or access.child_by_field_name("expression") != current:
             return False

@@ -99,9 +99,11 @@ Everything that cannot be read errs toward reachable and tainted.
 from __future__ import annotations
 
 import functools
+import os
 import re
+import subprocess
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -195,6 +197,11 @@ class Family:
     #: Full names of the checkout's types: a qualified base spelling none of
     #: them names a library class, whatever its simple name.
     repo_full_types: frozenset[str] = frozenset()
+    #: Of :attr:`simple_names`, those every family type of the name declares
+    #: as a private (or ``file``) type nested in no ``partial`` type: no text
+    #: outside the declaring file can name it, so spelled anywhere else the
+    #: name is another thing's (:func:`_local_types`).
+    local_names: frozenset[str] = frozenset()
 
 
 def _full(namespace: str, name: str) -> str:
@@ -240,7 +247,8 @@ def family_of(repo_dir: str, wrapper, index) -> Family:
     projects_all = xcs._project_dirs(repo_dir)
     homes = [_enclosing(t.path, projects_all, repo_dir) for t in decls]
     inbound = _inbound(wrapper.interface, checkout)
-    taint = _taint(repo_dir, simple, frozenset(checkout.by_last), frozenset(checkout.by_full), inbound)
+    local = _local_types(decls, checkout, repo_dir)
+    taint = _taint(repo_dir, simple, frozenset(checkout.by_last), frozenset(checkout.by_full), inbound, local)
     return Family(
         full_names=full,
         simple_names=taint.family,
@@ -264,7 +272,66 @@ def family_of(repo_dir: str, wrapper, index) -> Family:
         repo_types=frozenset(checkout.by_last),
         library_based=library_based(checkout),
         repo_full_types=frozenset(checkout.by_full),
+        local_names=taint.local,
     )
+
+
+def _local_types(decls, checkout, repo_dir: str) -> dict[str, frozenset[str]]:
+    """``name -> declaring files`` for each family type name that EVERY type
+    declaration of the name in the checkout (``checkout.by_last``) declares
+    as a private nested type (or a ``file`` type), none of them inside a
+    ``partial`` type (:func:`_private`). C# lets such a type be named only
+    inside its containing type (or its file), whose whole text is in that one
+    file: a ``using`` alias, a ``typeof`` or a declaration anywhere else naming
+    it does not compile (CS0122). A value of it reaches other files only
+    through a type it converts to, which they spell. Any other declaration of
+    the name keeps it global, since a spelling elsewhere may mean that type,
+    whatever it leads to; so do a file that could not be read or does not
+    parse whole and may declare it, a .NET markup file of the name (it
+    compiles into a public class), and a declaration that cannot be found
+    again. The files are the index's resolved paths, as the taint reads."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    if checkout.unreadable:
+        return {}
+    markup = {stem for _path, stem in _guests(repo_dir)}
+    local: dict[str, frozenset[str]] = {}
+    for name in dict.fromkeys(decl.name for decl in decls):
+        if name in markup or any(words is None or name in words for words in checkout.unparsed_types):
+            continue
+        infos = checkout.by_last.get(name, ())
+        paths: set[str] = set()
+        for info in infos:
+            source = wc._read(info.path)
+            root = wc.parse(source) if source is not None else None
+            node = (
+                wc._find_type_in(root, info.namespace, info.chain)
+                if root is not None and not root.has_error
+                else None
+            )
+            if node is None or not _private(node):
+                break
+            paths.add(info.path)
+        else:
+            if paths and {decl.path for decl in decls if decl.name == name} <= paths:
+                local[name] = frozenset(paths)
+    return local
+
+
+def _hidden(family: Family, root: Node | None) -> frozenset[str]:
+    """The family's local names (:attr:`Family.local_names`) that cannot mean
+    a family type in the file parsed as ``root``: it declares no type of the
+    name. A file that does not parse whole hides none."""
+    if not family.local_names or root is None or root.has_error:
+        return frozenset()
+    from flag_cleanup import wrapper_csharp as wc
+
+    declared = {
+        (wc._name_of(n) or "").removeprefix("@")
+        for n in cross_file_keys.walk(root)
+        if n.type in _TYPE_DECLARATIONS
+    }
+    return frozenset(family.local_names - declared)
 
 
 def library_based(checkout) -> frozenset[str]:
@@ -412,6 +479,12 @@ def _attributes_unobservable(wrapper, checkout, full: frozenset[str]) -> bool:
                 continue
             seen.add(name)
             infos = checkout.by_last.get(name, ())
+            known = wc._KNOWN_INTERFACES.get(name)
+            if not infos and known is not None and not checkout.may_declare_type(name):
+                # A runtime interface whose members are known (`IDisposable`).
+                if wrapper.name in known:
+                    return False
+                continue
             if not infos or checkout.spelled_where_unparsed(name):
                 return False  # a base this cannot read may declare the name
             for info in infos:
@@ -525,6 +598,8 @@ class _Header:
     narrow: str | None = None
     #: A member reached only through its owner's name (:func:`_qualified_only`).
     static: bool = False
+    #: The file it was read from; ``None`` for a project ``<Using>`` item.
+    path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -539,6 +614,8 @@ class _Taint:
     #: Of ``returning``, the names only static members add, each reached
     #: through its owner's name; ``(name, owner)`` pairs.
     static_returning: frozenset[tuple[str, str]] = frozenset()
+    #: The seed's local names that stayed local (no alias took the name).
+    local: frozenset[str] = frozenset()
 
 
 # Keyed by the name set itself, so an entry is never stale: a grown set is a
@@ -561,7 +638,11 @@ def _taint(
     repo_types: frozenset[str],
     repo_full: frozenset[str],
     inbound: frozenset[str] = frozenset(),
+    local: Mapping[str, frozenset[str]] | None = None,
 ) -> _Taint:
+    """What spells a way to a value of a ``simple`` type. A ``local`` name
+    (``name -> declaring files``, see :func:`_local_types`) counts only in a
+    header read from one of its declaring files."""
     from flag_cleanup import source_index
     from flag_cleanup import wrapper_csharp as wc
 
@@ -603,9 +684,13 @@ def _taint(
                 continue
             parsed.add(path)
             root = wc.parse(text)
-            headers.extend(_headers(root, text, repo_types, repo_full, _Binder(root, path, repo_dir), inbound))
-        _close(headers, family, tainting, returning)
-        names = frozenset(family | tainting)
+            headers.extend(
+                replace(h, path=path)
+                for h in _headers(root, text, repo_types, repo_full, _Binder(root, path, repo_dir), inbound)
+            )
+        _close(headers, family, tainting, returning, local=local)
+        # No markup file is a C# type's text, so a local name there is another's.
+        names = frozenset(family | tainting) - frozenset(_still_local(local, headers))
         for path, stem, text in guests:
             if path not in stemmed and (text is None or _spells(text, names)):
                 stemmed.add(path)
@@ -626,7 +711,7 @@ def _taint(
     statics: set[tuple[str, str]] = set()
     instance: set[str] = set()
     rebound = any(h.kind == "alias" and h.name in inbound for h in headers)
-    _close(headers, near, reaching, returning, narrow=not rebound, statics=statics, instance=instance)
+    _close(headers, near, reaching, returning, narrow=not rebound, statics=statics, instance=instance, local=local)
     tainting -= family | {_DYNAMIC_NAME}
     return _Taint(
         frozenset(family),
@@ -636,7 +721,17 @@ def _taint(
         guest_named,
         frozenset(reaching - near - {_DYNAMIC_NAME}),
         frozenset((name, owner) for name, owner in statics if name not in instance and name not in near),
+        frozenset(_still_local(local, headers)),
     )
+
+
+def _still_local(local: Mapping[str, frozenset[str]] | None, headers: list[_Header]) -> dict[str, frozenset[str]]:
+    """``local`` less any name an alias declares: an alias is a name in every
+    file it is in scope for."""
+    if not local:
+        return {}
+    aliases = {h.name for h in headers if h.kind == "alias"}
+    return {name: files for name, files in local.items() if name not in aliases}
 
 
 class _Binder:
@@ -709,17 +804,21 @@ def _close(
     narrow: bool = False,
     statics: set[tuple[str, str]] | None = None,
     instance: set[str] | None = None,
+    local: Mapping[str, frozenset[str]] | None = None,
 ) -> None:
     """Apply every header that spells a collected name, until none adds one;
     ``narrow`` reads each header as proof 2 does. ``statics`` collects
     ``(name, owner)`` of each returning name a static member adds, and
-    ``instance`` each one any other member adds."""
+    ``instance`` each one any other member adds. A ``local`` name counts only
+    in a header of one of its declaring files."""
+    scoped = _still_local(local, headers)
     while True:
         size = len(family) + len(tainting) + len(returning)
         names = frozenset(family | tainting)
         for header in headers:
             text = header.narrow if narrow and header.narrow is not None else header.text
-            if header.kind == "opaque" or not _spells(text, names):
+            here = names - {n for n, files in scoped.items() if header.path not in files} if scoped else names
+            if header.kind == "opaque" or not _spells(text, here):
                 continue
             if header.kind == "alias":
                 (family if header.target in family else tainting).add(header.name)
@@ -2016,8 +2115,12 @@ def _looped_constants(name: Node, nameof: bool, repo_dir: str | None = None) -> 
     is an error to the grammar, and the name to the compiler.
 
     With ``repo_dir``, ``var`` counts only while no file of the checkout may
-    declare a type of that name (:func:`declares_var`)."""
-    found = _binding_loop(name, lambda left: [left] if left.type == "identifier" else [])
+    declare a type of that name (:func:`declares_var`).
+
+    ``foreach (var (a, b) in pairs)`` over an array of tuples of constants
+    (:func:`_constant_tuple_elements`) reads the same way: the variable
+    takes its position's element of each tuple."""
+    found = _binding_loop(name, _flat_loop_names)
     method = found[0] if found is not None else None
     while method is not None and method.type not in ("method_declaration", "local_function_statement", "constructor_declaration"):
         method = method.parent
@@ -2039,7 +2142,58 @@ def _looped_constants(name: Node, nameof: bool, repo_dir: str | None = None) -> 
         collection = _read_only_local(held, method, _ARRAY_READS)
         if collection is None:
             collection = _read_only_field(held, repo_dir)
+    left = found[0].child_by_field_name("left")
+    if left is not None and left.type == "tuple_pattern":
+        names = list(left.named_children)
+        position = next(i for i, n in enumerate(names) if n.id == found[1].id)
+        return _constant_tuple_elements(collection, len(names), position, nameof, repo_dir)
     return _constant_elements(collection, nameof, repo_dir)
+
+
+def _flat_loop_names(left: Node) -> list[Node]:
+    """The variables a ``foreach`` binds: one, or each of a flat
+    deconstruction ``(a, b)``; none for a nested one."""
+    if left.type == "identifier":
+        return [left]
+    if left.type == "tuple_pattern" and all(n.type == "identifier" for n in left.named_children):
+        return list(left.named_children)
+    return []
+
+
+def _tuple_value(element: Node, arity: int, position: int) -> Node | None:
+    """The expression at ``position`` of a tuple literal of ``arity``
+    elements (a label like ``Name: x`` is only a name), else None."""
+    if element.type != "tuple_expression":
+        return None
+    items = [c for c in element.named_children if c.type == "argument"]
+    if len(items) != arity or len(items) != len([c for c in element.named_children if c.type != "comment"]):
+        return None
+    values = [c for c in items[position].named_children if c.type != "name_colon"]
+    if len(values) != 1 or any(not c.is_named and xcs._text(c) in ("ref", "out", "in") for c in items[position].children):
+        return None
+    return values[0]
+
+
+def _constant_tuple_elements(
+    collection: Node | None, arity: int, position: int, nameof: bool, repo_dir: str | None = None
+) -> list[Node] | None:
+    """The ``position`` elements of an array of tuple literals of constants
+    (:func:`_constant`) of ``arity`` elements each, written ``new[] { (…),
+    … }``. When it initialises a local or field, that is declared ``var``:
+    a tuple of constants is then a tuple of strings, which deconstructs
+    by no conversion of the repository's. Any other shape refuses."""
+    if collection is None or collection.type != "implicit_array_creation_expression":
+        return None
+    declarator = collection.parent
+    declaration = declarator.parent if declarator is not None and declarator.type == "variable_declarator" else None
+    declared = declaration.child_by_field_name("type") if declaration is not None and declaration.type == "variable_declaration" else None
+    if declared is not None and not _implicit(declared, repo_dir):
+        return None
+    initializer = next((c for c in collection.named_children if c.type == "initializer_expression"), None)
+    elements = [_tuple_value(e, arity, position) for e in (initializer.named_children if initializer is not None else [])]
+    if not elements or any(e is None or not _constant(e, nameof) for e in elements):
+        return None
+    return elements
 
 
 def _implicit(node: Node, repo_dir: str | None) -> bool:
@@ -2123,6 +2277,10 @@ def declares_var(repo_dir: str) -> bool:
 #: member of an array: it binds to an extension of the repository's, which
 #: may write the array.
 _ARRAY_READS = frozenset({"Length"})
+#: A framework ``Dictionary``'s read-only views and count: its own instance
+#: members, which no extension can stand in for, and none of which writes it.
+#: Only for a collection proven to be one (:func:`_typeof_elements`).
+_DICTIONARY_READS = frozenset({"Count", "Keys", "Values"})
 
 
 #: (repo_dir, name) -> :func:`_spelling_files`.
@@ -2233,11 +2391,12 @@ _FIELD_OWNERS = frozenset({"class_declaration", "struct_declaration", "record_de
 _ACCESS_WORDS = frozenset({"public", "internal", "protected"})
 
 
-def _read_only_field(name: Node, repo_dir: str | None) -> Node | None:
+def _read_only_field(name: Node, repo_dir: str | None, reads: frozenset[str] = _ARRAY_READS) -> Node | None:
     """The initializer of the field ``name`` (a ``foreach``'s collection)
     reads, when it is a ``private`` field of the nearest type around it and
     only that type's own text can reach it, and every mention there only
-    iterates it or reads its ``Length`` (:data:`_ARRAY_READS`).
+    iterates it or reads its ``Length`` (:data:`_ARRAY_READS`; a Dictionary's
+    caller passes :data:`_DICTIONARY_READS`, which it holds to a Dictionary).
 
     Every other spelling of the name in the type refuses, so ``name`` binds
     the field: nothing there binds the name again (a local, a parameter, a
@@ -2298,7 +2457,7 @@ def _read_only_field(name: Node, repo_dir: str | None) -> Node | None:
             parent is not None
             and parent.type == "member_access_expression"
             and xcs._field(parent, node) == "expression"
-            and _ident(parent.child_by_field_name("name")) in _ARRAY_READS
+            and _ident(parent.child_by_field_name("name")) in reads
             and not (
                 parent.parent is not None
                 and parent.parent.type in ("invocation_expression", "assignment_expression")
@@ -2324,12 +2483,450 @@ def _read_only_field(name: Node, repo_dir: str | None) -> Node | None:
     ):
         return None  # reflection may reach it
     if repo_dir is not None:
-        if len(_spelling_files(repo_dir, field_name)) != 1:
+        if _named_elsewhere(repo_dir, field_name, _ident(owner_name), _ROUTE_FILE):
             return None
-        if _field_reachable(repo_dir, (_ROUTE_FILE, _ident(owner_name), field_name)):
+        static = bool(xcs._modifiers(field) & {"static", "const"})
+        if _field_reachable(repo_dir, (_ROUTE_FILE, _ident(owner_name), field_name), static):
             return None
     values = [c for c in declarator.named_children if c.id != declared.id]
     return values[0] if len(values) == 1 else None
+
+
+def _named_elsewhere(repo_dir: str, field: str, owner: str, own: str | None) -> bool:
+    """Whether a file of the checkout other than ``own`` (the field's) may
+    name the private field ``field`` of ``owner`` to something that reaches
+    members by name. Only a file .NET can reach counts
+    (:func:`dotnet_reachable`; every file when that cannot be told). In a C#
+    file, only a spelling that could become the field's name at run time
+    counts (:func:`_csharp_names_field`); a file of any other kind counts
+    for any spelling."""
+    reachable = dotnet_reachable(repo_dir)
+    mine = str(Path(own).resolve()) if own is not None else None
+    if _unlisted_spellings(repo_dir, field, reachable):
+        return True
+    for path in _spelling_files(repo_dir, field):
+        resolved = str(Path(path).resolve())
+        if resolved == mine:
+            continue
+        if reachable is not None and not reachable(resolved):
+            continue
+        if not resolved.endswith(".cs") or _csharp_names_field(repo_dir, resolved, field, owner):
+            return True
+    return False
+
+
+#: (repo_dir, name) -> :func:`_unlisted_spellings`.
+_UNLISTED: dict[tuple[str, str], bool] = {}
+
+
+def _unlisted_spellings(repo_dir: str, name: str, reachable: "Callable[[str], bool] | None") -> bool:
+    """Whether a file the source listing leaves out (a ``.json``, a
+    ``.resx``, a ``.config``) and .NET can reach (every one, when
+    ``reachable`` is None) spells ``name`` as a word, as written or decoded:
+    a project may embed, copy or ship it for a by-name API to read. A file
+    that cannot be read counts, and so does a checkout git cannot list.
+    Build output git ignores is left out: it copies what the checkout holds.
+    Cached per ``(repo_dir, name)``."""
+    from flag_cleanup import source_index
+
+    key = (repo_dir, name)
+    if key not in _UNLISTED:
+        root = Path(source_index.checkout_root(repo_dir))
+        try:
+            listed = source_index._ls_files(str(root), "--cached", "--others", "--exclude-standard")
+        except (OSError, subprocess.CalledProcessError):
+            # Not a git checkout: every file below it, as the listing walks.
+            from flag_cleanup.piranha_runner import _SKIP_DIRS
+
+            listed = []
+            for directory, dirs, names in os.walk(root):
+                dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and d != ".git"]
+                listed += [os.path.relpath(os.path.join(directory, f), root) for f in names]
+        known = source_index._listed_suffixes()
+        word = re.compile(rf"(?<![\w@]){re.escape(name)}(?![\w])")
+        found = False
+        for rel in listed:
+            path = (root / rel).resolve()
+            if path.suffix in known or not path.is_file():
+                continue
+            if reachable is not None and not reachable(str(path)):
+                continue
+            try:
+                text = path.read_bytes().decode("utf-8", "replace")
+            except OSError:
+                found = True
+                break
+            if word.search(text) or word.search(_decoded(text)):
+                found = True
+                break
+        _UNLISTED[key] = found
+    return _UNLISTED[key]
+
+
+#: The framework types whose listed members only look a string key up, and
+#: the members (``""``: the indexer, read only).
+_LOOKUP_SINKS: dict[str, frozenset[str]] = {
+    **{t: frozenset({"ContainsKey", "TryGetValue", "Remove", ""}) for t in (
+        "Dictionary", "IDictionary", "IReadOnlyDictionary", "JsonObject", "JsonNode")},
+    "JsonElement": frozenset({"GetProperty", "TryGetProperty"}),
+    "string": frozenset({"Equals", "StartsWith", "EndsWith", "Contains"}),
+    "String": frozenset({"Equals", "StartsWith", "EndsWith", "Contains"}),
+}
+_PLAIN_STRINGS = frozenset({"string_literal", "verbatim_string_literal", "raw_string_literal"})
+#: The namespace each of :data:`_LOOKUP_SINKS`' types is declared in.
+_SINK_NAMESPACES = {
+    "Dictionary": "System.Collections.Generic",
+    "IDictionary": "System.Collections.Generic",
+    "IReadOnlyDictionary": "System.Collections.Generic",
+    "JsonObject": "System.Text.Json.Nodes",
+    "JsonNode": "System.Text.Json.Nodes",
+    "JsonElement": "System.Text.Json",
+    "String": "System",
+}
+#: Namespaces a project's implicit usings may import into every file: a
+#: simple name of one there binds the framework type, while the checkout
+#: declares and aliases none of that name.
+_IMPLICIT_NAMESPACES = frozenset({"System", "System.Collections.Generic"})
+
+
+def _csharp_names_field(repo_dir: str, path: str, field: str, owner: str) -> bool:
+    """Whether the C# file ``path`` spells ``field`` where it could become
+    that name at run time. A comment never does. An identifier does inside
+    a ``nameof``, as the member of a member access (``T.X``, ``x.X``,
+    ``x?.X``), or anywhere inside a type named ``owner``; another type's own
+    method, local or parameter of the name cannot be the private field. A
+    string literal does unless it is directly an argument of an assertion
+    library's call (``csharp_config_reads._assertion_call``) or of a lookup
+    that only compares it (:data:`_LOOKUP_SINKS`, on a receiver proven to be
+    that framework type, while the checkout declares no method of that
+    name), the key of an indexer read on one, or an operand of ``==``/``!=``
+    whose other side is proven a ``string``. Anything else counts: an
+    interpolation, a concatenation, a spelling the grammar does not place,
+    a file that does not parse whole or whose escapes spell more."""
+    from flag_cleanup import csharp_config_reads as ccr
+    from flag_cleanup import wrapper_csharp as wc
+
+    text = wc._read(path)
+    if text is None:
+        return True
+    word = re.compile(rf"(?<![\w@]){re.escape(field)}(?![\w])")
+    hits = [m.start() for m in word.finditer(text)]
+    if len(word.findall(_decoded(text))) != len(hits):
+        return True  # an escape or a formatting character spells it too
+    root = wc.parse(text)
+    if root.has_error or _directive_hides(text, root):
+        return True
+    readers = wc._Readers(repo_dir)
+    for at in hits:
+        start = len(text[:at].encode("utf-8"))
+        node = root.descendant_for_byte_range(start, start + len(field.encode("utf-8")))
+        if node is None:
+            return True
+        if any(n.type == "comment" for n in (node, *xcs._ancestors(node))):
+            continue
+        if node.type == "identifier":
+            if _identifier_may_name(node, owner):
+                return True
+            continue
+        literal = next((n for n in (node, *xcs._ancestors(node)) if n.type in _STRINGS), None)
+        if literal is None or literal.type not in _PLAIN_STRINGS:
+            return True
+        if not _compared_only(literal, root, repo_dir, path, readers, ccr):
+            return True
+    return False
+
+
+def _identifier_may_name(node: Node, owner: str) -> bool:
+    for ancestor in xcs._ancestors(node):
+        if ancestor.type == "invocation_expression":
+            function = ancestor.child_by_field_name("function")
+            if function is not None and function.type == "identifier" and _ident(function) == "nameof":
+                return True
+    parent = node.parent
+    if parent is not None and parent.type in ("member_access_expression", "qualified_name") and xcs._field(parent, node) == "name":
+        return True
+    if parent is not None and parent.type == "member_binding_expression":
+        return True
+    return any(
+        a.type in (*_TYPE_DECLARATIONS_AROUND, "enum_declaration")
+        and (n := a.child_by_field_name("name")) is not None
+        and _ident(n) == owner
+        for a in xcs._ancestors(node)
+    )
+
+
+def _member_name(node: Node | None) -> bool:
+    """Whether ``node`` reads a ``Name`` (``f.Name``, ``f?.Name``): compared
+    with a string, the by-name idiom of a member enumeration
+    (``fields.Single(f => f.Name == "X")``), whatever the receiver is."""
+    while node is not None and (
+        node.type == "parenthesized_expression"
+        or (node.type == "postfix_unary_expression" and xcs._text(node).rstrip().endswith("!"))
+    ):
+        node = node.named_children[0] if node.named_children else None
+    if node is None:
+        return False
+    if node.type == "conditional_access_expression":
+        node = node.named_children[-1] if node.named_children else None
+    if node is None or node.type not in ("member_access_expression", "member_binding_expression"):
+        return False
+    name = node.child_by_field_name("name")
+    return name is not None and _ident(name) == "Name"
+
+
+def _compared_only(literal: Node, root: Node, repo_dir: str, path: str, readers, ccr) -> bool:
+    """See :func:`_csharp_names_field`; never when the literal is compared
+    with, or asserted against, a member's ``Name`` (:func:`_member_name`)."""
+    parent = literal.parent
+    if parent is not None and parent.type == "argument":
+        call = parent.parent.parent if parent.parent is not None else None
+        function = call.child_by_field_name("function") if call is not None and call.type == "invocation_expression" else None
+        receiver = function.child_by_field_name("expression") if function is not None and function.type == "member_access_expression" else None
+        siblings = [
+            a.named_children[-1] for a in parent.parent.named_children
+            if a.type == "argument" and a.id != parent.id and a.named_children
+        ]
+        if _member_name(receiver) or any(_member_name(v) for v in siblings):
+            return False
+    if parent is not None and parent.type == "binary_expression" and _operator(parent) in ("==", "!="):
+        other = next((c for c in parent.named_children if c.id != literal.id), None)
+        return (
+            other is not None
+            and not _member_name(other)
+            and _framework_type(other, repo_dir, path, readers) in ("string", "String")
+        )
+    if parent is None or parent.type != "argument" or parent.child_by_field_name("name") is not None:
+        return False
+    if any(not c.is_named and xcs._text(c) in ("ref", "out", "in") for c in parent.children):
+        return False
+    listed = parent.parent
+    holder = listed.parent if listed is not None else None
+    if holder is None:
+        return False
+    if listed.type == "bracketed_argument_list" and holder.type == "element_access_expression":
+        outer = holder.parent
+        if outer is not None and (
+            (outer.type == "assignment_expression" and xcs._field(outer, holder) == "left")
+            or outer.type in ("prefix_unary_expression", "postfix_unary_expression", "ref_expression", "argument")
+        ):
+            return False  # written, or handed on by reference: it may keep the key
+        receiver = holder.child_by_field_name("expression")
+        kind = _framework_type(receiver, repo_dir, path, readers)
+        return kind is not None and "" in _LOOKUP_SINKS.get(kind, frozenset())
+    if listed.type != "argument_list" or holder.type != "invocation_expression":
+        return False
+    if ccr._assertion_call(holder, root, repo_dir, path):
+        return True
+    function = holder.child_by_field_name("function")
+    if function is None or function.type != "member_access_expression":
+        return False
+    member = function.child_by_field_name("name")
+    if member is None or member.type != "identifier":
+        return False
+    method = _ident(member)
+    if ccr._checkout_declares_method(repo_dir, method):
+        return False  # an extension of the repository's may stand in
+    receiver = function.child_by_field_name("expression")
+    if receiver is not None and receiver.type == "predefined_type" and xcs._text(receiver) == "string":
+        return method in _LOOKUP_SINKS["string"]
+    kind = _framework_type(receiver, repo_dir, path, readers)
+    return kind is not None and method in _LOOKUP_SINKS.get(kind, frozenset()) and method != ""
+
+
+def _framework_type(expression: Node | None, repo_dir: str, path: str, readers) -> str | None:
+    """The simple name of :data:`_LOOKUP_SINKS` that ``expression``'s static
+    type is (``wrapper_csharp._static_type``), when the checkout declares
+    and aliases no type of that name; else None."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    if expression is None:
+        return None
+    if expression.type == "string_literal" or expression.type == "verbatim_string_literal":
+        return "string"
+    cast = _cast_type(expression, repo_dir)
+    if cast is not None:
+        reader = readers.get(path)
+        typed = wc._Typed(cast, reader) if reader is not None else None
+    else:
+        typed = wc._static_type(expression, readers, path)
+    if typed is None or typed.task:
+        return None
+    node = typed.node
+    if node.type == "nullable_type" and node.named_children:
+        node = node.named_children[0]
+    if node.type == "predefined_type":
+        return "string" if xcs._text(node) == "string" else None
+    if node.type not in ("identifier", "generic_name", "qualified_name"):
+        return None
+    name = xcs._simple_name(node)
+    namespace = _SINK_NAMESPACES.get(name or "")
+    if name is None or namespace is None:
+        return None
+    if xcs.csharp_index(repo_dir).may_declare_type(name) or wc.aliased_anywhere(repo_dir, frozenset({name})):
+        return None
+    written = _decoded(xcs._text(node)).replace(" ", "").removeprefix("global::")
+    written = re.sub(r"<.*$", "", written)
+    if "." in written:
+        return name if written.rsplit(".", 1)[0] == namespace else None
+    # A simple name: the file imports its namespace, or (`System` and
+    # `System.Collections.Generic`) the SDK's implicit usings may.
+    from flag_cleanup import csharp_config_reads as ccr
+
+    if namespace in _IMPLICIT_NAMESPACES or ccr._imports(typed.reader.root, repo_dir, typed.reader.path, namespace):
+        return name
+    return None
+
+
+def _cast_type(expression: Node, repo_dir: str) -> Node | None:
+    """The type ``expression`` is converted to when it is a cast or an
+    ``as`` (``(T)x``, ``x as T``), or a local of the member around it that
+    one initializes: declared ``var`` or that type, by the one binding of
+    its name in the member, which nothing writes (``var`` only while no type
+    of the checkout may be named so). A failing cast throws, and
+    ``as`` gives ``null``: neither is a value of another type."""
+    def unwrap(node: Node | None) -> Node | None:
+        while node is not None and (
+            node.type == "parenthesized_expression"
+            or (node.type == "postfix_unary_expression" and xcs._text(node).rstrip().endswith("!"))
+        ):
+            node = node.named_children[0] if node.named_children else None
+        return node
+
+    def converted(node: Node | None) -> Node | None:
+        node = unwrap(node)
+        if node is None:
+            return None
+        if node.type == "cast_expression":
+            return node.child_by_field_name("type")
+        if node.type == "as_expression":
+            return node.child_by_field_name("right")
+        return None
+
+    expression = unwrap(expression)
+    if expression is None:
+        return None
+    direct = converted(expression)
+    if direct is not None or expression.type != "identifier":
+        return direct
+    name = _ident(expression)
+    member = _outermost_member(expression)
+    if member is None:
+        return None
+    declarators = [
+        n.parent
+        for n in cross_file_keys.walk(member)
+        if n.type == "identifier" and _ident(n) == name and n.parent is not None
+        and n.parent.type == "variable_declarator" and xcs._field(n.parent, n) == "name"
+    ]
+    if len(declarators) != 1:
+        return None
+    declarator = declarators[0]
+    declared = declarator.child_by_field_name("name")
+    if not _only_binding(member, name, declared) or _written(member, name) or not _declared_around(declarator, expression):
+        return None
+    values = [c for c in declarator.named_children if c.id != declared.id]
+    target = converted(values[0]) if len(values) == 1 else None
+    declaration = declarator.parent
+    written = declaration.child_by_field_name("type") if declaration is not None else None
+    if target is None or written is None:
+        return None
+    if not _implicit(written, repo_dir) and _decoded(xcs._text(written)).replace(" ", "") != _decoded(xcs._text(target)).replace(" ", ""):
+        return None
+    return target
+
+
+#: repo_dir -> :func:`dotnet_reachable`'s answer.
+_REACHABLE: dict[str, "Callable[[str], bool] | None"] = {}
+#: Files .NET compiles or reads by their kind.
+_DOTNET_KINDS = (".cs", ".csx", ".vb", ".fs", ".fsx", ".fsi", ".razor", ".cshtml", ".vbhtml", ".xaml",
+                 ".aspx", ".ascx", ".master", ".asax", ".ashx", ".asmx", ".svc", ".resx",
+                 ".csproj", ".vbproj", ".fsproj", ".props", ".targets", ".projitems", ".user")
+_PROJECT_KINDS = (".csproj", ".vbproj", ".fsproj")
+_INCLUDE = re.compile(r"<([A-Za-z_][\w.\-]*)\b([^>]*?\bInclude\s*=[^>]*)>", re.IGNORECASE)
+
+
+def dotnet_reachable(repo_dir: str) -> "Callable[[str], bool] | None":
+    """Whether a file of the checkout (resolved path) can reach .NET code at
+    run time, so a string in it may name a member to reflection: a file
+    .NET compiles or reads by its kind (C#, VB, F#, Razor and the other
+    guests, resources, project and MSBuild files), any file under a
+    project's directory (the SDK's default items take every file there), an
+    MSBuild file a project imports, and any file an item of a project or an
+    imported MSBuild file includes (``EmbeddedResource``, ``Content``,
+    ``None``, ``AdditionalFiles`` and every other item, globs included).
+    None, so every file counts, when the projects cannot be read
+    (:func:`_msbuild_files`) or an item's ``Include`` uses a property other
+    than ``$(MSBuildThisFileDirectory)``/``$(MSBuildProjectDirectory)``, an
+    item list or metadata. Cached per ``repo_dir``."""
+    if repo_dir not in _REACHABLE:
+        _REACHABLE[repo_dir] = _dotnet_reachable(repo_dir)
+    return _REACHABLE[repo_dir]
+
+
+def _dotnet_reachable(repo_dir: str) -> "Callable[[str], bool] | None":
+    from flag_cleanup import source_index
+
+    files = [f for f in source_index.files(repo_dir, None, with_ignored=True)]
+    listed = [Path(f.resolved) for f in files if f.path.name.lower().endswith(_PROJECT_KINDS)]
+    anywhere = [Path(f.resolved) for f in files if f.path.name.lower().endswith(_IMPORTED_ANYWHERE)]
+    reached = _msbuild_files(listed, anywhere)
+    if reached is None:
+        return None
+    projects, texts, _users = reached
+    project_dirs = frozenset(p.parent for p in listed)
+    patterns: list[re.Pattern[str]] = []
+    for declaring, text in texts.items():
+        # An item resolves against the project being built: a file any
+        # project may import resolves against each of them.
+        bases = [declaring.parent] if declaring in projects else sorted({declaring.parent, *project_dirs})
+        for tag in _INCLUDE.finditer(text):
+            if tag.group(1).lower() in ("import", "project", "sdk"):
+                continue
+            include = _attributes(tag.group(2)).get("include")
+            if include is None:
+                continue
+            for value in _paths(include):
+                value = _THIS_DIRECTORY.sub(lambda _m: str(declaring.parent).replace("\\", "/") + "/", value)
+                for base in bases:
+                    resolved = _PROJECT_DIRECTORY.sub(lambda _m: str(base), value)
+                    if any(c in resolved for c in "$@%"):
+                        return None
+                    patterns.append(_msbuild_glob(resolved, base))
+    imported = frozenset(str(p) for p in texts)
+
+    def reachable(path: str) -> bool:
+        if path.lower().endswith(_DOTNET_KINDS) or path in imported:
+            return True
+        if any(parent in project_dirs for parent in Path(path).parents):
+            return True
+        unix = path.replace("\\", "/")
+        return any(p.fullmatch(unix) for p in patterns)
+
+    return reachable
+
+
+def _msbuild_glob(value: str, base: Path) -> re.Pattern[str]:
+    """An MSBuild ``Include`` path (``**``, ``*``, ``?``; ``\\`` or ``/``)
+    resolved against ``base``, as a pattern over absolute paths; matched
+    ignoring case, as MSBuild on Windows matches."""
+    value = value.replace("\\", "/")
+    absolute = value if value.startswith("/") else f"{str(base).rstrip('/')}/{value}"
+    parts = absolute.split("/")
+    literal: list[str] = []
+    rest: list[str] = []
+    for i, part in enumerate(parts):
+        if any(c in part for c in "*?"):
+            rest = parts[i:]
+            break
+        literal.append(part)
+    prefix = os.path.normpath("/".join(literal) or "/")
+    out = re.escape(prefix.rstrip("/"))
+    for part in rest:
+        if part == "**":
+            out += "(?:/.*)?"
+            continue
+        out += "/" + "".join("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in part)
+    return re.compile(out, re.IGNORECASE)
 
 
 #: Lookups that take the name of a member that may be a field. A static
@@ -2444,6 +3041,9 @@ class _FieldRoute:
     private: bool = True
     #: Whether it compares a name ignoring case (an expression tree's).
     ignore_case: bool = False
+    #: Whether it can return instance members only (:func:`_instance_only`),
+    #: so never a static field.
+    instance_only: bool = False
 
 
 #: repo_dir -> :func:`_field_routes`.
@@ -2826,7 +3426,10 @@ def _field_routes(repo_dir: str) -> tuple[_FieldRoute, ...]:
                     judged = _route_arguments(call, repo_dir)
                     loose, constants = judged if judged is not None else (True, [])
                     loose = loose or any("*" in c for c in constants)
-                    found.append(_FieldRoute(f_resolved, bounds, loose, tuple(constants), frozenset(_FED_BY), private, tree))
+                    found.append(_FieldRoute(
+                        f_resolved, bounds, loose, tuple(constants), frozenset(_FED_BY), private, tree,
+                        _instance_only(word, call, frozenset(declared), _shadowed_enums(repo_dir)),
+                    ))
             finally:
                 _TABLE_FILE = None
                 _FED_BY.clear()
@@ -2834,24 +3437,122 @@ def _field_routes(repo_dir: str) -> tuple[_FieldRoute, ...]:
     return _FIELD_ROUTES[repo_dir]
 
 
-def _field_reachable(repo_dir: str, field: tuple[str | None, str, str]) -> bool:
+def _field_reachable(repo_dir: str, field: tuple[str | None, str, str], static: bool = False) -> bool:
     """Whether some route of the checkout (:func:`_field_routes`) may reach
     the private field ``(path, type, name)``: one not bounded away from the
     type (:func:`_bounded_from`) that takes a loose name, a name read from
-    another field, or a constant spelling the field's name."""
+    another field not itself proven to hold constants
+    (:func:`_proven_field_constants`, whose constants then count as the
+    route's), or a constant spelling the field's name. For a ``static``
+    field, a route that can return instance members only does not count."""
     path, owner, name = field
     word = re.compile(rf"(?<![\w@]){re.escape(name)}(?![\w])")
     folded = re.compile(word.pattern, re.IGNORECASE)
     for route in _field_routes(repo_dir):
-        if not route.private:
+        if not route.private or (static and route.instance_only):
             continue
         if route.bounds is not None and all(_bounded_from(b, owner, repo_dir) for b in route.bounds):
             continue
-        if route.loose or route.fed_by - {(path, owner, name)}:
+        if route.loose:
             return True
-        if any((folded if route.ignore_case else word).search(c) for c in route.constants):
+        constants = list(route.constants)
+        for fed in route.fed_by - {(path, owner, name)}:
+            proven = _proven_field_constants(repo_dir, fed)
+            if proven is None:
+                return True
+            constants += proven
+        if any((folded if route.ignore_case else word).search(c) for c in constants):
             return True
     return False
+
+
+#: Fields :func:`_proven_field_constants` is proving, against a cycle.
+_PROVING: set[tuple[str, str, str]] = set()
+
+
+def _proven_field_constants(repo_dir: str, field: tuple[str, str, str]) -> list[str] | None:
+    """The decoded constants of the private field ``(path, type, name)``
+    that feeds a route, when :func:`_read_only_field` proves it (with every
+    check it makes against the checkout) and it holds an array of constants
+    (:func:`_constant_elements`); None otherwise, or while it is being
+    proven already."""
+    global _ROUTE_FILE
+    from flag_cleanup import wrapper_csharp as wc
+
+    if field in _PROVING:
+        return None
+    path, owner, name = field
+    text = wc._read(path)
+    if text is None:
+        return None
+    root = wc.parse(text)
+    declared = [
+        n
+        for n in cross_file_keys.walk(root)
+        if n.type == "identifier"
+        and _ident(n) == name
+        and n.parent is not None
+        and n.parent.type == "variable_declarator"
+        and xcs._field(n.parent, n) == "name"
+        and n.parent.parent is not None
+        and n.parent.parent.parent is not None
+        and n.parent.parent.parent.type == "field_declaration"
+        and any(
+            a.type in _FIELD_OWNERS and (o := a.child_by_field_name("name")) is not None and _ident(o) == owner
+            for a in xcs._ancestors(n)
+        )
+    ]
+    if len(declared) != 1:
+        return None
+    saved, _ROUTE_FILE = _ROUTE_FILE, path
+    _PROVING.add(field)
+    try:
+        initializer = _read_only_field(declared[0], repo_dir)
+        elements = _constant_elements(initializer, True, repo_dir) if initializer is not None else None
+    finally:
+        _PROVING.discard(field)
+        _ROUTE_FILE = saved
+    if elements is None:
+        return None
+    return [_decoded(xcs._text(e)) for e in elements]
+
+
+def _instance_only(word: str, call: Node | None, declared: frozenset[str], shadowed: frozenset[str]) -> bool:
+    """Whether a ``GetField``/``GetMember``/``GetFields``/``GetMembers``
+    lookup can return instance members only: no method of the checkout
+    takes its name, and its one ``BindingFlags`` argument is written as
+    framework flags (:func:`_selects`, no number) none of which is
+    ``Static``. Flags held anywhere else, or none at all, may be static."""
+    if word not in _PUBLIC_BY_DEFAULT or word in declared or call is None:
+        return False
+    arguments = call.child_by_field_name("arguments")
+    if arguments is None:
+        return False
+    flags = [
+        a.named_children[-1]
+        for a in arguments.named_children
+        if a.type == "argument" and a.named_children and "BindingFlags" in _decoded(xcs._text(a.named_children[-1]))
+    ]
+    if len(flags) != 1:
+        return False
+    # Every leaf of `a | b | (c)` must be written as a framework flag: a
+    # local, a field, a constant or a cast may hold `Static`.
+    leaves: list[Node] = []
+    pending = [flags[0]]
+    while pending:
+        node = pending.pop()
+        if node.type == "parenthesized_expression" and len(node.named_children) == 1:
+            pending.append(node.named_children[0])
+        elif node.type == "binary_expression" and _operator(node) == "|":
+            pending.extend(node.named_children)
+        else:
+            leaves.append(node)
+    members = [_decoded(xcs._text(n)).replace(" ", "") for n in leaves]
+    return (
+        bool(leaves)
+        and all(n.type == "member_access_expression" for n in leaves)
+        and all(_plain_flag(m, shadowed) and m.rsplit(".", 1)[-1] != "Static" for m in members)
+    )
 
 
 def _own_method(node: Node, word: str) -> bool:
@@ -3113,7 +3814,9 @@ def _receiver_types(access: Node | None, repo_dir: str | None) -> frozenset[str]
     def variables(left: Node) -> list[Node]:
         if left.type == "identifier":
             return [left]
-        return [n for n in left.named_children if n.type == "identifier"] if left.type == "tuple_pattern" else []
+        if left.type != "tuple_pattern":
+            return []
+        return [n for c in left.named_children for n in ([c] if c.type == "identifier" else variables(c))]
 
     found = _binding_loop(receiver, variables)
     method = found[0] if found is not None else None
@@ -3122,13 +3825,34 @@ def _receiver_types(access: Node | None, repo_dir: str | None) -> frozenset[str]
     if found is None or method is None:
         return None
     loop, site = found
-    names = variables(loop.child_by_field_name("left"))
-    if len(names) not in (1, 2):
+    left = loop.child_by_field_name("left")
+    top = [left] if left.type == "identifier" else list(left.named_children)
+    inner: tuple[int, int] | None = None
+    if any(n.id == site.id for n in top):
+        position = next(i for i, n in enumerate(top) if n.id == site.id)
+    elif (
+        # `(k, (a, b))`: a Dictionary's key, and its value's tuple deconstructed.
+        len(top) == 2
+        and top[1].type == "tuple_pattern"
+        and all(n.type == "identifier" for n in top[1].named_children)
+        and any(n.id == site.id for n in top[1].named_children)
+    ):
+        position = 1
+        nested = list(top[1].named_children)
+        inner = (next(i for i, n in enumerate(nested) if n.id == site.id), len(nested))
+    else:
+        return None
+    if len(top) not in (1, 2) or any(n.type not in ("identifier", "tuple_pattern") for n in top):
         return None
     collection = loop.child_by_field_name("right")
     if collection is not None and collection.type == "identifier":
-        collection = _read_only_local(collection, method)
-    return _typeof_elements(collection, len(names), names.index(site), repo_dir)
+        held = collection
+        collection = _read_only_local(held, method)
+        if collection is None:
+            # A private field only its class iterates; a Dictionary's
+            # `Keys`, `Values` and `Count` are its own read-only views.
+            collection = _read_only_field(held, repo_dir, _DICTIONARY_READS if len(top) == 2 else _ARRAY_READS)
+    return _typeof_elements(collection, len(top), position, repo_dir, inner)
 
 
 def _plain_arguments(call: Node | None) -> list[Node] | None:
@@ -3464,11 +4188,16 @@ def _read_only_local(name: Node, method: Node, members: frozenset[str] = _READ_O
     return values[0] if len(values) == 1 else None
 
 
-def _typeof_elements(collection: Node | None, arity: int, position: int, repo_dir: str | None) -> frozenset[str] | None:
+def _typeof_elements(
+    collection: Node | None, arity: int, position: int, repo_dir: str | None, inner: tuple[int, int] | None = None
+) -> frozenset[str] | None:
     """The types of a collection built only of ``typeof`` expressions, read by a
     ``foreach`` of ``arity`` variables at ``position``: an array's elements
     (one variable), or a ``Dictionary``'s values (deconstructed, the second
-    of two)."""
+    of two). With ``inner`` (``(index, arity)``), each value is a tuple
+    literal of that many elements deconstructed in turn, and the element at
+    ``index`` is the one read. A target-typed ``new() { … }`` is the
+    ``Dictionary`` its local or field declares."""
     if collection is None:
         return None
     initializer = collection.child_by_field_name("initializer") or next(
@@ -3480,8 +4209,17 @@ def _typeof_elements(collection: Node | None, arity: int, position: int, repo_di
         if arity != 1:
             return None
         elements = list(initializer.named_children)
-    elif collection.type == "object_creation_expression":
-        created = collection.child_by_field_name("type")
+    elif collection.type in ("object_creation_expression", "implicit_object_creation_expression"):
+        if collection.type == "object_creation_expression":
+            created = collection.child_by_field_name("type")
+        else:
+            declarator = collection.parent
+            declaration = declarator.parent if declarator is not None and declarator.type == "variable_declarator" else None
+            created = (
+                declaration.child_by_field_name("type")
+                if declaration is not None and declaration.type == "variable_declaration"
+                else None
+            )
         generic = created.child_by_field_name("name") if created is not None and created.type == "qualified_name" else created
         arguments = next((c for c in generic.named_children if c.type == "type_argument_list"), None) if generic else None
         if (
@@ -3508,6 +4246,10 @@ def _typeof_elements(collection: Node | None, arity: int, position: int, repo_di
                 return None
     else:
         return None
+    if inner is not None:
+        if collection.type in ("implicit_array_creation_expression", "array_creation_expression"):
+            return None
+        elements = [_tuple_value(e, inner[1], inner[0]) if e is not None else None for e in elements]
     types = [_typeof_type(e) for e in elements]
     if not types or None in types:
         return None
@@ -3942,6 +4684,8 @@ def reset_cache() -> None:
     _ROUTES.clear()
     _ATTRIBUTE_ROUTES.clear()
     _ROUTED.clear()
+    _REACHABLE.clear()
+    _UNLISTED.clear()
     _NAMEOF.clear()
     _VAR.clear()
     _FIELD_ROUTES.clear()
@@ -4367,6 +5111,27 @@ def _reaches_projects(repo_dir: str, path: str, targets: frozenset[Path]) -> boo
 
 
 _THIS = re.compile(r"(?<![\w@])(?:this|base)\b")
+
+
+def _spells_this(member: Node) -> bool:
+    """Whether ``member`` holds a ``this`` or ``base`` token outside its
+    comments and strings: a receiver, an indexer's or extension method's
+    ``this``, a constructor initializer. A comment or string is one leaf,
+    so its words are never a token of their own; a leaf spelling exactly
+    ``this`` or ``base`` counts whatever it is."""
+    from flag_cleanup import wrapper_csharp as wc
+
+    if _THIS.search(wc._text(member)) is None:
+        return False
+    stack = [member]
+    while stack:
+        node = stack.pop()
+        if node.child_count == 0:
+            if node.type not in ("comment", "string_content") and wc._text(node) in ("this", "base"):
+                return True
+            continue
+        stack.extend(node.children)
+    return False
 #: Declarations whose body is judged on its own by :func:`free_members`.
 _JUDGED_MEMBERS = frozenset(
     {
@@ -4426,7 +5191,7 @@ def free_members(source: str, root: Node, family: Family, repo_dir: str) -> list
     if family.opaque or family.dynamic_anywhere or root.has_error or _has_directive(source):
         return []
     reaching = family.tainting if family.reaching is None else family.reaching
-    family_types = {n.removeprefix("@") for n in family.simple_names}
+    family_types = {n.removeprefix("@") for n in family.simple_names - _hidden(family, root)}
     # A static member's bare name inside its owner is among ``leading``: the
     # owner is declared here, its header spelling a collected name.
     known = family_types | set(reaching) | set(_returning_outside(family, source))
@@ -4466,7 +5231,7 @@ def free_members(source: str, root: Node, family: Family, repo_dir: str) -> list
             # enclosing type is reached unspelled only as `this`/`base` (its
             # indexer, a pattern method, a conversion); its members by name,
             # which `names` holds.
-            this = _THIS.search(text) is not None
+            this = _spells_this(member)
             holder = _enclosing_type(member)
             tainted = False
             while holder is not None:
@@ -4502,15 +5267,19 @@ def family_free(source: str, root: Node, family: Family) -> bool:
     """Whether nothing in the file can introduce a value of a family type.
 
     Judged on the raw text, comments and strings included, which can only
-    over-taint; ``root`` is the caller's parse of ``source``, unused here. A
+    over-taint; ``root`` is the caller's parse of ``source``, read only for
+    the types it declares, which decide whether a local family name
+    (:attr:`Family.local_names`) can mean a family type here. A
     file-based app is never family-free: a ``#:package`` may bring in
     anything. A read inside a type inheriting a library class's members is
     judged all the same (:func:`exposed_spans`).
     """
-    del root
     if family.opaque or _DYNAMIC.search(source) or _has_directive(source):
         return False
     reaching = family.tainting if family.reaching is None else family.reaching
-    if _spells(source, family.simple_names | reaching | _returning_outside(family, source)):
+    names = family.simple_names | reaching | _returning_outside(family, source)
+    if family.local_names and _spells(source, family.local_names):
+        names -= _hidden(family, root)
+    if _spells(source, names):
         return False
     return not (family.guest_named and _PARTIAL.search(source))

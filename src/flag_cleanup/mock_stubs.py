@@ -76,13 +76,14 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from tree_sitter import Node
 
-from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, jvm_matchers, key_const, kotlin_sentinel, syntax, ts_syntax, ts_tests, unused
+from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, jvm_matchers, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
 from flag_cleanup.key_const import (
     _CSHARP_FLAG_READ_CALLEES,
     _DART_FLAG_READ_CALLEES,
@@ -110,6 +111,11 @@ EMPTIED_SUITE = "emptied suite"
 #: A Go test deleted because it pinned the removed value with a test setter
 #: (:mod:`flag_cleanup.go_setters`); carries the test's name.
 SETTER_TEST = "setter test"
+#: A C# test deleted because a loose double of the read answered it the
+#: removed ``false`` by default (:mod:`flag_cleanup.cs_loose_defaults`).
+DEFAULT_TEST = "default test"
+#: One that relied on that default too, left for the customer's CI to judge.
+DEFAULT_TEST_KEPT = "default test kept"
 #: A Go table row deleted because its title names the flag in the removed
 #: state and the guard left the flag unset (:mod:`flag_cleanup.go_defaults`);
 #: carries ``Test/title``.
@@ -149,6 +155,10 @@ COUNT_WORD = "counts gates"
 #: A kept C# test whose name held the removed gate's kept state as a part of
 #: its own (``…_GateOn_…``), renamed without it; carries ``old\nnew``.
 RENAMED_METHOD = "renamed test method"
+#: A kept C# test whose name spoke of several gates (``EitherGateOff``),
+#: renamed for the one gate fake it still sets (``PlanGateOff``); carries
+#: ``old\nnew`` like :data:`RENAMED_METHOD`.
+RENAMED_FOR_GATE = "test renamed for the gate left"
 #: A kept C# test whose name still states the removed gate's state and was
 #: not renamed; carries the test's name and why.
 GATE_NAMED = "named for the gate"
@@ -171,8 +181,27 @@ _CHAIN = r"(?:[\w$!?]+(?:\(\s*\))?\s*\.\s*)+"
 #: A bare mock expression, as handed to ``verify(...)`` or ``when(...)``.
 _MOCK = r"[\w$.!?]+"
 _BOOL = r"(?P<value>true|false)"
+#: Explicit type arguments on a Mockito entry point, which a call may need to
+#: pick a generic overload: Java writes them after the qualifier
+#: (``Mockito.<Boolean>when(…)``), Kotlin after the name
+#: (``Mockito.`when`<Boolean>(…)``, ``whenever<Boolean>(…)``). Nested once:
+#: ``<Map<String, Boolean>>``. They choose a type, never which call is stubbed.
+_TYPE_ARGUMENTS = r"<[^<>()]*(?:<[^<>()]*>[^<>()]*)*>"
+_JAVA_TYPE_ARGUMENTS = rf"(?:{_TYPE_ARGUMENTS}\s*)?"
+_KOTLIN_TYPE_ARGUMENTS = rf"(?:\s*{_TYPE_ARGUMENTS})?"
 #: mockito-kotlin's stub openers, which its infix `doReturn` follows.
-_KOTLIN_WHEN = r"(?:whenever|`when`)"
+_KOTLIN_WHEN = rf"(?:whenever|`when`){_KOTLIN_TYPE_ARGUMENTS}"
+#: ``lenient()`` before a stub: the same stub, exempt from strict stubs.
+_LENIENT = r"(?:(?:Mockito\s*\.\s*)?lenient\s*\(\s*\)\s*\.\s*)?"
+#: Mockito's and BDDMockito's stub openers, in either language's spelling.
+_MOCKITO_WHEN = (
+    rf"{_LENIENT}(?:(?:Mockito|BDDMockito)\s*\.\s*{_JAVA_TYPE_ARGUMENTS})?(?:when|`when`|whenever|given){_KOTLIN_TYPE_ARGUMENTS}"
+)
+#: ``doReturn(v).when(mock)``'s ``when``, and ``verify(mock)``: Kotlin must
+#: backtick ``when``, its own keyword, and mockito-kotlin also spells it
+#: ``whenever``.
+_MOCKITO_DO_WHEN = rf"{_JAVA_TYPE_ARGUMENTS}(?:when|`when`|whenever){_KOTLIN_TYPE_ARGUMENTS}"
+_MOCKITO_VERIFY = rf"(?:Mockito\s*\.\s*{_JAVA_TYPE_ARGUMENTS})?verify{_KOTLIN_TYPE_ARGUMENTS}"
 #: A C# wrapper stub's value: a literal, or a name a helper's parameter may
 #: hold (:mod:`flag_cleanup.cs_param_pins`).
 _VALUE = r"(?:(?P<value>true|false)|(?P<param>[A-Za-z_]\w*))"
@@ -195,7 +224,7 @@ def _cs_returns(methods: str, value: str) -> str:
 _DSL = re.compile(
     r"\b(?:when|`when`|whenever|given|every|coEvery|verify|coVerify|verifyNever|"
     r"Verify|VerifyGet|Setup|SetupGet|EXPECT|doReturn|Returns|ReturnsAsync|ReturnsForAnyArgs|"
-    r"Received|DidNotReceive|thenReturn|thenResolve|willReturn|withArgs)\b"
+    r"Received|DidNotReceive|thenReturn|thenResolve|willReturn|withArgs|CallTo)\b"
 )
 
 
@@ -438,6 +467,34 @@ def _csharp_test(node: Node, data: bytes) -> str | None:
     return _marked_test(markers, node, data)
 
 
+def _enclosing_parameterised_test(statement: Node, data: bytes) -> tuple[Node | None, str | None]:
+    """The C# test method around ``statement`` that a parameterised marker (``[Theory]``,
+    ``[TestCase]``, a data attribute) makes a test, or ``(None, None)``."""
+    ancestor = statement.parent
+    while ancestor is not None:
+        if ancestor.type == "method_declaration":
+            markers = {
+                _simple_name(_text(attribute, data))
+                for attribute_list in ancestor.children
+                if attribute_list.type == "attribute_list"
+                for attribute in attribute_list.named_children
+                if attribute.type == "attribute"
+            }
+            name = ancestor.child_by_field_name("name")
+            if markers & (_TEST_MARKERS | _PARAMETERISED_MARKERS) and name is not None:
+                return ancestor, _text(name, data)
+            return None, None
+        ancestor = ancestor.parent
+    return None, None
+
+
+def _direct_statement(statement: Node, test: Node) -> bool:
+    """Whether ``statement`` is a statement of the C# test method ``test``'s
+    own body, not one under a condition, a loop, a lambda or a nested block."""
+    body = test.child_by_field_name("body")
+    return body is not None and statement.parent is not None and statement.parent.id == body.id
+
+
 def _go_test(node: Node, data: bytes) -> str | None:
     """``func TestX(t *testing.T)``, or one ``t.Run("name", func(…) {…})`` subtest."""
     if node.type == "function_declaration":
@@ -625,16 +682,15 @@ def _php_test(node: Node, data: bytes) -> str | None:
 
 def _mockito_patterns(read_call: str, read: str, key: str) -> list[tuple[str, str]]:
     """Mockito and BDDMockito, and the Kotlin and Dart ports of them."""
-    when = r"(?:(?:Mockito|BDDMockito)\s*\.\s*)?(?:when|`when`|whenever|given)"
     times = rf"(?:\s*,\s*(?:Mockito\s*\.\s*)?\w+\s*\({_BALANCED}\))?"
     return [
-        (STUB, rf"(?<![\w$.]){when}\s*\(\s*{read_call}\s*\)\s*\.\s*(?:thenReturn|willReturn)\(\s*{_BOOL}\s*\)"),
+        (STUB, rf"(?<![\w$.]){_MOCKITO_WHEN}\s*\(\s*{read_call}\s*\)\s*\.\s*(?:thenReturn|willReturn)\(\s*{_BOOL}\s*\)"),
         (
             STUB,
-            rf"(?<![\w$.])(?:Mockito\s*\.\s*)?doReturn\s*\(\s*{_BOOL}\s*\)\s*\.\s*when\s*\(\s*{_MOCK}\s*\)"
+            rf"(?<![\w$.]){_LENIENT}(?:Mockito\s*\.\s*)?doReturn\s*\(\s*{_BOOL}\s*\)\s*\.\s*{_MOCKITO_DO_WHEN}\s*\(\s*{_MOCK}\s*\)"
             rf"\s*\.\s*(?:{read})\(\s*{key}{_TAIL}",
         ),
-        (VERIFICATION, rf"(?<![\w$.])(?:Mockito\s*\.\s*)?verify\s*\(\s*{_MOCK}{times}\s*\)\s*\.\s*(?:{read})\(\s*{key}{_TAIL}"),
+        (VERIFICATION, rf"(?<![\w$.]){_MOCKITO_VERIFY}\s*\(\s*{_MOCK}{times}\s*\)\s*\.\s*(?:{read})\(\s*{key}{_TAIL}"),
     ]
 
 
@@ -845,18 +901,17 @@ def _wrapper_patterns(language: str, names: str, receivers: str) -> list[tuple[s
         return _csharp_wrapper_patterns(names, receivers)
     receiver = rf"(?:this\s*\.\s*)?(?:{receivers})"
     read_call = rf"{receiver}\s*\.\s*(?:{names})\(\s*{_BALANCED}\)"
-    when = r"(?:(?:Mockito|BDDMockito)\s*\.\s*)?(?:when|`when`|whenever|given)"
     times = rf"(?:\s*,\s*(?:Mockito\s*\.\s*)?\w+\s*\({_BALANCED}\))?"
     patterns = [
-        (STUB, rf"(?<![\w$.]){when}\s*\(\s*{read_call}\s*\)\s*\.\s*(?:thenReturn|willReturn)\(\s*{_BOOL}\s*\)"),
+        (STUB, rf"(?<![\w$.]){_MOCKITO_WHEN}\s*\(\s*{read_call}\s*\)\s*\.\s*(?:thenReturn|willReturn)\(\s*{_BOOL}\s*\)"),
         (
             STUB,
-            rf"(?<![\w$.])(?:Mockito\s*\.\s*)?doReturn\s*\(\s*{_BOOL}\s*\)\s*\.\s*when\s*\(\s*{receiver}\s*\)"
+            rf"(?<![\w$.]){_LENIENT}(?:Mockito\s*\.\s*)?doReturn\s*\(\s*{_BOOL}\s*\)\s*\.\s*{_MOCKITO_DO_WHEN}\s*\(\s*{receiver}\s*\)"
             rf"\s*\.\s*(?:{names})\(\s*{_BALANCED}\)",
         ),
         (
             VERIFICATION,
-            rf"(?<![\w$.])(?:Mockito\s*\.\s*)?verify\s*\(\s*{receiver}{times}\s*\)\s*\.\s*(?:{names})\(\s*{_BALANCED}\)",
+            rf"(?<![\w$.]){_MOCKITO_VERIFY}\s*\(\s*{receiver}{times}\s*\)\s*\.\s*(?:{names})\(\s*{_BALANCED}\)",
         ),
     ]
     if language == "kt":
@@ -961,11 +1016,16 @@ def _kotlin_patterns(read: str, key: str, scope_key: str | None = None) -> list[
     ``verify { }``, where a bare ``eq`` is the scope's member."""
     read_call = rf"{_CHAIN}(?:{read})\(\s*{key}{_TAIL}"
     scoped = rf"{_CHAIN}(?:{read})\(\s*{scope_key or key}{_TAIL}"
+    on_call = rf"(?:it\s*\.\s*)?(?:{read})\(\s*{key}{_TAIL}"
     return [
         *_mockito_patterns(read_call, read, key),
         (STUB, rf"(?:co)?every\s*\{{\s*{scoped}\s*\}}\s*returns\s+{_BOOL}"),
         (STUB, rf"{_KOTLIN_WHEN}\(\s*{read_call}\s*\)\s+doReturn\s+{_BOOL}"),
         (VERIFICATION, rf"(?:co)?verify\s*(?:\({_BALANCED}\))?\s*\{{\s*{scoped}\s*\}}"),
+        # mockito-kotlin inside `mock { }` / `stub { }`: the read is called on the
+        # mock the lambda receives (bare, or through `it`).
+        (STUB, rf"on\s*\{{\s*{on_call}\s*\}}\s*doReturn\s+{_BOOL}"),
+        (STUB, rf"on\s*\{{\s*{on_call}\s*\}}\s*\.\s*(?:thenReturn|doReturn)\(\s*{_BOOL}\s*\)"),
     ]
 
 
@@ -1935,6 +1995,9 @@ def _go_patterns(read: str, key: str) -> list[tuple[str, str]]:
 #: A C# receiver chain, which may hold a generic call:
 #: ``sutProvider.GetDependency<IFeatures>().``.
 _CSHARP_CHAIN = r"(?:[\w$!?]+(?:<[\w.,\s<>\[\]?]*>)?(?:\(\s*\))?\s*\.\s*)+"
+#: FakeItEasy's ``A.CallTo(() => fake.`` up to the read: the specification is
+#: an expression tree over a captured fake.
+_FAKEITEASY_CALL = r"\bA\s*\.\s*CallTo\(\s*\(\s*\)\s*=>\s*(?:this\s*\.\s*)?[\w]+\s*\.\s*"
 
 
 def _csharp_patterns(read: str, key: str) -> list[tuple[str, str]]:
@@ -1945,19 +2008,131 @@ def _csharp_patterns(read: str, key: str) -> list[tuple[str, str]]:
         rf"(?P<receiver>\w+)\s*\.\s*(?:{read})\(\s*{key}{_TAIL}"
     )
     return [
-        (STUB, rf"{_MOCK}\s*\.\s*Setup\(\s*{lam}\s*\)\s*\.\s*" + _cs_returns("Returns(?:Async)?", _BOOL)),
+        # `.Verifiable()` marks the setup for a later `Verify()`: it goes with the
+        # setup, the call it expects being the read the fold removes. The value
+        # may be a helper's `bool` parameter, which each call of the helper
+        # decides (:mod:`flag_cleanup.cs_param_pins`).
+        (
+            STUB,
+            rf"{_MOCK}\s*\.\s*Setup\(\s*{lam}\s*\)\s*\.\s*" + _cs_returns("Returns(?:Async)?", _VALUE)
+            + rf"(?:\s*\.\s*Verifiable\(\s*{_BALANCED}\))?",
+        ),
         (VERIFICATION, rf"{_MOCK}\s*\.\s*Verify\(\s*{lam}\s*(?:,{_BALANCED})?\)"),
         # NSubstitute, which takes the real call.
         (
             STUB,
-            rf"{_CSHARP_CHAIN}(?:{read})\(\s*{key}{_TAIL}\s*\.\s*" + _cs_returns("Returns(?:ForAnyArgs)?", _BOOL),
+            rf"{_CSHARP_CHAIN}(?:{read})\(\s*{key}{_TAIL}\s*\.\s*" + _cs_returns("Returns(?:ForAnyArgs)?", _VALUE),
         ),
         (
             VERIFICATION,
             rf"(?:_\s*=\s*)?{_CSHARP_CHAIN}(?:Received\(\s*\d*\s*\)|DidNotReceive\(\s*\))\s*\.\s*"
             rf"(?:{read})\(\s*{key}{_TAIL}",
         ),
+        # FakeItEasy, whose call specification captures the fake: no lambda
+        # parameter to anchor on, so it is keyed on `A.CallTo` by name.
+        (STUB, rf"{_FAKEITEASY_CALL}(?:{read})\(\s*{key}{_TAIL}\s*\)\s*\.\s*" + _cs_returns("Returns", _BOOL)),
+        (
+            VERIFICATION,
+            rf"{_FAKEITEASY_CALL}(?:{read})\(\s*{key}{_TAIL}\s*\)\s*\.\s*"
+            rf"(?:MustHaveHappened\w*|MustNotHaveHappened)\(\s*{_BALANCED}\)",
+        ),
     ]
+
+
+def cs_matched_key(key: str) -> str:
+    """``key`` (a regex of the key's spellings) widened to the argument
+    matchers that accept only it: Moq ``It.Is<string>(k => k == K)``,
+    NSubstitute ``Arg.Is(K)`` / ``Arg.Is<string>(k => k == K)``, FakeItEasy
+    ``A<string>.That.IsEqualTo(K)`` / ``.Matches(k => k == K)``. Each names
+    the key as surely as the key itself does."""
+    def lam(group: str) -> str:
+        return (
+            rf"\(\s*(?P<{group}>\w+)\s*=>\s*(?:(?P={group})\s*==\s*(?:{key})|(?:{key})\s*==\s*(?P={group}))\s*\)"
+        )
+
+    string = r"(?:<\s*string\s*>)?"
+    return (
+        rf"(?:{key}"
+        rf"|It\s*\.\s*Is{string}\s*{lam('cs_moq')}"
+        rf"|Arg\s*\.\s*(?:Compat\s*\.\s*)?Is{string}\s*(?:{lam('cs_nsub')}|\(\s*(?:{key})\s*\))"
+        rf"|A\s*<\s*string\s*>\s*\.\s*That\s*\.\s*(?:IsEqualTo\s*\(\s*(?:{key})\s*\)|Matches\s*{lam('cs_fie')}))"
+    )
+
+
+#: An argument matcher of a mocking library, where a stub names its key.
+_CS_MATCHER = r"(?:It\s*\.|Arg\s*\.|A\s*<)"
+
+
+def _checkout_key_names(repo_dir: str, flag_key: str) -> frozenset[str]:
+    """The names of every string constant of the checkout whose value is
+    ``flag_key``, owners unchecked: what a matcher may spell the key by."""
+    from flag_cleanup import source_index
+
+    memo = source_index.run_memo("mock_stubs.checkout_key_names")
+    key = (source_index.checkout_root(repo_dir), flag_key)
+    if memo is not None and key in memo:
+        return memo[key]
+    names: set[str] = set()
+    needle = f'"{flag_key}"'
+    for file in source_index.files(repo_dir, (".cs",), with_ignored=True):
+        try:
+            text = Path(file.path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if needle not in text:
+            continue
+        root = _PROFILES["csharp"].parse(text, "csharp")
+        names.update(k.name for k in key_const.key_consts(root, text.encode("utf-8"), "csharp", flag_key))
+    result = frozenset(names)
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
+def csharp_specifications_left(
+    source: str,
+    flag_key: str,
+    accessors: tuple[str, ...],
+    key_texts: frozenset[str] = frozenset(),
+    names: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Where ``source`` still describes the flag read to a mocking library in a
+    shape the removal cannot fold safely, as ``line N: <what>`` strings. One
+    this pass did not resolve refuses the flag.
+
+    * ``A.CallTo(() => fake.IsEnabled(key))`` is an expression tree over a
+      captured fake, so the seed rules' lambda-parameter guard does not see it,
+      and folding it writes ``A.CallTo(() => true)``: it compiles, and the test
+      fails when it runs.
+    * A stub whose key sits inside an argument matcher (``It.Is<string>(k =>
+      k == Keys.X)``) is no read the fold reaches, and left, its test runs the
+      branch the removal deletes. ``names`` are the checkout's constants of
+      the key (:func:`_checkout_key_names`), matched with any owner."""
+    if "CallTo" not in source and not re.search(rf"\b{_CS_MATCHER}", source):
+        return []
+    reads = _reads("csharp", accessors, source)
+    data = source.encode("utf-8")
+    root = _PROFILES["csharp"].parse(source, "csharp")
+    consts = [k.name for k in key_const.key_consts(root, data, "csharp", flag_key)]
+    key = _key(flag_key, [*consts, *key_texts])
+    found: list[str] = []
+    if "CallTo" in source:
+        pattern = re.compile(
+            rf"\bCallTo\s*\(\s*\(\s*\)\s*=>\s*{_MOCK}\s*\.\s*(?:{reads})\s*\(\s*(?:{cs_matched_key(key)})"
+        )
+        found += [
+            f"line {source.count(chr(10), 0, match.start()) + 1}: a FakeItEasy call specification of the read"
+            for match in pattern.finditer(source)
+        ]
+    spelled = key + (rf"|(?<![\w.])(?:[A-Za-z_]\w*\s*\.\s*)*(?:{'|'.join(re.escape(n) for n in sorted(names))})(?!\w)" if names else "")
+    matcher = re.compile(
+        rf"\b(?:{reads})\s*\(\s*{_CS_MATCHER}(?:[^;]*?)(?:{spelled})"
+    )
+    for match in matcher.finditer(source):
+        line = f"line {source.count(chr(10), 0, match.start()) + 1}: an argument matcher of the read names the key"
+        if line not in found and not any(f.split(":")[0] == line.split(":")[0] for f in found):
+            found.append(line)
+    return found
 
 
 def _same_parameter(match: re.Match[str]) -> bool:
@@ -2449,6 +2624,8 @@ def resolve(
     checkout: tuple[str, str] | None = None,
     key_texts: frozenset[str] = frozenset(),
     removed_default: ts_tests.FlagDefault | None = None,
+    receiver_types: frozenset[str] | None = None,
+    receiver_root: str | None = None,
 ) -> tuple[str, list[Removal]]:
     """``source`` with every decidable test-double line resolved; what went.
 
@@ -2460,6 +2637,10 @@ def resolve(
 
     ``key_texts`` are further spellings of the key in this file: the constants
     of other files the cross-file resolution proved mean it.
+
+    ``receiver_types`` (C#, a configured accessor's stubs): the types a stub of
+    the accessor may be on (:mod:`flag_cleanup.cs_stub_receivers`); a stub on
+    any other receiver, or one this cannot type, is no recognised stub.
 
     Pure: no file is read or written. See the module docstring for the policy.
     """
@@ -2489,7 +2670,9 @@ def resolve(
         # read itself is not stubbed in a form this module reads.
         from flag_cleanup import python_overrides
 
-        return python_overrides.resolve(source, flag_key, treatment, key_texts)
+        return python_overrides.resolve(
+            source, flag_key, treatment, key_texts, *(checkout if checkout else (None, None))
+        )
     if wrapper is not None and language == "python":
         from flag_cleanup import python_patches
 
@@ -2544,6 +2727,8 @@ def resolve(
         jvm = (source, language) if language in ("java", "kt") else None
         all_consts = [*consts, *key_texts]
         key = _key(flag_key, all_consts, jvm)
+        if language == "csharp":
+            key = cs_matched_key(key)
         scope_key = _key(flag_key, all_consts, jvm, mockk_scope=True) if language == "kt" else key
         mention = re.compile(rf"\b(?:{reads})\s*\(\s*{scope_key}")
         if setter_names:
@@ -2589,11 +2774,32 @@ def resolve(
     statements = _statements(root, data, profile, describes)
     if language == "csharp" and wrapper is not None:
         statements += [n for n in _constructor_bodies(root, data) if describes(_text(n, data))]
+    admits = None
+    if language == "csharp" and wrapper is None and receiver_types is not None and accessors:
+        from flag_cleanup import cs_stub_receivers
+
+        own = tuple(a for a in accessors if a not in profile.reads)
+        reads_own = re.compile(r"\.\s*(?:" + "|".join(re.escape(a) for a in own) + r")\s*\(") if own else None
+
+        typed: list[str] = []
+
+        def typed_source() -> str:
+            # The test file, with the files of the test classes it derives from.
+            if not typed:
+                typed.append(cs_stub_receivers.with_bases(source, receiver_root) if receiver_root else source)
+            return typed[0]
+
+        def admits(text: str) -> bool:
+            if reads_own is None or not reads_own.search(text):
+                return True  # an SDK read's double, judged as before
+            kind = cs_stub_receivers.receiver_type(text, own, typed_source())
+            return kind is not None and kind in receiver_types
+
     return _apply(
         source, language, profile, root, data, statements, patterns, treatment,
         wrapper=wrapper, siblings=siblings, fakes=bool(fakes), owners=owners,
         knob_writes=patterns[-1][1] if knob_holders else None, defaults=defaults, checkout=checkout,
-        decided=decided, removed_default=removed_default, flag_key=flag_key,
+        decided=decided, removed_default=removed_default, flag_key=flag_key, admits=admits,
     )
 
 
@@ -2626,6 +2832,150 @@ def _statements(root: Node, data: bytes, profile: _Profile, describes: Callable[
     ]
 
 
+#: JUnit's per-test setup annotations: a stub there holds for every test of its class.
+_JVM_SETUP_MARKERS = frozenset({"BeforeEach", "Before"})
+#: Files outside the sources that can name a test class to run: test
+#: selections, CI jobs, build scripts. Matched by suffix, or by whole name.
+_CONFIG_SUFFIXES = (".ini", ".cfg", ".toml", ".yml", ".yaml", ".sh", ".json", ".mk", ".properties", ".gradle", ".kts", ".xml")
+_CONFIG_NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Justfile", "justfile", "Procfile"})
+_SKIPPED_DIRS = frozenset({".git", "node_modules", ".gradle", "build", "target", ".idea"})
+
+
+def _jvm_markers(node: Node, data: bytes) -> set[str]:
+    """The simple names of a Java or Kotlin declaration's annotations."""
+    modifiers = next((c for c in node.children if c.type == "modifiers"), None)
+    if modifiers is None:
+        return set()
+    return {
+        _simple_name(_text(c, data).lstrip("@").split("(", 1)[0])
+        for c in modifiers.children
+        if c.type in ("marker_annotation", "annotation")
+    }
+
+
+def _nested_class_of_setup(statement: Node, data: bytes) -> Node | None:
+    """The JUnit 5 ``@Nested`` class whose own ``@BeforeEach`` method holds
+    ``statement``, or ``None``."""
+    method = statement.parent
+    while method is not None and method.type not in ("method_declaration", "function_declaration"):
+        if method.type in ("class_declaration", "object_declaration", "lambda_literal", "lambda_expression"):
+            return None
+        method = method.parent
+    if method is None or not _jvm_markers(method, data) & _JVM_SETUP_MARKERS:
+        return None
+    body = method.parent
+    owner = body.parent if body is not None and body.type == "class_body" else None
+    if owner is None or owner.type != "class_declaration" or "Nested" not in _jvm_markers(owner, data):
+        return None
+    enclosing = owner.parent.parent if owner.parent is not None and owner.parent.type == "class_body" else None
+    return owner if enclosing is not None and enclosing.type == "class_declaration" else None
+
+
+def _config_files(repo_dir: str) -> list[Path]:
+    """The checkout's configuration and build files that are not ignored:
+    git's list, or the directory tree when it is not a git checkout."""
+    from flag_cleanup import source_index
+
+    root = Path(source_index.checkout_root(repo_dir))
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True, check=True,
+        ).stdout
+        names = [root / n for n in set(listed.decode("utf-8", "surrogateescape").split("\0")) if n]
+    except (OSError, subprocess.CalledProcessError):
+        names = []
+        for directory, subdirectories, files in os.walk(root):
+            subdirectories[:] = [d for d in subdirectories if d not in _SKIPPED_DIRS]
+            names += [Path(directory) / f for f in files]
+    return sorted(p for p in names if p.suffix in _CONFIG_SUFFIXES or p.name in _CONFIG_NAMES)
+
+
+def _class_named_elsewhere(repo_dir: str, name: str, path: str, span: tuple[int, int]) -> bool:
+    """Whether anything in the checkout names test class ``name`` outside
+    ``span`` of ``path``: a Java or Kotlin file at all (another nested class
+    extending it, a suite listing it), or a configuration or build file (a
+    test selection, a CI job). Every mention counts but another class's
+    declaration of the same simple name (``class X``); one unreadable counts."""
+    from flag_cleanup import source_index
+
+    # Another class DECLARED with the same simple name (a sibling test's own
+    # `@Nested class AboutToStartTests`) names a different class: only the
+    # mentions that are not a declaration count.
+    word = re.compile(rf"(?<![\w$])(?<!\bclass )(?<!\bobject ){re.escape(name)}(?![\w$])")
+    own = str(Path(path).resolve())
+    sources = [Path(f.path) for f in source_index.files(repo_dir, (".java", ".kt", ".kts"), with_ignored=True)]
+    for file in sorted({*sources, *_config_files(repo_dir)}):
+        try:
+            text = file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError):
+            return True
+        if str(file.resolve()) == own:
+            encoded = text.encode("utf-8")
+            text = (encoded[: span[0]] + encoded[span[1] :]).decode("utf-8", "replace")
+        if word.search(text):
+            return True
+    return False
+
+
+def _nested_setups(
+    statements: list[Node],
+    profile: _Profile,
+    data: bytes,
+    patterns: list[tuple[str, re.Pattern[str]]],
+    treatment: bool,
+    checkout: tuple[str, str] | None,
+) -> dict[int, tuple[Node, str]]:
+    """statement id -> ``(class, name)`` for each stub of the REMOVED value in
+    a JUnit 5 ``@Nested`` class's own ``@BeforeEach``, when that class may be
+    judged as one test: it runs every test of the class on the removed value,
+    so the class goes whole, as a Kotlin ``context`` does. Only when nothing
+    else in the checkout names the class (``checkout`` is needed for that) and
+    no test inside it, nor a deeper ``@Nested`` class's setup, stubs the read
+    itself: either may be about the kept value, part of it run on the removed
+    one first, and is left, with the stub, to the refusal."""
+    if checkout is None:
+        return {}
+    found: dict[int, tuple[Node, str]] = {}
+    verdicts: dict[int, bool] = {}
+    for statement in statements:
+        test, _ = _enclosing_test(statement, profile, data)
+        if test is not None:
+            continue
+        owner = _nested_class_of_setup(statement, data)
+        if owner is None:
+            continue
+        kind, value, _ = _recognise(_text(statement, data), patterns)
+        if kind != STUB or value is None or (value == "true") == treatment:
+            continue
+        if owner.id not in verdicts:
+            # Every other statement of the read inside the class but its own
+            # setup's: a test's, or a deeper `@Nested` class's setup (which
+            # may pin the kept value for the tests under it).
+            inside = [
+                s for s in statements
+                if s.id != statement.id and owner.start_byte <= s.start_byte < owner.end_byte
+                and (_nested_class_of_setup(s, data) or owner).id != owner.id
+                or (
+                    s.id != statement.id and owner.start_byte <= s.start_byte < owner.end_byte
+                    and _nested_class_of_setup(s, data) is None
+                    and _enclosing_test(s, profile, data)[0] is not None
+                )
+            ]
+            name = owner.child_by_field_name("name") or next((c for c in owner.children if c.type == "identifier"), None)
+            verdicts[owner.id] = (
+                name is not None
+                and not any(_recognise(_text(s, data), patterns)[0] == STUB for s in inside)
+                and not _class_named_elsewhere(checkout[0], _text(name, data), checkout[1], (owner.start_byte, owner.end_byte))
+            )
+        if verdicts[owner.id]:
+            name = owner.child_by_field_name("name") or next(c for c in owner.children if c.type == "identifier")
+            found[statement.id] = (owner, _text(name, data))
+    return found
+
+
 def _apply(
     source: str,
     language: str,
@@ -2647,6 +2997,7 @@ def _apply(
     decided: Mapping[tuple[int, int], bool] | None = None,
     removed_default: ts_tests.FlagDefault | None = None,
     flag_key: str = "",
+    admits: Callable[[str], bool] | None = None,
 ) -> tuple[str, list[Removal]]:
     """Decide each test or statement from its stubs and delete what goes, with
     the ``extra`` spans another recogniser already decided. ``siblings``,
@@ -2715,15 +3066,26 @@ def _apply(
     #: A fake's knob written with a ``[Theory]``'s own parameter, whose rows
     #: say the value (:func:`cs_param_pins.theory_write`).
     theory_writes: list[tuple[Node, cs_param_pins.TheoryRows]] = []
+    nested = (
+        _nested_setups(statements, profile, data, patterns, treatment, checkout)
+        if language in ("java", "kt") and wrapper is None
+        else {}
+    )
     for statement in statements:
         if statement.id in containers:
             continue
-        test, name = _enclosing_test(statement, profile, data)
+        test, name = nested.get(statement.id) or _enclosing_test(statement, profile, data)
+        if test is None and language == "csharp" and wrapper is None:
+            # A key's double in a `[Theory]`: its patterns take only a literal, which
+            # holds in every row, so the method is decided as one test.
+            test, name = _enclosing_parameterised_test(statement, data)
         unit_id = test.id if test is not None else statement.id
         unit = units.setdefault(unit_id, _Unit(test, name))
         if kept_word is not None and kept_word.search(_text(statement, data)):
             unit.kept = True
         kind, value, groups = _recognise(_text(statement, data), patterns)
+        if kind in (STUB, VERIFICATION) and admits is not None and not admits(_text(statement, data)):
+            kind = None  # on a receiver not proven a double of the accessor
         if decided and (statement.start_byte, statement.end_byte) in decided:
             # A Go test setter proven by :mod:`flag_cleanup.go_setters`.
             kind, value, groups = STUB, "true" if decided[(statement.start_byte, statement.end_byte)] else "false", {}
@@ -2739,9 +3101,14 @@ def _apply(
             # A knob written from a parameter is decided by a theory's rows
             # alone: a helper's knob write is not a stub pin.
             knob = knob_writes is not None and knob_writes.search(_text(statement, data)) is not None
+            # The key's own stub in a private test helper (`Returns(flagEnabled)`)
+            # is pinned like a wrapper's: each call of the helper decides it.
+            key_pin = language == "csharp" and wrapper is None
             pin = (
-                cs_param_pins.find(root, data, statement, groups["param"], forwards=wrapper.forwards)
-                if fakes and not unit.kept and not knob
+                cs_param_pins.find(
+                    root, data, statement, groups["param"], forwards=wrapper.forwards if wrapper is not None else frozenset()
+                )
+                if (fakes or key_pin) and not unit.kept and not knob
                 else None
             )
             theory = (
@@ -2757,6 +3124,10 @@ def _apply(
                 pins.append((statement, pin, unit))
         elif kind == STUB:
             unit.stubs.append((statement, value == "true"))
+            if language == "csharp" and wrapper is None and test is not None and not _direct_statement(statement, test):
+                # `if (on) { stub(true); }` in a test: on the other path the
+                # double answers its default, which this cannot see.
+                unit.unprovable = True
             if knob_writes is not None and knob_writes.search(_text(statement, data)):
                 unit.knob_writes.append(statement)
                 if test is not None and wrapper.flippable_owners and any(
@@ -2873,6 +3244,10 @@ def _apply(
                     calls.append((pin, call, None, theory.method if theory is not None else None))
                     continue
                 test, name = _enclosing_test(call, profile, data)
+                if test is None and language == "csharp" and wrapper is None:
+                    # A literal (or the default) passed from a `[Theory]` holds
+                    # in every row, as a literal stub does.
+                    test, name = _enclosing_parameterised_test(call, data)
                 if test is not None:
                     units.setdefault(test.id, _Unit(test, name))
                     pinned.setdefault(test.id, []).append(value == "true")
@@ -3576,6 +3951,65 @@ def _parse_errors(root: Node) -> int:
     return sexp.count("(ERROR") + sexp.count("(MISSING")
 
 
+#: Mockito's stubber openers: ``doReturn(v).when(mock).read(…)`` and the rest.
+_STUBBER_OPENERS = frozenset({"doReturn", "doThrow", "doAnswer", "doNothing", "doCallRealMethod"})
+_STUBBER_WHENS = {"java": frozenset({"when"}), "kt": frozenset({"`when`", "whenever"})}
+
+
+def _callee_name(call: Node, language: str) -> str | None:
+    """The simple name a Java ``method_invocation`` or Kotlin ``call_expression`` calls."""
+    if language == "java":
+        if call.type != "method_invocation":
+            return None
+        name = call.child_by_field_name("name")
+        return name.text.decode("utf-8", "replace") if name is not None else None
+    if call.type != "call_expression" or not call.named_children:
+        return None
+    callee = call.named_children[0]
+    if callee.type == "navigation_expression" and callee.named_children:
+        callee = callee.named_children[-1]
+    return callee.text.decode("utf-8", "replace") if callee.type == "identifier" else None
+
+
+def stubber_mock(receiver: Node | None, language: str) -> Node | None:
+    """The mock a Mockito stubber hands its read to, or None.
+
+    ``doReturn(true).when(toggles).dialogOn()`` calls ``dialogOn`` on what
+    ``when(toggles)`` returns: the stubber, recording a stub of ``toggles``.
+    This returns the ``toggles`` node (a name, or ``this.name``) when
+    ``receiver`` is such a ``when`` (Kotlin: `` `when` `` or ``whenever``, with
+    or without type arguments) on a ``do…(…)`` opener, so the read is judged
+    as a call on that mock, as in ``when(toggles.dialogOn())``.
+    """
+    if receiver is None or language not in _STUBBER_WHENS:
+        return None
+    if _callee_name(receiver, language) not in _STUBBER_WHENS[language]:
+        return None
+    if language == "java":
+        opener = receiver.child_by_field_name("object")
+        arguments = receiver.child_by_field_name("arguments")
+        listed = [c for c in arguments.named_children if "comment" not in c.type] if arguments is not None else []
+    else:
+        callee = receiver.named_children[0]
+        if callee.type != "navigation_expression" or len(callee.named_children) != 2:
+            return None
+        opener = callee.named_children[0]
+        arguments = next((c for c in receiver.named_children if c.type == "value_arguments"), None)
+        listed = [c for c in arguments.named_children if c.type == "value_argument"] if arguments is not None else []
+        listed = [c.named_children[0] for c in listed if len(c.named_children) == 1]
+    if opener is None or _callee_name(opener, language) not in _STUBBER_OPENERS or len(listed) != 1:
+        return None
+    mock = listed[0]
+    if mock.type == "identifier":
+        return mock
+    if language == "java" and mock.type == "field_access":
+        target = mock.child_by_field_name("object")
+        return mock if target is not None and target.type == "this" else None
+    if language == "kt" and mock.type == "navigation_expression" and len(mock.named_children) == 2:
+        return mock if mock.named_children[0].type == "this_expression" and mock.named_children[1].type == "identifier" else None
+    return None
+
+
 def in_test_double(node: Node, data: bytes, language: str) -> bool:
     """Whether ``node`` sits in a statement of a mocking DSL.
 
@@ -3603,10 +4037,24 @@ def _describes_read(text: str, mention: re.Pattern[str]) -> bool:
     return bool(mention.search(text)) and bool(_DSL.search(text))
 
 
+#: A string literal (kept whole), or what a stub's text may hold that changes
+#: nothing about it: a comment, or a trailing comma before a ``)``.
+_STUB_NOISE = re.compile(
+    r"(\"\"\"[\s\S]*?\"\"\"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)"
+    r"|/\*[\s\S]*?\*/|//[^\n]*|,(?=(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*\))"
+)
+
+
+def _code_only(text: str) -> str:
+    """``text`` without its comments and trailing commas, strings untouched:
+    ``whenever(/* flag */ read,\n)`` reads as ``whenever( read)``."""
+    return _STUB_NOISE.sub(lambda m: m.group(1) or ("" if m.group(0) == "," else " "), text)
+
+
 def _recognise(
     text: str, patterns: list[tuple[str, re.Pattern[str]]]
 ) -> tuple[str | None, str | None, dict[str, str | None]]:
-    body = " ".join(text.split()).rstrip()
+    body = " ".join(_code_only(text).split()).rstrip()
     body = body[:-1].rstrip() if body.endswith(";") else body
     for kind, pattern in patterns:
         match = pattern.fullmatch(body)
@@ -3759,6 +4207,201 @@ def _read_count(source: str, language: str, accessors: tuple[str, ...]) -> int:
     )
 
 
+def jvm_key_names(repo_dir: str, flag_key: str) -> frozenset[str]:
+    """The names any Java or Kotlin file of the checkout gives the flag's key:
+    a constant or property initialised to it (``const val X = "k"``,
+    ``static final String X = "k"``), or an enum entry constructed with it
+    (``X("k")``), each bare (``X``) and qualified by every type the file
+    declares (``Flags.X``). Loose on purpose, for :func:`undecided`: it only
+    widens what counts as a stub of the read, and so only what refuses."""
+    from flag_cleanup import source_index
+
+    literal = re.escape(f'"{flag_key}"')
+    # `const val X = "k"`, `val X: String = "k"`, `static final String X = "k"`:
+    # a declaration, never a named argument (`f(key = "k")`).
+    constant = re.compile(rf"\b(?:val|var|String)\s+([A-Za-z_$][\w$]*)\s*(?::\s*String\??\s*)?=\s*{literal}")
+    # An entry starts a line or follows `{`, `,` or `;`, and is capitalised: a
+    # call such as `eq("k")` or `isEnabled("k")` is not one.
+    entry = re.compile(rf"(?:^|[{{,;])\s*([A-Z][\w$]*)\s*\(\s*{literal}\s*[,)]", re.MULTILINE)
+    # `enum class X`, `data class X`, `object X`, Java's `enum X`.
+    declared = re.compile(r"\b(?:class|object|interface|enum(?!\s+class\b))\s+([A-Za-z_$][\w$]*)")
+    names: set[str] = set()
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if f'"{flag_key}"' not in text:
+            continue
+        found = {m.group(1) for m in constant.finditer(text)}
+        if re.search(r"\benum\b", text):
+            found |= {m.group(1) for m in entry.finditer(text)}
+        owners = {m.group(1) for m in declared.finditer(text)}
+        names |= found | {f"{owner}.{name}" for owner in owners for name in found}
+    return frozenset(names)
+
+
+def _spelled_names(key_names: Iterable[str]) -> str | None:
+    """A regex for :func:`jvm_key_names`: ``Owner.NAME`` (a package before it,
+    a ``Companion`` between), or ``NAME`` with no qualifier, then perhaps a
+    member of it (``.key``, ``.getKey()``)."""
+    qualified, bare = [], []
+    for name in sorted(set(key_names), key=len, reverse=True):
+        if "." in name:
+            owner, member = name.rsplit(".", 1)
+            qualified.append(rf"{re.escape(owner)}\s*\.\s*(?:Companion\s*\.\s*)?{re.escape(member)}")
+        else:
+            bare.append(re.escape(name))
+    forms = []
+    if qualified:
+        forms.append(rf"(?<![\w$])(?:[\w$]+\s*\.\s*)*(?:{'|'.join(qualified)})")
+    if bare:
+        forms.append(rf"(?<![\w$.])(?:{'|'.join(bare)})")
+    if not forms:
+        return None
+    return rf"(?:{'|'.join(forms)})(?![\w$])(?:\s*\.\s*[\w$]+(?:\(\s*\))?)?"
+
+
+#: Matchers that take any argument: a stub through one answers for every key.
+_ANY_ARGUMENT = re.compile(
+    r"(?:[\w$]+\s*\.\s*)*(?:any|anyString|anyObject|anyOrNull|isA|notNull|nullable|anyVararg|allAny)"
+    r"\s*(?:<[^<>()]*>)?\s*\((?:[^()]|\([^()]*\))*\)"
+)
+#: A stub's literal answer, in Mockito, BDDMockito, mockito-kotlin or MockK.
+_LITERAL_ANSWER = re.compile(
+    r"\b(?:thenReturn|willReturn|doReturn)\s*\(\s*(?P<call>true|false)\s*\)|\b(?:returns|doReturn)\s+(?P<infix>true|false)\b"
+)
+
+
+def _arguments_text(call: Node, data: bytes) -> str:
+    arguments = next((c for c in call.children if c.type in ("argument_list", "value_arguments")), None)
+    return _text(arguments, data)[1:-1] if arguments is not None else ""
+
+
+def _top_level_arguments(text: str) -> list[str]:
+    parts, depth, current = [], 0, ""
+    for ch in text:
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(current)
+            current = ""
+            continue
+        current += ch
+    if current.strip():
+        parts.append(current)
+    return [p.strip() for p in parts]
+
+
+def _without_untrusted_eq(text: str, source: str, language: str) -> str:
+    """``text`` with the argument of every ``eq(…)`` that is not provably the
+    library's blanked: the repository's own ``eq`` may make another key of it."""
+    trusted = re.compile(rf"{jvm_matchers.eq_alternation(source, language)}\s*\(")
+    out, index = [], 0
+    for match in re.finditer(r"(?<![\w$])eq\s*\(", text):
+        if match.start() < index:
+            continue
+        start = match.start()
+        # The trusted spelling may begin before `eq` (`Mockito.eq(`).
+        if any(t.end() == match.end() for t in trusted.finditer(text, max(0, start - 40), match.end())):
+            continue
+        depth, end = 0, len(text)
+        for position in range(match.end() - 1, len(text)):
+            depth += {"(": 1, ")": -1}.get(text[position], 0)
+            if depth == 0:
+                end = position
+                break
+        out.append(text[index : match.end()])
+        out.append(" " * (end - match.end()))
+        index = end
+    out.append(text[index:])
+    return "".join(out)
+
+
+def undecided(
+    source: str,
+    language: str,
+    flag_key: str,
+    accessors: tuple[str, ...],
+    key_texts: Iterable[str] = (),
+    key_names: Iterable[str] = (),
+    treatment: bool | None = None,
+    folded_callees: Iterable[str] = (),
+) -> str | None:
+    """A Java or Kotlin mocking statement of the flag's read still in ``source``
+    after the run, collapsed to one line, or ``None``.
+
+    Asked after the engine, of a run that folded a read. This pass deletes
+    every stub its literal decides, so one left is undecided: a setup method's
+    stub of the removed value, a test stubbing both values, a spelling no
+    recogniser reads. With a literal key the engine then folds the read inside
+    it and :func:`syntax._mock_stubbed_literals` refuses; keyed any other way
+    the engine leaves the read alone, and nothing else would notice that the
+    test now runs the other branch.
+
+    A statement counts when it is a mocking DSL's, holds a real call of a read
+    callee (not one spelled in a string), and either spells the key ANYWHERE in
+    it (an ``eq``, a matcher lambda ``argThat { it == "k" }``, an answer
+    ``thenAnswer(inv -> "k".equals(…))``, a constant or an enum entry of
+    :func:`jvm_key_names`), or calls the read with nothing but any-argument
+    matchers and answers the literal the flag no longer has (``treatment``),
+    which pins every key, this one included, to the removed branch, through a
+    callee whose calls the run removed (``folded_callees``). One
+    answering the kept literal still runs the branch that stays; it is only
+    reported (:mod:`flag_cleanup.wildcard_stubs`).
+    An ``eq`` counts only when it is the library's (:mod:`jvm_matchers`): a
+    stub beside the repository's own ``eq`` may name another key, and stays,
+    reported, as the pass leaves it.
+    """
+    profile = _PROFILES.get(language)
+    if profile is None or language not in ("java", "kt"):
+        return None
+    reads = _reads(language, accessors, source)
+    read_names = set(reads.replace("\\", "").split("|"))
+    if not re.search(rf"\b(?:{reads})\s*\(", source):
+        return None
+    data = source.encode("utf-8")
+    root = profile.parse(source, language)
+    consts = [k.name for k in key_const.key_consts(root, data, language, flag_key)]
+    spellings = [re.escape(f'"{flag_key}"'), *(rf"(?<![\w$.]){re.escape(c)}(?![\w$])" for c in [*consts, *key_texts])]
+    named = _spelled_names(key_names)
+    if named:
+        spellings.append(named)
+    key = re.compile("|".join(spellings))
+    reading = re.compile(rf"\b(?:{reads})\s*\(")
+
+    def describes(text: str) -> bool:
+        return bool(reading.search(text)) and bool(_DSL.search(text))
+
+    for statement in _statements(root, data, profile, describes):
+        text = _text(statement, data)
+        if language == "kt" and not any(
+            m.group(0) != "when" or text[max(0, m.start() - 1) : m.start()] == "`" for m in _DSL.finditer(text)
+        ):
+            continue  # Kotlin's bare `when` is the language's own (see :func:`in_test_double`).
+        calls = [
+            n for n in _walk(statement)
+            if n.type in ("method_invocation", "call_expression") and _callee_name(n, language) in read_names
+        ]
+        if not calls:
+            continue
+        if key.search(_without_untrusted_eq(text, source, language)):
+            return " ".join(text.split())
+        answer = _LITERAL_ANSWER.search(text)
+        removed = None if treatment is None else ("false" if treatment else "true")
+        folded = set(folded_callees)
+        if answer is not None and (answer.group("call") or answer.group("infix")) == removed and any(
+            _callee_name(call, language) in folded
+            and (arguments := _top_level_arguments(_arguments_text(call, data)))
+            and all(_ANY_ARGUMENT.fullmatch(a) for a in arguments)
+            for call in calls
+        ):
+            return " ".join(text.split())
+    return None
+
+
 def folded_a_read(before: str, after: str, language: str, accessors: tuple[str, ...]) -> bool:
     """Whether the engine's rewrite ``before`` -> ``after`` removed a read.
 
@@ -3772,18 +4415,26 @@ def folded_a_read(before: str, after: str, language: str, accessors: tuple[str, 
     engine rewriting one of its other stubs. Counted as text otherwise, which
     the differential makes safe: a mention in a string or a comment is in
     both and cancels.
+
+    An accessor named with its key's index travels as ``name[index]``, which no
+    call spells: it is counted by its plain name, or a run whose only folded
+    read was through it reads as one that folded none.
     """
     if language not in _PROFILES:
         return False
+    accessors = tuple(rule_synthesis.plain_name(a) for a in accessors)
     return _read_count(after, language, accessors) < _read_count(before, language, accessors)
 
 
-def performs_a_read(source: str, language: str, flag_key: str, accessors: tuple[str, ...]) -> bool:
+def performs_a_read(
+    source: str, language: str, flag_key: str, accessors: tuple[str, ...], key_texts: Iterable[str] = ()
+) -> bool:
     """Whether ``source`` reads ``flag_key`` outside a mocking DSL: what makes
-    a pass over another language's tests of it a run that folds a read."""
+    a pass over another language's tests of it a run that folds a read.
+    ``key_texts`` are further spellings of the key there (:func:`cs_key_spellings`)."""
     if language not in _PROFILES:
         return False
-    call = re.compile(rf"\b(?:{_reads(language, accessors, source)})\s*\(\s*{_key(flag_key, ())}")
+    call = re.compile(rf"\b(?:{_reads(language, accessors, source)})\s*\(\s*{_key(flag_key, tuple(key_texts))}")
     return call.search(source) is not None and _read_count(source, language, accessors) > 0
 
 
@@ -3845,7 +4496,9 @@ class Prepass:
     #: (:mod:`flag_cleanup.go_defaults`).
     removed_default: ts_tests.FlagDefault | None = None
     #: TypeScript and JavaScript: path -> where a test double answers the
-    #: accessor by key (:mod:`flag_cleanup.ts_key_stubs`); the run refuses.
+    #: accessor by key (:mod:`flag_cleanup.ts_key_stubs`); C#: where a FakeItEasy
+    #: specification of the read is left (:func:`csharp_specifications_left`).
+    #: The run refuses.
     unresolved: dict[str, list[str]] = field(default_factory=dict)
 
     def apply(self, paths: list[str]) -> None:
@@ -3875,8 +4528,22 @@ class Prepass:
                 left = ts_key_stubs.refusals(source, self.language, self.flag_key, self.accessors, path)
                 if left:
                     self.unresolved[path] = left
+            receiver_types = None
+            if self.language == "csharp" and wrapper is None and self.accessors:
+                from flag_cleanup import cs_stub_receivers, source_index
+
+                declared = cs_stub_receivers.declaring_types(
+                    source_index.checkout_root(os.path.dirname(os.path.abspath(path))), tuple(self.accessors)
+                )
+                receiver_types = declared or None  # none declared: a library's accessor, judged as before
             resolved, removed = resolve(
                 source, self.language, self.flag_key, self.treatment, self.accessors,
+                receiver_types=receiver_types,
+                receiver_root=(
+                    source_index.checkout_root(os.path.dirname(os.path.abspath(path)))
+                    if receiver_types is not None
+                    else None
+                ),
                 key_texts=self.key_texts.get(path, frozenset()),
                 wrapper=wrapper,
                 receivers=self.receivers.get(path, frozenset()),
@@ -3885,6 +4552,13 @@ class Prepass:
                 checkout=(self.repo_dir, os.path.abspath(path)) if self.repo_dir is not None else None,
                 removed_default=self.removed_default,
             )
+            if self.language == "csharp" and wrapper is None:
+                left = csharp_specifications_left(
+                    resolved, self.flag_key, tuple(self.accessors), self.key_texts.get(path, frozenset()),
+                    _checkout_key_names(os.path.dirname(os.path.abspath(path)), self.flag_key),
+                )
+                if left:
+                    self.unresolved[path] = left
             if not removed:
                 continue
             key = os.path.abspath(path)
@@ -4044,4 +4718,140 @@ def mock_descriptions(source: str, flag_key: str, accessors: tuple[str, ...]) ->
         ):
             continue
         found.append(" ".join(_text(node, data).split()))
+    return sorted(set(found), key=found.index)
+
+
+#: A verification that the read never happens, which holds once it is folded.
+#: A Moq times argument that is itself a never form.
+_NEVER_TIMES = re.compile(r"^(?:global\s*::\s*)?(?:Moq\s*\.\s*)?Times\s*\.\s*Never(?:\s*\(\s*\))?$")
+#: A verification of every setup (``VerifyAll()``, a bare ``Verify()``):
+#: a stub of the kept value it covers asserts that the read happens.
+#: Anything that may verify every setup of a double: ``VerifyAll(`` in any
+#: form (a ``MockRepository``'s, or the static ``Mock.VerifyAll(a, b)``), the
+#: static ``Mock.Verify(…)``, a bare ``.Verify()``, or a ``MockRepository``
+#: at all (whose ``Verify()`` may run in a base class's ``Dispose``).
+_VERIFY_EVERY = re.compile(
+    r"\bVerifyAll\s*\(|\bMock\s*\.\s*Verify\s*\(|\.\s*Verify\s*\(\s*\)|\bMockRepository\b"
+)
+
+
+def verifies_every(texts: Iterable[str]) -> bool:
+    """Whether any of ``texts`` (every C# file of the checkout) may verify
+    every setup of a double: see :data:`_VERIFY_EVERY`. A base class
+    elsewhere can verify a test's doubles, so one file is not enough."""
+    return any(_VERIFY_EVERY.search(text) for text in texts)
+
+
+def _verifies_never(node: Node, data: bytes, reads: str) -> bool:
+    """Whether the verification ``node`` asserts that the read never
+    happens: Moq's ``Verify(…, Times.Never)`` whose last argument is itself
+    a never form, or NSubstitute's ``x.DidNotReceive()`` chained straight
+    into the read."""
+    text = " ".join(_text(node, data).split())
+    if re.search(rf"\bDidNotReceive\s*\(\s*\)\s*\.\s*(?:{reads})\s*\(", text) and not re.search(
+        r"[?:]\s*\w[\w.]*\s*\.\s*DidNotReceive|DidNotReceive\s*\(\s*\)\s*:", text
+    ):
+        return True
+    for call in (n for n in _walk(node) if n.type == "invocation_expression"):
+        function = call.child_by_field_name("function")
+        name = function.child_by_field_name("name") if function is not None and function.type == "member_access_expression" else None
+        if name is None or _text(name, data) != "Verify":
+            continue
+        arguments = call.child_by_field_name("arguments")
+        items = [a for a in (arguments.named_children if arguments is not None else []) if a.type == "argument"]
+        if len(items) >= 2 and _NEVER_TIMES.match(" ".join(_text(items[-1], data).split())):
+            return True
+    return False
+
+
+def cs_key_names(source: str, flag_key: str) -> frozenset[str]:
+    """The names a C# file declares that hold ``flag_key`` for another file to
+    spell: its string constants of that value, and an enum member named the key
+    (always counted: a name equal to the key is the key's spelling whatever
+    declares it)."""
+    names = {flag_key} if re.fullmatch(r"[A-Za-z_]\w*", flag_key) else set()
+    if f'"{flag_key}"' in source:
+        root = _PROFILES["csharp"].parse(source, "csharp")
+        names.update(k.name for k in key_const.key_consts(root, source.encode("utf-8"), "csharp", flag_key))
+    return frozenset(names)
+
+
+def cs_key_spellings(source: str, names: Iterable[str]) -> frozenset[str]:
+    """How ``source`` spells one of ``names`` through its owner, as the read's
+    argument: ``Keys.X``, ``nameof(Flags.X)``, ``Flags.X.ToString()``.
+
+    Read off the text, owner unchecked: it only widens what
+    :func:`live_leftovers` counts as a mock line of the read, which refuses."""
+    ordered = sorted(set(names), key=len, reverse=True)
+    if not ordered:
+        return frozenset()
+    member = "|".join(re.escape(n) for n in ordered)
+    spelled = re.compile(
+        rf"nameof\s*\(\s*(?:[A-Za-z_]\w*\s*\.\s*)+(?:{member})\s*\)"
+        rf"|(?<![\w.])(?:[A-Za-z_]\w*\s*\.\s*)+(?:{member})(?!\w)(?:\s*\.\s*ToString\s*\(\s*\))?"
+    )
+    return frozenset(m.group(0) for m in spelled.finditer(source))
+
+
+def live_leftovers(
+    source: str,
+    flag_key: str,
+    accessors: tuple[str, ...],
+    treatment: bool,
+    verified: bool | None = None,
+    key_texts: Iterable[str] = (),
+) -> list[str]:
+    """The C# mock lines still describing a read of ``flag_key`` that may
+    make a test fail once the read is folded, whitespace-collapsed.
+
+    What :func:`mock_descriptions` lists, and an expression-bodied member's
+    body (``static void V(…) => c.Verify(…);``), which holds no statement.
+    Two shapes are only mentions and are left out: a stub whose whole value
+    is the kept literal (its test runs the kept branch either way), and a
+    verification that the read never happens (``Times.Never``,
+    ``DidNotReceive()``), which still holds. Anything else -- a stub of the
+    removed value, of a variable or of a lambda, a verification that the
+    read does happen, a shape no pattern reads -- may choose the branch this
+    removal deletes, or assert a call that is gone.
+
+    ``key_texts`` are the key's spellings through another file's constant or
+    enum member (:func:`cs_key_spellings`): a Moq expression tree is no read of
+    them, so no pass resolved its line."""
+    profile = _PROFILES["csharp"]
+    data = source.encode("utf-8")
+    root = profile.parse(source, "csharp")
+    consts = [k.name for k in key_const.key_consts(root, data, "csharp", flag_key)]
+    reads = _reads("csharp", accessors, source)
+    key = _key(flag_key, [*consts, *key_texts])
+    mention = re.compile(rf"\b(?:{reads})\s*\(\s*{key}")
+    patterns = [(kind, re.compile(pattern)) for kind, pattern in _csharp_patterns(reads, key)]
+    kept = "true" if treatment else "false"
+    # A file that verifies every setup asserts that a kept stub is used.
+    # Whether a verification of every setup may run (the caller asks the
+    # whole checkout; alone, this file).
+    verified = bool(_VERIFY_EVERY.search(source)) if verified is None else verified
+
+    def holder(node: Node) -> bool:
+        if node.type == "arrow_expression_clause":
+            return True
+        return node.type.endswith("statement") and node.type != "block"
+
+    found: list[str] = []
+    for node in _walk(root):
+        if not holder(node) or not _describes_read(_text(node, data), mention):
+            continue
+        if any(
+            holder(child) and _describes_read(_text(child, data), mention)
+            for child in _walk(node)
+            if child.id != node.id
+        ):
+            continue
+        text = " ".join(_text(node, data).split())
+        body = text.removeprefix("=>").strip() if node.type == "arrow_expression_clause" else text
+        kind, value, _groups = _recognise(body, patterns)
+        if kind == STUB and value == kept and not verified and not re.search(r"\.\s*Verifiable\s*\(", body):
+            continue
+        if kind == VERIFICATION and _verifies_never(node, data, reads):
+            continue
+        found.append(text)
     return sorted(set(found), key=found.index)

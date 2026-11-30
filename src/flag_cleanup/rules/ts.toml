@@ -696,3 +696,319 @@ holes = ["treated", "sentinel"]
 # gates in `flag_cleanup.ts_syntax` — the engine re-parses its own output, but
 # against a DIFFERENT and older bundled grammar than the one Gate 1 judges the
 # rewrite with, and it never compares the rewrite to the original parse.
+
+# --- An optional-chained read compared to a literal ------------------------
+#
+# `client?.boolVariation("k", …)` is `undefined` when the receiver is
+# nullish, so it is read compared (`=== true`, `!== false`) or defaulted
+# (`?? false`), and the seed rules above leave it alone (`!optional_chain`).
+# The comparison is `true` exactly when the receiver is there and the read
+# returns the literal compared with, so it folds by the served value: served
+# true, `client?.read === true` and `client?.read ?? false` become
+# `client != null`; served false, `false`. `?? true` served false becomes
+# `client == null`. The served value picks the rule through the
+# `safe_nav_*_flag_name` holes, which a negated accessor's clone swaps. The
+# receiver must be a name, `this.name` or a chain of names; one this file
+# defines as a getter withholds. `!= null` is an equality, the same precedence
+# as what it replaces, and a `??` cannot be an unparenthesised operand of `&&`
+# or `||`, so the receiver test needs no parentheses.
+
+[[rules]]
+name = "optional_chain_read_served_true_receiver_present"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["===" "=="]
+    right: (true))
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: "??"
+    right: (false))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv != null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_true_receiver_absent"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["!==" "!="]
+    right: (true))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv == null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_true_false"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["===" "=="]
+    right: (false))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "false"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_true_true"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["!==" "!="]
+    right: (false))
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: "??"
+    right: (true))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "true"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_receiver_present"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["===" "=="]
+    right: (false))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv != null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_receiver_absent"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["!==" "!="]
+    right: (false))
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: "??"
+    right: (true))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv == null"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_false"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["===" "=="]
+    right: (true))
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: "??"
+    right: (false))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "false"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_true"
+query = """(
+[
+  (binary_expression
+    left: (call_expression
+      function: (member_expression
+        object: [(identifier) @last (member_expression property: (property_identifier) @last)] @recv
+        optional_chain: (optional_chain)
+        property: (property_identifier) @sdk_fn)
+      arguments: (arguments . (string . (string_fragment) @flag_name .)))
+    operator: ["!==" "!="]
+    right: (true))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(this[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+)"""
+replace_node = "cmp"
+replace = "true"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# Not an optional CALL (`c?.boolVariation?.("k")`), as the seed above; and not
+# a receiver this file computes with a getter (`get c() { … }`), which may do
+# something each read that the fold would drop or keep.
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+[[rules.filters]]
+enclosing_node = "((program) @file)"
+not_contains = [
+  """((method_definition "get" name: (property_identifier) @getter) (#eq? @getter "@last"))""",
+]

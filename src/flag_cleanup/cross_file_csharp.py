@@ -68,6 +68,9 @@ _ALL_TYPES = _OWNER_TYPES | {"enum_declaration", "delegate_declaration"}
 
 #: The accessor of an enum read: ``nameof(Flags.X)`` spells the member's name.
 _NAMEOF = "nameof()"
+#: ``Flags.X.ToString()``: the member's name at run time, for an enum
+#: :func:`_names_by_value` proves it of.
+_TOSTRING = "ToString()"
 _NAMESPACES = ("namespace_declaration", "file_scoped_namespace_declaration")
 #: Members whose ``name`` field declares a name inside a type.
 _NAMED_MEMBERS = frozenset(
@@ -196,8 +199,9 @@ def _type_chain(node: Node, *, strict: bool) -> list[str] | None:
 def _enum_entries(path: str, root: Node, flag_key: str) -> list[xk.KeyDeclaration]:
     """Each member named ``flag_key`` of an enum that is not nested in a type.
 
-    ``nameof(Enum.Member)`` is the only way to get a key out of a C# enum, so
-    the member's name is the key and nothing further needs proving.
+    ``nameof(Enum.Member)`` spells the member's name, so the member's name is
+    the key and nothing further needs proving. ``Enum.Member.ToString()`` is
+    accepted too where :func:`_names_by_value` proves it returns that name.
     """
     found = []
     for node in _walk(root):
@@ -223,10 +227,49 @@ def _enum_entries(path: str, root: Node, flag_key: str) -> list[xk.KeyDeclaratio
                             _text(name),
                             _namespace_of(node),
                             kind=xk.ENUM_ENTRY,
-                            accessors=frozenset({_NAMEOF}),
+                            accessors=frozenset({_NAMEOF, _TOSTRING} if _names_by_value(body) else {_NAMEOF}),
                         )
                     )
     return found
+
+
+_INTEGER = re.compile(r"(-)?\s*(?:0[xX]([0-9A-Fa-f_]+)|0[bB]([01_]+)|([0-9][0-9_]*))(?:[uU]?[lL]?|[lL][uU]?)")
+
+
+def _names_by_value(body: Node) -> bool:
+    """Whether every member of the enum ``body`` has a value no other member has,
+    and none carries an attribute.
+
+    ``Enum.ToString()`` finds the name by VALUE: of two members sharing one, it
+    may return either, so ``Flags.Beta.ToString()`` is ``"Beta"`` only when
+    Beta's value is its own. Values are computed only from integer literals and
+    the implicit ``previous + 1``; any other initializer (a reference, a shift,
+    a cast) is a value this does not know, and refuses. A member attribute
+    (``[EnumMember]``, ``[Description]``) does not change ``ToString()``, but it
+    says the enum is named otherwise somewhere, so it refuses too."""
+    seen: set[int] = set()
+    current = -1
+    for member in body.named_children:
+        if member.type == "comment":
+            continue
+        if member.type != "enum_member_declaration":
+            return False
+        if any(c.type == "attribute_list" for c in member.children):
+            return False
+        value = member.child_by_field_name("value")
+        if value is None:
+            current += 1
+        else:
+            match = _INTEGER.fullmatch(_text(value).strip())
+            if match is None:
+                return False
+            sign, hexa, binary, decimal = match.groups()
+            digits, base = (hexa, 16) if hexa else (binary, 2) if binary else (decimal, 10)
+            current = int(digits.replace("_", ""), base) * (-1 if sign else 1)
+        if current in seen:
+            return False
+        seen.add(current)
+    return True
 
 
 def declarations(path: str, source: str, flag_key: str) -> list[xk.KeyDeclaration]:
@@ -732,6 +775,19 @@ def msbuild_usings(repo_dir: str) -> tuple[tuple[_Using, ...], bool]:
     fails closed.
     """
     from flag_cleanup import source_index
+
+    memo = source_index.transform_memo("cross_file_csharp.msbuild_usings")
+    key = source_index.checkout_root(repo_dir)
+    if memo is not None and key in memo:
+        return memo[key]
+    answer = _msbuild_usings(repo_dir)
+    if memo is not None:
+        memo[key] = answer
+    return answer
+
+
+def _msbuild_usings(repo_dir: str) -> tuple[tuple[_Using, ...], bool]:
+    from flag_cleanup import source_index
     from flag_cleanup.cross_file_dotnet_guest import MSBUILD_SUFFIXES
 
     found: list[_Using] = []
@@ -985,6 +1041,26 @@ def _canonical(expression: Node) -> list[str] | None:
     return parts
 
 
+def _tostring_of(access: Node) -> Node | None:
+    """The ``access.ToString()`` call ``access`` is the receiver of, spelled with
+    no space, comment or argument."""
+    method = access.parent
+    invocation = method.parent if method is not None else None
+    if (
+        method is None
+        or method.type != "member_access_expression"
+        or _field(method, access) != "expression"
+        or invocation is None
+        or invocation.type != "invocation_expression"
+        or invocation.child_by_field_name("function") is None
+        or invocation.child_by_field_name("function").id != method.id
+    ):
+        return None
+    if _text(invocation) != _text(access) + ".ToString()":
+        return None
+    return invocation
+
+
 def _nameof_of(access: Node) -> Node | None:
     """The ``nameof(...)`` call ``access`` is the whole argument of."""
     argument = access.parent
@@ -1010,31 +1086,121 @@ def _read_call(value: Node, accessors: frozenset[str]) -> bool:
     argument = value.parent
     if argument is not None and argument.type == "attribute_argument":
         return key_const._csharp_is_gate_argument(argument, accessors)
+    invocation = _read_invocation(value, accessors)
+    if invocation is None:
+        return False
+    callee = _callee_name(invocation)
+    if callee in _AWAITED_ONLY and callee not in accessors:
+        return invocation.parent is not None and invocation.parent.type == "await_expression"
+    return not key_const._csharp_is_mock_expression_read(invocation)
+
+
+def _described_call(access: Node, decl: xk.KeyDeclaration, accessors: frozenset[str]) -> str:
+    """The key's text when ``access`` (``Keys.X``) is the key of a read
+    described to a mock, ``Setup(x => x.IsEnabled(Keys.X))``, alone, in
+    ``nameof(...)`` or, for an enum member, as ``.ToString()``; else ``""``."""
+    values = [access]
+    if decl.kind == xk.ENUM_ENTRY:
+        values += [_nameof_of(access), _tostring_of(access) if _TOSTRING in decl.accessors else None]
+    for value in values:
+        invocation = _read_invocation(value, accessors) if value is not None else None
+        if invocation is not None and key_const._csharp_is_mock_expression_read(invocation):
+            return _text(value)
+    # The key inside an argument matcher that accepts only it, as a stub's key:
+    # `It.Is<string>(k => k == Keys.X)`, `Arg.Is(Keys.X)`.
+    matcher = _key_matcher(access)
+    if matcher is not None and _read_invocation(matcher, accessors) is not None:
+        return _text(access)
+    return ""
+
+
+#: Matchers whose one argument is the key itself.
+_EQUAL_MATCHERS = frozenset({"Arg.Is", "Arg.Is<string>", "Arg.Compat.Is", "Arg.Compat.Is<string>", "A<string>.That.IsEqualTo"})
+#: Matchers whose one argument is ``k => k == key``.
+_LAMBDA_MATCHERS = frozenset({"It.Is<string>", "Arg.Is<string>", "Arg.Compat.Is<string>", "A<string>.That.Matches"})
+
+
+def _sole_argument_of(node: Node) -> Node | None:
+    """The invocation ``node`` is the one argument of, or None."""
+    argument = node.parent
+    arguments = argument.parent if argument is not None else None
+    invocation = arguments.parent if arguments is not None else None
+    if (
+        argument is None
+        or argument.type != "argument"
+        or arguments.type != "argument_list"
+        or len(arguments.named_children) != 1
+        or invocation is None
+        or invocation.type != "invocation_expression"
+    ):
+        return None
+    return invocation
+
+
+def _key_matcher(access: Node) -> Node | None:
+    """The matcher invocation ``access`` is the key of, when it accepts only
+    that key: ``Arg.Is(access)``, ``A<string>.That.IsEqualTo(access)``, or
+    ``It.Is<string>(k => k == access)`` (either side), else None."""
+    def callee(invocation: Node) -> str:
+        function = invocation.child_by_field_name("function")
+        return "".join(_text(function).split()) if function is not None else ""
+
+    direct = _sole_argument_of(access)
+    if direct is not None and callee(direct) in _EQUAL_MATCHERS:
+        return direct
+    comparison = access.parent
+    if comparison is None or comparison.type != "binary_expression":
+        return None
+    operator = comparison.child_by_field_name("operator")
+    left, right = comparison.child_by_field_name("left"), comparison.child_by_field_name("right")
+    if operator is None or _text(operator) != "==" or left is None or right is None:
+        return None
+    other = right if left.id == access.id else left
+    lambda_node = comparison.parent
+    if other.type != "identifier" or lambda_node is None or lambda_node.type != "lambda_expression":
+        return None
+    body = lambda_node.child_by_field_name("body")
+    if body is None or body.id != comparison.id:
+        return None
+    if key_const._csharp_lambda_parameter_name(lambda_node) != _text(other):
+        return None
+    wrapping = _sole_argument_of(lambda_node)
+    return wrapping if wrapping is not None and callee(wrapping) in _LAMBDA_MATCHERS else None
+
+
+def _callee_name(invocation: Node) -> str:
+    function = invocation.child_by_field_name("function")
+    if function is not None and function.type == "member_access_expression":
+        function = function.child_by_field_name("name")
+    return _text(function) if function is not None else ""
+
+
+def _read_invocation(value: Node, accessors: frozenset[str]) -> Node | None:
+    """The read call ``value`` is the first argument of, mock or not, or None."""
+    argument = value.parent
     if argument is None or argument.type != "argument" or not argument.named_children:
-        return False
+        return None
     if argument.named_children[-1].id != value.id:
-        return False
+        return None
     arguments = argument.parent
     if (
         arguments is None
         or arguments.type != "argument_list"
         or arguments.named_children[0].id != argument.id
     ):
-        return False
+        return None
     invocation = arguments.parent
     if invocation is None or invocation.type != "invocation_expression":
-        return False
+        return None
     function = invocation.child_by_field_name("function")
     if function is not None and function.type == "member_access_expression":
         function = function.child_by_field_name("name")
     if function is None or function.type != "identifier":
-        return False
+        return None
     callee = _text(function)
     if callee not in _READ_CALLEES and callee not in accessors:
-        return False
-    if callee in _AWAITED_ONLY and callee not in accessors:
-        return invocation.parent is not None and invocation.parent.type == "await_expression"
-    return not key_const._csharp_is_mock_expression_read(invocation)
+        return None
+    return invocation
 
 
 _CREF = re.compile(r"""\bcref\s*=\s*["']([^"']*)["']""")
@@ -1178,6 +1344,39 @@ class _Reader:
             return next(iter(candidates)) if len(candidates) == 1 else None
         return None
 
+    def fully_qualified(self, parts: list[str], levels: list[_Level]) -> tuple[str, int] | None:
+        """``(namespace, index)`` when ``parts`` (``Bit.Core.FeatureFlagKeys``)
+        spell a repository type from the global namespace down: ``parts[:index]``
+        is the namespace and ``parts[index]`` the type in it. None when anything
+        nearer may bind the first name (C# looks a name up in each enclosing
+        namespace, its aliases and its imports before the global namespace):
+        a namespace or type of that name inside an enclosing namespace, an
+        alias, an imported type, a type of that name in the global namespace,
+        or an import this cannot read."""
+        first = parts[0]
+        if first not in self.index.namespaces or self._types_named("", first):
+            return None
+        for level in levels:
+            if level.name and (f"{level.name}.{first}" in self.index.namespaces or self._types_named(level.name, first)):
+                return None
+            for using in level.usings:
+                if using.kind == "alias" and using.alias == first:
+                    return None
+                if using.kind in ("namespace", "static") and using.target is None:
+                    return None
+                if using.kind == "namespace" and self._types_named(using.target, first):
+                    return None
+                if using.kind == "static" and self.index.by_full.get(f"{using.target}.{first}"):
+                    return None
+        for index in range(1, len(parts)):
+            namespace = ".".join(parts[:index])
+            if namespace not in self.index.namespaces:
+                return None
+            if f"{namespace}.{parts[index]}" in self.index.namespaces:
+                continue
+            return (namespace, index) if self._types_named(namespace, parts[index]) else None
+        return None
+
     def _type_at(self, full: str) -> tuple[str, str] | None:
         found = [i for i in self.index.by_full.get(full, ()) if not i.generic]
         return (found[0].namespace, found[0].chain) if len(found) == 1 else None
@@ -1265,16 +1464,26 @@ def _judge(
         levels = _levels(node, reader.root, reader.unit_extra)
         first = parts[0]
         resolved = None if reader.claims(first) else reader.resolve(first, levels)
+        rest = parts[1:]
+        if resolved is None and not reader.claims(first):
+            # `Bit.Core.FeatureFlagKeys.X`: the owner spelled from its namespace.
+            qualified = reader.fully_qualified(parts, levels)
+            if qualified is not None:
+                namespace, used = qualified
+                resolved, rest = (namespace, parts[used]), parts[used + 1 :]
         if resolved is None:
             if first == chain[0] or first in _aliases_of(levels, full):
                 return xk.IMPORT_UNRESOLVED
             return xk.UNSUPPORTED_FORM
         namespace, head = resolved
-        path = (namespace, ".".join([head, *parts[1:]]))
+        path = (namespace, ".".join([head, *rest]))
         if path == target:
             nameof = _nameof_of(parent)
             if decl.kind == xk.ENUM_ENTRY and nameof is not None and _read_call(nameof, accessors):
                 return xk.KeyReference("", ".".join(parts), decl.name, _NAMEOF, decl)
+            tostring = _tostring_of(parent) if decl.kind == xk.ENUM_ENTRY and _TOSTRING in decl.accessors else None
+            if tostring is not None and _read_call(tostring, accessors):
+                return xk.KeyReference("", ".".join(parts), decl.name, _TOSTRING, decl)
             if not _read_call(parent, accessors):
                 return xk.NOT_A_READ
             return xk.KeyReference("", ".".join(parts), decl.name)
@@ -1359,7 +1568,10 @@ def references(
                 reads.append(replace(verdict, path=path))
                 proven.add(_text(access))
             else:
-                refused.append(xk.refusal(path, node, verdict, source))
+                refusal = xk.refusal(path, node, verdict, source)
+                if verdict == xk.NOT_A_READ:
+                    refusal = replace(refusal, described=_described_call(access, decl, accessors))
+                refused.append(refusal)
         # The reader rules match by TEXT across the whole file, not per scope:
         # a skipped read spelled like a proven one would be folded with it.
         for node, text in skipped:

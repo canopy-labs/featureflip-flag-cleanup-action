@@ -20,7 +20,9 @@ about the test's intent, and the same line usually serves every other flag
 the code under test still reads, so deleting the stub or the test would be a
 guess. The pull request lists each line instead, and only for a read callee
 the run's own diff removed a call of: a wildcard stub of a call the removal
-did not touch cannot have stubbed the removed flag.
+did not touch cannot have stubbed the removed flag. A verification that the
+read happens NEVER (``Times.Never``, ``never()``, ``DidNotReceive``, …) stays
+true when a read disappears, so it is not listed.
 """
 
 from __future__ import annotations
@@ -69,6 +71,37 @@ _WILDCARD = (
 )
 
 
+#: A verification that the read happens ZERO times, in each mock DSL the pass
+#: covers: Moq ``Times.Never`` / ``Times.Exactly(0)``, NSubstitute
+#: ``DidNotReceive``, FakeItEasy ``MustNotHaveHappened``, Mockito
+#: ``never()`` / ``times(0)``, MockK ``exactly = 0`` / ``inverse = true`` /
+#: ``wasNot Called``, ts-mockito ``.never()`` / ``.times(0)``, gomock
+#: ``.Times(0)``, Dart ``verifyNever``, Jest ``.not.toHaveBeenCalled`` /
+#: ``toHaveBeenCalledTimes(0)``. Removing a read cannot falsify one of these.
+_NEVER = re.compile(
+    r"(?<![\w$])(?:"
+    r"Times\s*\.\s*Never(?![\w$])"
+    r"|Times\s*\.\s*Exactly\s*\(\s*0\s*\)"
+    r"|DidNotReceive(?:WithAnyArgs)?\s*\("
+    r"|MustNotHaveHappened\s*\("
+    r"|never\s*\(\s*\)"
+    r"|times\s*\(\s*0\s*\)"
+    r"|Times\s*\(\s*0\s*\)"
+    r"|exactly\s*=\s*0(?![\w$])"
+    r"|inverse\s*=\s*true(?![\w$])"
+    r"|wasNot\s+Called(?![\w$])"
+    r"|verifyNever\s*\("
+    r"|not\s*\.\s*toHaveBeenCalled(?:With)?\s*\("
+    r"|toHaveBeenCalledTimes\s*\(\s*0\s*\)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _verifies_never(text: str) -> bool:
+    return bool(_NEVER.search(text))
+
+
 def removed_reads(diff: str, accessors: tuple[str, ...]) -> frozenset[str]:
     """The read callees ``diff`` removed a call of: more calls on its deleted
     lines than on its added ones. Asked of every language's SDK reads and the
@@ -114,7 +147,10 @@ def lines_in(source: str, language: str, names: Iterable[str]) -> list[str]:
         if any(other.id != node.id and _inside(other, node) for other in statements):
             continue
         # `fm\n    .Setup(…)` reads as `fm.Setup(…)`.
-        found.append(re.sub(r"\s+\.", ".", " ".join(mock_stubs._text(node, data).split())))
+        text = re.sub(r"\s+\.", ".", " ".join(mock_stubs._text(node, data).split()))
+        if _verifies_never(text):
+            continue
+        found.append(text)
     return found
 
 

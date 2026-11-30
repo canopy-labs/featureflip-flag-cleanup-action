@@ -424,3 +424,380 @@ replace_node = "call"
 replace = "@treated"
 groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated", "sentinel"]
+
+# --- An optional-chained read compared to a literal ------------------------
+#
+# `m?.boolVariation("k", …)` is a `Bool?`, so it is only ever read compared
+# (`== true`, `!= false`) or defaulted (`?? false`), and the seed rules above
+# leave it alone (`#not-match? @receiver_chain "[?]"`). The comparison is
+# `true` exactly when the receiver is there and the read returns the literal
+# compared with, so it folds by the served value to a literal or to a test of
+# the receiver: served true, `m?.read == true` and `m?.read ?? false` become
+# `m != nil`; served false, `false`. `?? true` served false becomes `m == nil`.
+# The served value picks the rule through the `safe_nav_*_flag_name` holes,
+# which a negated accessor's clone swaps, as the Ruby `&.` rules do.
+#
+# The receiver must be a name, `self.name` or a chain of names: anything else
+# (a call, a subscript) does work the fold would drop or keep differently. A
+# name this file declares as a computed property withholds too. The receiver
+# test is itself a comparison, so it is not written as an operand of another.
+
+[[rules]]
+name = "optional_chain_read_served_true_receiver_present"
+query = """(
+[
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "=="
+    rhs: (boolean_literal "true"))
+  (nil_coalescing_expression
+    value: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    if_nil: (boolean_literal "false"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv != nil"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+# `@recv != nil` is a comparison: not as an operand of another one
+# (`x == m?.f("k") ?? false` would become `x == m != nil`).
+[[rules.filters]]
+on_capture = "cmp"
+not_enclosing_node = """[
+  (equality_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (infix_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (comparison_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (nil_coalescing_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (check_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (as_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+] @operand_of"""
+
+[[rules]]
+name = "optional_chain_read_served_true_receiver_absent"
+query = """(
+[
+  (infix_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    op: (custom_operator) @op
+    rhs: (boolean_literal "true"))
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "!="
+    rhs: (boolean_literal "true"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+  (#eq? @op "!=")
+)"""
+replace_node = "cmp"
+replace = "@recv == nil"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+# `@recv != nil` is a comparison: not as an operand of another one
+# (`x == m?.f("k") ?? false` would become `x == m != nil`).
+[[rules.filters]]
+on_capture = "cmp"
+not_enclosing_node = """[
+  (equality_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (infix_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (comparison_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (nil_coalescing_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (check_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (as_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+] @operand_of"""
+
+[[rules]]
+name = "optional_chain_read_served_true_false"
+query = """(
+[
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "=="
+    rhs: (boolean_literal "false"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+)"""
+replace_node = "cmp"
+replace = "false"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_true_true"
+query = """(
+[
+  (infix_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    op: (custom_operator) @op
+    rhs: (boolean_literal "false"))
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "!="
+    rhs: (boolean_literal "false"))
+  (nil_coalescing_expression
+    value: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    if_nil: (boolean_literal "true"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_true_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+  (#eq? @op "!=")
+)"""
+replace_node = "cmp"
+replace = "true"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_true_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_receiver_present"
+query = """(
+[
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "=="
+    rhs: (boolean_literal "false"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+)"""
+replace_node = "cmp"
+replace = "@recv != nil"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+# `@recv != nil` is a comparison: not as an operand of another one
+# (`x == m?.f("k") ?? false` would become `x == m != nil`).
+[[rules.filters]]
+on_capture = "cmp"
+not_enclosing_node = """[
+  (equality_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (infix_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (comparison_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (nil_coalescing_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (check_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (as_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+] @operand_of"""
+
+[[rules]]
+name = "optional_chain_read_served_false_receiver_absent"
+query = """(
+[
+  (infix_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    op: (custom_operator) @op
+    rhs: (boolean_literal "false"))
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "!="
+    rhs: (boolean_literal "false"))
+  (nil_coalescing_expression
+    value: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    if_nil: (boolean_literal "true"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+  (#eq? @op "!=")
+)"""
+replace_node = "cmp"
+replace = "@recv == nil"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+# `@recv != nil` is a comparison: not as an operand of another one
+# (`x == m?.f("k") ?? false` would become `x == m != nil`).
+[[rules.filters]]
+on_capture = "cmp"
+not_enclosing_node = """[
+  (equality_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (infix_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (comparison_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (nil_coalescing_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (check_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+  (as_expression [(equality_expression) (infix_expression) (nil_coalescing_expression)])
+] @operand_of"""
+
+[[rules]]
+name = "optional_chain_read_served_false_false"
+query = """(
+[
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "=="
+    rhs: (boolean_literal "true"))
+  (nil_coalescing_expression
+    value: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    if_nil: (boolean_literal "false"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+)"""
+replace_node = "cmp"
+replace = "false"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]
+
+[[rules]]
+name = "optional_chain_read_served_false_true"
+query = """(
+[
+  (infix_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    op: (custom_operator) @op
+    rhs: (boolean_literal "true"))
+  (equality_expression
+    lhs: (call_expression
+      (navigation_expression
+        target: [(simple_identifier) @last (navigation_expression suffix: (navigation_suffix suffix: (simple_identifier) @last))] @recv
+        target: "?"
+        suffix: (navigation_suffix suffix: (simple_identifier) @sdk_fn))
+      (call_suffix (value_arguments . (value_argument (line_string_literal . (line_str_text) @flag_name .)))))
+    "!="
+    rhs: (boolean_literal "true"))
+] @cmp
+  (#eq? @sdk_fn "boolVariation")
+  (#eq? @flag_name "@safe_nav_false_flag_name")
+  (#match? @recv "^(self[.])?[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$")
+  (#eq? @op "!=")
+)"""
+replace_node = "cmp"
+replace = "true"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["safe_nav_false_flag_name"]
+# A receiver this file computes (`var m: T { … }`) may do something each read;
+# the fold would drop that or keep it, where the read ran it once.
+[[rules.filters]]
+enclosing_node = "((source_file) @file)"
+not_contains = [
+  """((property_declaration name: (pattern bound_identifier: (simple_identifier) @computed) computed_value: (computed_property)) (#eq? @computed "@last"))""",
+]

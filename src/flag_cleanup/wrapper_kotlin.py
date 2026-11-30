@@ -720,6 +720,8 @@ def occurrences(
             continue
         text = wi.text_of(call)
         double = mock_stubs.in_test_double(call, data, "kt")
+        # ``doReturn(v).`when`(mock).name()``: a stub of the call on `mock`.
+        receiver = mock_stubs.stubber_mock(receiver, "kt") or receiver
         reason: str | None = None
         name: str | None = None
         if receiver is not None and (_operator(callee) != "." or _labelled_this(receiver)):

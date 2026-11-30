@@ -38,7 +38,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import go_scope, key_const, mock_stubs
+from flag_cleanup import go_scope, key_const, mock_stubs, rule_synthesis
 from flag_cleanup.syntax import _parse, _walk
 
 _INERT = frozenset(
@@ -299,12 +299,23 @@ def rewrite(
 
 
 def readers_of(accessors: Iterable[str]) -> dict[int, frozenset[str]]:
-    """The callee names a key at argument 0 or 1 is read through."""
-    configured = frozenset(a.split("[", 1)[0] for a in accessors)
-    return {
-        0: frozenset(key_const._GO_FLAG_READ_CALLEES) | configured,
-        1: frozenset(key_const._GO_SECOND_ARGUMENT_READ_CALLEES) | configured,
+    """The callee names a key at each argument index is read through.
+
+    A plain accessor reads its key at argument 0 or 1, as the rules cloned for
+    it do. One named with its key's index (``GetFlagEnabled[2]``) reads it
+    there and nowhere else."""
+    accessors = tuple(accessors)
+    positions = {
+        name: at for name, at in rule_synthesis.positions_of(accessors).items() if isinstance(at, int)
     }
+    configured = frozenset(a for a in accessors if rule_synthesis.plain_name(a) == a)
+    readers = {
+        0: set(key_const._GO_FLAG_READ_CALLEES) | configured,
+        1: set(key_const._GO_SECOND_ARGUMENT_READ_CALLEES) | configured,
+    }
+    for name, at in positions.items():
+        readers.setdefault(at, set()).add(name)
+    return {at: frozenset(names) for at, names in sorted(readers.items())}
 
 
 @dataclass

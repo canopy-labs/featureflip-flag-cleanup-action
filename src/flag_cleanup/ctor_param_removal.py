@@ -76,7 +76,7 @@ _KINDS = {
     "ts": _TS_KINDS,
     "tsx": _TS_KINDS,
     "js": _TS_KINDS,
-    "csharp": frozenset({"unread parameter", "unread method parameter"}),
+    "csharp": frozenset({"unread parameter", "unread method parameter", "unread member"}),
     "dart": frozenset({"unread member"}),
     "java": frozenset({"unread member"}),
     "kt": _TS_KINDS,
@@ -179,6 +179,8 @@ def _plan(summary, kind: str, label: str, language: str, repo_dir: str) -> Remov
     try:
         if language == "csharp" and kind == "unread method parameter":
             return method_param_csharp.plan(summary.path, summary.content, label, repo_dir)
+        if language == "csharp" and kind == "unread member":
+            return ctor_param_csharp.plan_field(summary.path, summary.content, label, repo_dir)
         if language == "csharp":
             return ctor_param_csharp.plan(summary.path, summary.content, label, repo_dir)
         if language == "dart":
@@ -458,6 +460,8 @@ def _postcondition(
         if removal.field is not None and (
             dart_field_removal.has_field(source, removal.class_name, removal.field)
             if language == "dart"
+            else ctor_param_csharp.has_field(source, removal.class_name, removal.field)
+            if language == "csharp"
             else ts_field_removal.has_field(source, grammar, removal.class_name, removal.field)
         ):
             return f"{removal.declaring_path}: the field {removal.field} is still declared"

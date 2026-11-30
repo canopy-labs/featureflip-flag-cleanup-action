@@ -1482,13 +1482,13 @@ class Index:
         for node in cross_file_keys.walk(file.root):
             if described and describes(node, wrapper):
                 continue
-            kind = None if test and (_test_title(node) or _row_string(node, file, wrapper)) else _declares(node, name, file, wrapper)
+            kind = None if test and (_test_title(node) or _row_string(node, file, wrapper, self.repo_dir)) else _declares(node, name, file, wrapper)
             if kind == "interface":
                 self.interface_members.append((path, node.start_byte))
             elif kind == "member":
                 self.declarations.append((path, node.start_byte))
             if test and (_stub_mention(node, name, word, wrapper.kind, file) or _mockito_call(node, name)):
-                if node.type in _STRINGS and _each_row(node, file, wrapper) is not None:
+                if node.type in _STRINGS and _each_row(node, file, wrapper, self.repo_dir) is not None:
                     continue  # a row of a `describe.each([...names])` the run cuts
                 self.test_doubles.append((path, wi.line_of(node), wi.text_of(node.parent or node)))
 
@@ -5989,14 +5989,43 @@ def _plain_matcher_argument(node: Node, params: Set[str] = frozenset()) -> bool:
     return False
 
 
-def _row_string(node: Node, file: ts_scope.File, wrapper: wi.Wrapper) -> bool:
+def _row_string(node: Node, file: ts_scope.File, wrapper: wi.Wrapper, repo_dir: str | None = None) -> bool:
     """Whether a ``string`` node is a row :func:`_each_row` accepts."""
     if node.type != "string" or len(node.named_children) != 1:
         return False
-    return _each_row(node.named_children[0], file, wrapper) is not None
+    return _each_row(node.named_children[0], file, wrapper, repo_dir) is not None
 
 
-def _each_row(node: Node, file: ts_scope.File, wrapper: wi.Wrapper) -> ts_member_rows.Each | None:
+def _setup_extends(repo_dir: str) -> bool:
+    """Whether a runner setup file of the checkout may define a matcher
+    (``expect.extend``), which could redefine one a cut row's test trusts
+    (``toBe``); also when the setup files cannot be read."""
+    from flag_cleanup import source_index, ts_driven_clients as dc
+
+    memo = source_index.run_memo("ts_setup_extends")
+    if memo is not None and repo_dir in memo:
+        return memo[repo_dir]
+    tails = setup_files(repo_dir)
+    if tails is None:
+        found = True
+    else:
+        state = dc._checkout(repo_dir)
+        state.refresh()
+        found = False
+        for path in state.listing:
+            if _setup_file(path, tails):
+                text = _read(path)
+                if text is None or ts_member_rows.EXTENDS.search(text):
+                    found = True
+                    break
+    if memo is not None:
+        memo[repo_dir] = found
+    return found
+
+
+def _each_row(
+    node: Node, file: ts_scope.File, wrapper: wi.Wrapper, repo_dir: str | None = None
+) -> ts_member_rows.Each | None:
     """The :mod:`ts_member_rows` statement ``node`` is a row of, when it names
     this factory member and every factory the statement calls is the wrapper's
     own, imported from its module."""
@@ -6007,6 +6036,8 @@ def _each_row(node: Node, file: ts_scope.File, wrapper: wi.Wrapper) -> ts_member
     if found is None or found[1] != wrapper.name:
         return None
     each = found[0]
+    if ts_member_rows._objects(each) and (repo_dir is None or _setup_extends(repo_dir)):
+        return None  # a cut needs the setup files read (see `_setup_extends`)
     for name in each.factories:
         imported = file.import_of(name)
         if (
@@ -6049,7 +6080,7 @@ def occurrences(path: str, source: str, wrapper: wi.Wrapper, index: Index) -> li
     found: list[wi.Occurrence] = []
     for node in cross_file_keys.walk(file.root):
         if node.type == "string_fragment" and _text(node) == wrapper.name and _stubs(path, source):
-            row = _each_row(node, file, wrapper)
+            row = _each_row(node, file, wrapper, index.repo_dir)
             if row is not None:
                 # A row of `describe.each([...names])`: the test-double pass cuts it.
                 found.append(

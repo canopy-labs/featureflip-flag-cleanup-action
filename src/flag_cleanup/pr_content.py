@@ -27,7 +27,10 @@ from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
 from flag_cleanup.failing_assertions import FLAG_VALUE_ASSERTION
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.ts_unread_members import UNREAD_FACTORY_PARAMETER
+from flag_cleanup.constant_args_csharp import KEPT as KEPT_CONSTANT, REMOVED as REMOVED_CONSTANT
+from flag_cleanup.constant_method_csharp import INLINED as INLINED_CONSTANT_METHOD, KEPT as KEPT_CONSTANT_METHOD
 from flag_cleanup.forwarder_csharp import INLINED as INLINED_FORWARDER, KEPT as KEPT_FORWARDER
+from flag_cleanup.passthrough_csharp import DELETED as DELETED_PASSTHROUGH, KEPT as KEPT_PASSTHROUGH, NAMED as NAMED_PASSTHROUGH
 from flag_cleanup.cross_file_keys import (
     ENUM_DYNAMIC,
     ENUM_UNPROVEN,
@@ -45,10 +48,13 @@ from flag_cleanup.mock_stubs import (
     GATE_NAMED,
     PINNED_PARAMETER,
     REBUILT,
+    RENAMED_FOR_GATE,
     RENAMED_METHOD,
     EMPTIED_SUITE,
     OWN_TEST,
     SETTER_TEST,
+    DEFAULT_TEST,
+    DEFAULT_TEST_KEPT,
     SIBLING_TEST,
     TEST,
     TEST_PHASE,
@@ -200,6 +206,7 @@ REPORTED_BINDING_KINDS = frozenset(
     {
         "bare import",
         "marked import",
+        "marked local",
         "module marker",
         "unread parameter",
         "unread member",
@@ -224,6 +231,13 @@ REPORTED_BINDING_KINDS = frozenset(
         stale_comments.REMOVED_BRANCH_KIND,
         stale_comments.KEPT_BRANCH_KIND,
         stale_comments.FLAG_STATE_KIND,
+        stale_comments.DELETED_REMOVED_BRANCH_KIND,
+        stale_comments.KEPT_DIRECTIVE_KIND,
+        stale_comments.KEPT_DIRECTIVE_EMPTY_BLOCK_KIND,
+        stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_KIND,
+        stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_EMPTY_BLOCK_KIND,
+        stale_comments.REMOVED_TYPE_CHECKER_DIRECTIVE_KIND,
+        stale_comments.DELETED_TYPE_CHECKER_DIRECTIVE_KIND,
         RENAMED_TEST,
         VACUOUS_ASSERTION,
         STALE_TITLE,
@@ -239,6 +253,13 @@ REPORTED_BINDING_KINDS = frozenset(
         go_handles.SIDE_EFFECTS,
         INLINED_FORWARDER,
         KEPT_FORWARDER,
+        REMOVED_CONSTANT,
+        KEPT_CONSTANT,
+        INLINED_CONSTANT_METHOD,
+        KEPT_CONSTANT_METHOD,
+        DELETED_PASSTHROUGH,
+        KEPT_PASSTHROUGH,
+        NAMED_PASSTHROUGH,
         REMOVED_GATE,
         REMOVED_GUARD,
         KEPT_GUARD,
@@ -462,6 +483,118 @@ def _forwarder_lines(inlined: list[tuple[str, str]], kept: list[tuple[str, str]]
     return lines
 
 
+def _constant_parameter_lines(removed: list[tuple[str, str]], kept: list[tuple[str, str]]) -> list[str]:
+    """The notes naming each C# parameter or record property this removal
+    left passed one literal everywhere: removed with its arguments, its
+    reads folded, or kept for the reason given. See
+    :mod:`~flag_cleanup.constant_args_csharp`."""
+    lines: list[str] = []
+    if removed:
+        count = len(removed)
+        lines += [
+            f"> **{count} parameter{' was' if count == 1 else 's were'} removed.** This "
+            f"removal left every call passing the same literal for {'it' if count == 1 else 'each'}, "
+            "so the literal now stands where it was read, the branch it chose against is gone, "
+            "and the argument went from every call. A test that passed the other value, "
+            "or read it, went too:",
+            ">",
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in removed[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if kept:
+        count = len(kept)
+        lines += [
+            f"> **⚠️ {count} parameter{' is' if count == 1 else 's are'} now passed the same literal "
+            "at every call this removal changed.** "
+            f"{'It was' if count == 1 else 'Each was'} kept for the reason given, so the branch "
+            f"{'it chooses' if count == 1 else 'each chooses'} against may now be dead; check whether "
+            "it can go:",
+            ">",
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in kept[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    return lines
+
+
+def _passthrough_lines(
+    deleted: list[tuple[str, str]], kept: list[tuple[str, str]], named: list[tuple[str, str]]
+) -> list[str]:
+    """The notes naming each C# filter, middleware or pipeline behaviour
+    this removal left only calling the next step: deleted with its
+    registrations and attributes, or kept for the reason given, and the
+    prose still naming a deleted one. See
+    :mod:`~flag_cleanup.passthrough_csharp`."""
+    lines: list[str] = []
+
+    def listed(rows: list[tuple[str, str]]) -> list[str]:
+        return [
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:20]],
+            *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []),
+            "",
+        ]
+
+    if deleted:
+        count = len(deleted)
+        lines += [
+            f"> **{count} pipeline step{' was' if count == 1 else 's were'} deleted.** This removal left "
+            f"{'it' if count == 1 else 'each'} doing nothing but calling the next step, so "
+            f"{'it' if count == 1 else 'each'} went with every registration and attribute applying it:",
+            ">",
+            *listed(deleted),
+        ]
+    if named:
+        lines += [
+            "> **ℹ️ Prose still names a deleted pipeline step.** Reword or delete it:",
+            ">",
+            *listed(named),
+        ]
+    if kept:
+        count = len(kept)
+        lines += [
+            f"> **⚠️ {count} pipeline step{' now does' if count == 1 else 's now do'} nothing but call "
+            "the next one.** "
+            f"{'It was' if count == 1 else 'Each was'} kept for the reason given; check whether it can go:",
+            ">",
+            *listed(kept),
+        ]
+    return lines
+
+
+def _constant_method_lines(inlined: list[tuple[str, str]], kept: list[tuple[str, str]]) -> list[str]:
+    """The notes naming each C# method this removal left returning one
+    ``bool`` literal: inlined at every call and deleted, or kept for the
+    reason given. See :mod:`~flag_cleanup.constant_method_csharp`."""
+    lines: list[str] = []
+    if inlined:
+        count = len(inlined)
+        lines += [
+            f"> **{count} method{' was' if count == 1 else 's were'} inlined.** This removal left "
+            f"{'it' if count == 1 else 'each'} returning the same `true` or `false` whatever "
+            "it was given. Every call in the repository now has that literal, the branch it "
+            "chose against is gone, and the method went (with its class, or its file, when "
+            "nothing else was left in it). A test that called it went too:",
+            ">",
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in inlined[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if kept:
+        count = len(kept)
+        lines += [
+            f"> **⚠️ {count} method{' now returns' if count == 1 else 's now return'} the same "
+            "literal whatever it is given.** "
+            f"{'It was' if count == 1 else 'Each was'} kept for the reason given, so a caller "
+            "may still branch on a value that no longer changes; check whether it can go:",
+            ">",
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in kept[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    return lines
+
+
 def _removed_member_lines(removed: list[tuple[str, str]]) -> list[str]:
     """The note naming each private field this pull request removed, or nothing.
 
@@ -503,6 +636,32 @@ def _removed_dart_field_lines(removed: list[tuple[str, str]]) -> list[str]:
         "too, with the argument every caller in the repository passed for it:",
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in removed[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _unread_csharp_field_lines(unread: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each C# private field the fold left unread, or
+    nothing. The compiler is silent; IDE0052 reports it, an error under
+    ``EnforceCodeStyleInBuild``. See :mod:`~flag_cleanup.cs_unread_fields`
+    for when one is removed instead."""
+    if not unread:
+        return []
+    count = len(unread)
+    noun = "field is" if count == 1 else "fields are"
+    return [
+        f"> **⚠️ {count} C# private {noun} no longer read.** Every read was a "
+        "flag read this pull request removed. The compiler does not warn, but "
+        "the IDE0052 analyzer does, which fails a build that enforces code style. "
+        f"{'It was' if count == 1 else 'They were'} left in place because the "
+        "constructor parameter that sets it could not be removed safely (a "
+        "caller of the class could not be proven, or its argument may do work), "
+        "or something other than one constructor parameter sets it. Remove "
+        f"{'it' if count == 1 else 'each'}, with whatever sets it and any "
+        "argument callers pass for it:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in unread[:20]],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
         "",
     ]
@@ -1179,11 +1338,36 @@ def _removed_comment_lines(removed: list[tuple[str, str]]) -> list[str]:
         "this pull request deletes) and said nothing else, sat directly above "
         "this flag's read, a variable holding it or its registry entry, which "
         "this pull request deleted, or described the flag's state directly "
-        "above a statement this pull request deleted, so it described code "
-        "that is gone. A comment that names this flag and also says something "
+        "above a statement this pull request deleted, or was a paragraph of "
+        "its own above statements this pull request deleted, so it described "
+        "code that is gone, or was a tool directive for the line below it "
+        "(`//nolint`, `eslint-disable-next-line`) whose statements this pull "
+        "request deleted, so it suppressed nothing. A comment that names this flag and also says something "
         "else is kept, and listed further down. The removed comments, in full:",
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in removed[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _deleted_removed_branch_lines(rows: list[tuple[str, int, str]], deleted: str) -> list[str]:
+    """The callout naming each comment deleted because every sentence of it
+    described the branch this pull request removed."""
+    if not rows:
+        return []
+    count = len(rows)
+    noun = "comment describing" if count == 1 else "comments describing"
+    verb = "was" if count == 1 else "were"
+    return [
+        f"> **{count} {noun} the removed branch {verb} deleted.** "
+        f"{'It' if count == 1 else 'Each'} sat on code this pull request changed, "
+        f"and every sentence of it described the flag as **{deleted}** and said "
+        "nothing else, so it described code that is gone. A comment is deleted "
+        "whole or not at all; this tool never rewrites one. The deleted "
+        "comments, by their line before this change:",
+        ">",
+        *[f"> - {_md_code(f'{path}:{line}')}: {_md_code(text)}" for path, line, text in rows[:20]],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
         "",
     ]
@@ -1245,6 +1429,150 @@ def _state_rows(bindings, kind: str) -> list[tuple[str, int, str]]:
     return rows
 
 
+def _type_checker_directive_lines(
+    rewritten: list[tuple[str, int, str]],
+    emptied: list[tuple[str, int, str]] = (),
+    removed: list[tuple[str, int, str]] = (),
+    deleted: list[tuple[str, int, str]] = (),
+) -> list[str]:
+    """The warning naming each type-checker directive (``@ts-expect-error``,
+    ``@ts-ignore``, ``# type: ignore``) whose type error this pull request may
+    have moved: those over code it rewrote, those kept above nothing because
+    deleting them would empty their block, and those removed with a
+    declaration whose value was inlined into its uses, and those removed with
+    the statements below them (``removed`` and ``deleted`` rows carry the line
+    before this pull request). Nothing, when there are none. A directive is
+    shown as written."""
+    count = len(rewritten) + len(emptied) + len(removed) + len(deleted)
+    if not count:
+        return []
+    one = count == 1
+
+    def items(rows: list[tuple[str, int, str]], when: str = "") -> list[str]:
+        return [
+            *[f"> - {_md_code(path)} line {line}{when}: {_md_code_as_written(text)}" for path, line, text in rows[:20]],
+            *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []),
+        ]
+
+    lines = [
+        f"> **⚠️ {count} type-checker {'directive needs' if one else 'directives need'} a type-checker run.** "
+        f"{'It' if one else 'Each'} silenced a type error on one line, and this pull request changed the code "
+        f"around {'it' if one else 'each'}. Only the type checker can tell where that error is now: an unused "
+        "`@ts-expect-error` fails TypeScript (`TS2578`), an unused `# type: ignore` fails mypy under "
+        "`warn_unused_ignores`, and an error that moved fails wherever it landed. Run the type checker on "
+        "this branch, and delete, move or restore each directive as the result requires.",
+    ]
+    if rewritten:
+        lines += [
+            ">",
+            "> Kept as they were, over code this pull request rewrote (a flag read replaced by its value, or "
+            "other code moved under the directive); the error may be gone, still there, or on another line:",
+            ">",
+            *items(rewritten),
+        ]
+    if emptied:
+        lines += [
+            ">",
+            "> Kept above nothing: the code each covered was deleted, and deleting the directive would leave "
+            f"its block empty, which some linters report (ESLint `no-empty`). {_unused_effect(emptied)} "
+            "delete each, and the block too if nothing needs it:",
+            ">",
+            *items(emptied),
+        ]
+    if removed:
+        lines += [
+            ">",
+            "> Removed: a type-checker directive was removed with the declaration it covered, or with a line "
+            "this pull request deleted from a statement that stays; the type error may now appear where the "
+            "value is used, or in what is left of the statement. Each line below is the file's before this "
+            "pull request:",
+            ">",
+            *items(removed, " before this pull request"),
+        ]
+    if deleted:
+        lines += [
+            ">",
+            "> Removed with the statements below it, which this pull request deleted. Deleting code can change "
+            "the types the code after it sees (a narrowing the deleted code made), so a type error may now "
+            "appear there. Each line below is the file's before this pull request:",
+            ">",
+            *items(deleted, " before this pull request"),
+        ]
+    return [*lines, ""]
+
+
+def _unused_effect(rows: list[tuple[str, int, str]]) -> str:
+    """What an unused directive of ``rows`` does: only ``@ts-expect-error``
+    fails the build when it suppresses nothing."""
+    expecting = sum("@ts-expect-error" in text for _, _, text in rows)
+    if not expecting:
+        return "Each suppresses nothing now;"
+    if expecting == len(rows):
+        return "An unused `@ts-expect-error` fails TypeScript (`TS2578`) until it goes;"
+    return "An unused `@ts-expect-error` fails TypeScript (`TS2578`) until it goes, and any other suppresses nothing;"
+
+
+def _kept_directive_lines(
+    changed: list[tuple[str, int, str]], empty_block: list[tuple[str, int, str]] = ()
+) -> list[str]:
+    """The callouts naming each next-line tool directive (``//nolint``,
+    ``eslint-disable-next-line``) this pull request kept: first those above
+    code it changed, then those kept only because deleting them would leave
+    their block empty. Nothing, when there are none. A directive is shown as
+    written, its inner spacing included."""
+
+    def items(rows: list[tuple[str, int, str]]) -> list[str]:
+        return [
+            *[f"> - {_md_code(path)} line {line}: {_md_code_as_written(text)}" for path, line, text in rows[:20]],
+            *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []),
+        ]
+
+    lines: list[str] = []
+    if changed:
+        count = len(changed)
+        one = count == 1
+        lines += [
+            f"> **ℹ️ {count} tool {'directive sits' if one else 'directives sit'} above code this pull "
+            "request changed.** "
+            f"{'It applies' if one else 'Each applies'} only to the line or statement directly below "
+            f"{'it' if one else 'its own'}, and the code under {'it' if one else 'each'} changed: rewritten "
+            "by this pull request, or moved under it when the code around it was rewritten. So "
+            f"{'it' if one else 'each'} may now suppress nothing, or something it never covered, and a "
+            "linter that reports unused suppressions (golangci-lint's `nolintlint`, ESLint's "
+            f"`--report-unused-disable-directives`) may fail on {'it' if one else 'them'}. This tool deletes such a directive "
+            "only when the statements below it were deleted and nothing it wrote took their place; check "
+            f"{'it' if one else 'each'} and delete {'it' if one else 'those'} nothing below still needs:",
+            ">",
+            *items(changed),
+            "",
+        ]
+    if empty_block:
+        count = len(empty_block)
+        one = count == 1
+        lines += [
+            f"> **ℹ️ {count} tool {'directive was' if one else 'directives were'} kept: deleting "
+            f"{'it' if one else 'them'} would empty the block.** "
+            f"The {'statement it applied to was' if one else 'statements they applied to were'} deleted, "
+            f"so {'it suppresses' if one else 'they suppress'} nothing now, but "
+            f"{'it is' if one else 'each is'} all that is left in {'its' if one else 'their'} block, and "
+            "some linters report an empty block (ESLint `no-empty`, staticcheck `SA9003` for a branch). "
+            f"Delete {'it' if one else 'each'}, and the block too if nothing needs it:",
+            ">",
+            *items(empty_block),
+            "",
+        ]
+    return lines
+
+
+def _md_code_as_written(value: str) -> str:
+    """:func:`_md_code` for one line shown as written: its inner spacing is kept."""
+    text = value.replace("\r", "").replace("\n", " ").strip()
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def _flag_state_comment_lines(
     removed: list[tuple[str, int, str]],
     kept_rows: list[tuple[str, int, str]],
@@ -1273,8 +1601,10 @@ def _flag_state_comment_lines(
             f"{'It describes' if count == 1 else 'Each describes'} the flag as "
             f"**{deleted}**, and the {deleted} branch is the one this pull request "
             "deleted, so the comment is now false rather than just out of date. "
-            "Comments are never edited by this tool; reword or delete "
-            f"{'it' if count == 1 else 'each'}:",
+            f"{'It was' if count == 1 else 'Each was'} kept because it also says "
+            "something else, is a doc comment, or does not sit on code this pull "
+            "request changed, and this tool deletes a comment whole but never "
+            f"rewrites one; reword or delete {'it' if count == 1 else 'each'}:",
             ">",
             *items(removed),
             "",
@@ -1287,7 +1617,7 @@ def _flag_state_comment_lines(
             "request kept; that is now unconditional.** The code "
             f"{'it describes' if count == 1 else 'they describe'} no longer depends "
             "on the flag, so a qualifier like \"only while the flag is "
-            f"{kept}\" no longer holds. Comments are never edited by this tool; "
+            f"{kept}\" no longer holds. This tool never rewrites a comment; "
             f"reword {'it' if count == 1 else 'each'}:",
             ">",
             *items(kept_rows),
@@ -1429,6 +1759,31 @@ def _marked_import_lines(marked: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+def _marked_local_lines(marked: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each Python local kept and marked ``# noqa: F841``,
+    or nothing.
+
+    The removal left the local unread, but its value reads a name or an
+    attribute, and reading an attribute can run code (a property, a lazy
+    settings object), so the assignment is not deleted.
+    """
+    if not marked:
+        return []
+    count = len(marked)
+    noun = "local variable was" if count == 1 else "local variables were"
+    return [
+        f"> **{count} {noun} kept and marked `# noqa: F841`.** Nothing reads "
+        "it any more, but its value reads an attribute or a name, and reading "
+        "an attribute can run code (a property, or a settings object that "
+        "configures itself on first use). This tool cannot tell whether it "
+        "does. If it does not, delete the line:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in marked[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _folded_detail(moved: int, new: int, repeated: int) -> str:
     """What a fold moved into the sibling, counted in ``Assert`` calls."""
     if not moved:
@@ -1437,6 +1792,22 @@ def _folded_detail(moved: int, new: int, repeated: int) -> str:
     if repeated:
         text += f", which also repeat {repeated} the sibling already makes"
     return text
+
+
+def _under(path: str, directories: tuple[str, ...]) -> bool:
+    """Whether the root-relative ``path`` is one of ``directories`` or inside one."""
+    return any(d in ("", ".") or path == d or path.startswith(d.rstrip("/") + "/") for d in directories)
+
+
+def _refusal_block(rows: tuple[tuple[str, int, str], ...], text: str) -> list[str]:
+    files = list(dict.fromkeys(path for path, _, _ in rows))
+    return [
+        f"> **ℹ️ {len(files)} {text}",
+        ">",
+        *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(code)}" for path, line, code in rows[:20]],
+        *([f"> - ...and {len(rows) - 20}{'+' if len(rows) >= 500 else ''} more line(s)"] if len(rows) > 20 else []),
+        "",
+    ]
 
 
 def _shown_rows(rows: tuple[tuple, ...], show) -> tuple[tuple, ...]:
@@ -1477,7 +1848,7 @@ def _shown_wrapper(wrapper: ConstantWrapper, show) -> ConstantWrapper:
 
 #: ``bindings`` kinds that announce a file's deletion: kept for a file the
 #: pull request deletes, which :func:`pr_body` otherwise names no more.
-ANNOUNCES_DELETION = frozenset({REMOVED_GATE, REMOVED_FEATURE_CLASS})
+ANNOUNCES_DELETION = frozenset({REMOVED_GATE, REMOVED_FEATURE_CLASS, DELETED_PASSTHROUGH})
 
 
 def deleted_files(diff: str) -> frozenset[str]:
@@ -1713,23 +2084,28 @@ def pr_body(
             "",
         ]
     if residue.refusals:
-        files = list(dict.fromkeys(path for path, _, _ in residue.refusals))
-        lines += [
-            f"> **ℹ️ {len(files)} file(s) still handle a refusal this pull request "
-            "removed.** The run deleted code that refused with a message, so the "
-            "server may no longer send it, but these lines still spell it: a mapping "
-            "from the response, a test that feeds it in, a description or comment "
-            "that promises it. Nothing here names the flag, so no scan above could "
-            "find them, and nothing was changed; check whether each may now be dead:",
-            ">",
-            *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}" for path, line, text in residue.refusals[:20]],
-            *(
-                [f"> - ...and {len(residue.refusals) - 20}{'+' if len(residue.refusals) >= 500 else ''} more line(s)"]
-                if len(residue.refusals) > 20
-                else []
-            ),
-            "",
-        ]
+        swept = tuple(show(directory) for directory in config.directories)
+        within = tuple(row for row in residue.refusals if _under(row[0], swept))
+        apart = tuple(row for row in residue.refusals if not _under(row[0], swept))
+        if within:
+            lines += _refusal_block(
+                within,
+                "file(s) still handle a refusal this pull request removed.** The run deleted "
+                "code that refused with a message, so the server may no longer send it, but "
+                "these lines still spell it: a mapping from the response, a test that feeds "
+                "it in, a description or comment that promises it. Nothing here names the "
+                "flag, so no scan above could find them, and nothing was changed; check "
+                "whether each may now be dead:",
+            )
+        if apart:
+            lines += _refusal_block(
+                apart,
+                "file(s) outside the swept directories still handle a refusal this pull "
+                "request removed; not examined.** The run deleted code that refused with a "
+                "message, and these lines, in a part of the repository this run does not "
+                "read, still spell it, as a client of that response might. They were left "
+                "exactly as they are; check whether each may now be dead:",
+            )
     if residue.wildcard_stubbed:
         lines += [
             f"> **⚠️ {len(residue.wildcard_stubbed)} test line(s) stub a read this "
@@ -1793,12 +2169,22 @@ def pr_body(
         and row not in removed_branch
         and stale_comments.describes_kept(row[2], code_key, candidate.treatment)
     ]
+    lines += _type_checker_directive_lines(
+        _state_rows(bindings, stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_KIND),
+        _state_rows(bindings, stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_EMPTY_BLOCK_KIND),
+        _state_rows(bindings, stale_comments.REMOVED_TYPE_CHECKER_DIRECTIVE_KIND),
+        _state_rows(bindings, stale_comments.DELETED_TYPE_CHECKER_DIRECTIVE_KIND),
+    )
     lines += _flag_state_comment_lines(
         removed_branch + _state_rows(bindings, stale_comments.REMOVED_BRANCH_KIND),
         kept_branch + _state_rows(bindings, stale_comments.KEPT_BRANCH_KIND),
         _state_rows(bindings, stale_comments.FLAG_STATE_KIND),
         deleted,
         kept,
+    )
+    lines += _kept_directive_lines(
+        _state_rows(bindings, stale_comments.KEPT_DIRECTIVE_KIND),
+        _state_rows(bindings, stale_comments.KEPT_DIRECTIVE_EMPTY_BLOCK_KIND),
     )
     # Each comment-only file with the lines naming the flag, so the reviewer
     # reads the sentence to fix here rather than searching for it. A file
@@ -2039,6 +2425,9 @@ def pr_body(
     marked_imports = [
         (path, text) for path, kind, text in bindings if kind == "marked import"
     ]
+    marked_locals = [
+        (path, text) for path, kind, text in bindings if kind == "marked local"
+    ]
     module_markers = [
         (path, text) for path, kind, text in bindings if kind == "module marker"
     ]
@@ -2089,6 +2478,7 @@ def pr_body(
         (path, text) for path, kind, text in bindings if kind == comment_sentences.REWORDED_KIND
     ]
     call_site_rows = _state_rows(bindings, call_site_comments.CALL_SITE_KIND)
+    deleted_branch_comments = _state_rows(bindings, stale_comments.DELETED_REMOVED_BRANCH_KIND)
     discarded_calls = [
         (path, text) for path, kind, text in bindings if kind == DISCARDED_CALL
     ]
@@ -2107,6 +2497,22 @@ def pr_body(
     kept_forwarders = [
         (path, text) for path, kind, text in bindings if kind == KEPT_FORWARDER
     ]
+    removed_constants = [
+        (path, text) for path, kind, text in bindings if kind == REMOVED_CONSTANT
+    ]
+    kept_constants = [
+        (path, text) for path, kind, text in bindings if kind == KEPT_CONSTANT
+    ]
+    inlined_constant_methods = [
+        (path, text) for path, kind, text in bindings if kind == INLINED_CONSTANT_METHOD
+    ]
+    kept_constant_methods = [
+        (path, text) for path, kind, text in bindings if kind == KEPT_CONSTANT_METHOD
+    ]
+    passthroughs = {
+        kind: [(path, text) for path, k, text in bindings if k == kind]
+        for kind in (DELETED_PASSTHROUGH, KEPT_PASSTHROUGH, NAMED_PASSTHROUGH)
+    }
     readiness = [
         b for b in bindings if b[1] in (REMOVED_GATE, REMOVED_GUARD, KEPT_GUARD, NAMED_IN_COMMENT, EDITED_COMMENT)
     ]
@@ -2131,8 +2537,9 @@ def pr_body(
     bindings = tuple(b for b in bindings if b[1] not in REPORTED_BINDING_KINDS)
     lines += _unread_parameter_lines(unread_parameters)
     lines += _unread_member_lines(
-        [m for m in unread_members if not m[0].endswith((".dart", *_JVM_SUFFIXES))]
+        [m for m in unread_members if not m[0].endswith((".dart", ".cs", *_JVM_SUFFIXES))]
     )
+    lines += _unread_csharp_field_lines([m for m in unread_members if m[0].endswith(".cs")])
     lines += _unread_dart_field_lines([m for m in unread_members if m[0].endswith(".dart")])
     lines += _unread_jvm_lines(
         [m for m in unread_members if m[0].endswith(_JVM_SUFFIXES)],
@@ -2146,6 +2553,11 @@ def pr_body(
     lines += _removed_dart_field_lines([m for m in removed_members if m[0].endswith(".dart")])
     lines += _removed_constructor_lines(removed_parameters, changed_constructors)
     lines += _forwarder_lines(inlined_forwarders, kept_forwarders)
+    lines += _constant_parameter_lines(removed_constants, kept_constants)
+    lines += _constant_method_lines(inlined_constant_methods, kept_constant_methods)
+    lines += _passthrough_lines(
+        passthroughs[DELETED_PASSTHROUGH], passthroughs[KEPT_PASSTHROUGH], passthroughs[NAMED_PASSTHROUGH]
+    )
     lines += _failing_assertion_lines(failing_assertions)
     lines += _test_scaffolding_lines(vacuous_assertions, stale_titles)
     lines += _constant_guard_lines(constant_guards)
@@ -2187,12 +2599,14 @@ def pr_body(
     lines += _dropped_argument_lines(dropped_arguments)
     lines += _emptied_override_lines(emptied)
     lines += _removed_comment_lines(removed_comments)
+    lines += _deleted_removed_branch_lines(deleted_branch_comments, deleted)
     lines += _reworded_comment_lines(reworded_comments)
     lines += _call_site_comment_lines(call_site_rows)
     lines += _declared_load_lines(declared_loads)
     lines += _removed_feature_class_lines(feature_classes)
     lines += _bare_import_lines(bare_imports)
     lines += _marked_import_lines(marked_imports)
+    lines += _marked_local_lines(marked_locals)
     lines += _module_marker_lines(module_markers)
     if bindings:
         # A THIRD case alongside `stranded`, sharing its reasoning — sound by
@@ -2280,10 +2694,9 @@ def pr_body(
             )
         if local_function_count:
             sentences.append(
-                "A C# local function is deleted only when nothing else in its "
-                "file still names it, not even in a string or a comment; one "
-                "carrying an attribute, sharing its name with a method, or "
-                "declared beside a preprocessor directive is never touched."
+                "A C# local function is deleted only when its last call was "
+                "in code this cleanup removed and nothing left where it is "
+                "visible still names it."
             )
         if function_count:
             sentences.append(
@@ -2339,6 +2752,8 @@ def pr_body(
         ]
     mocked_tests = [(path, text) for path, kind, text in test_doubles if kind == "test"]
     setter_tests = [(path, text) for path, kind, text in test_doubles if kind == SETTER_TEST]
+    default_tests = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST]
+    default_kept = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST_KEPT]
     sibling_tests = [(path, text) for path, kind, text in test_doubles if kind == SIBLING_TEST]
     own_tests = [(path, text) for path, kind, text in test_doubles if kind == OWN_TEST]
     emptied_suites = [(path, text) for path, kind, text in test_doubles if kind == EMPTIED_SUITE]
@@ -2351,6 +2766,9 @@ def pr_body(
     counts = [(path, text) for path, kind, text in test_doubles if kind == COUNT_WORD]
     renamed_methods = [
         (path, *[*text.split("\n", 2), ""][:3]) for path, kind, text in test_doubles if kind == RENAMED_METHOD and "\n" in text
+    ]
+    renamed_for_gate = [
+        (path, *[*text.split("\n", 2), ""][:3]) for path, kind, text in test_doubles if kind == RENAMED_FOR_GATE and "\n" in text
     ]
     gate_named = [(path, *text.split(": ", 1)) for path, kind, text in test_doubles if kind == GATE_NAMED and ": " in text]
     duplicates = [(path, *text.split(": ", 1)) for path, kind, text in test_doubles if kind == DUPLICATE_TEST and ": " in text]
@@ -2377,6 +2795,37 @@ def pr_body(
                 f"> - {_md_code(path)} — {_md_code(text)}"
                 for path, text in mocked_tests[:20]
             ],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if default_tests:
+        count = len(default_tests)
+        noun = "test was" if count == 1 else "tests were"
+        lines += [
+            f"> **⚠️ {count} {noun} deleted without stubbing the flag.** Each built "
+            "a loose test double of the type the flag is read through (or a "
+            "`SutProvider` of a class that reads it) and never stubbed this flag, "
+            "so the read answered the double's default, `false`: the branch this "
+            "pull request deletes. A test that also exercises something else "
+            "loses that coverage too; check that each one is about this flag:",
+            ">",
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in default_tests[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if default_kept:
+        count = len(default_kept)
+        noun = "test relies" if count == 1 else "tests rely"
+        lines += [
+            f"> **⚠️ {count} {noun} on the flag being off, and {'was' if count == 1 else 'were'} kept.** "
+            "Each builds a loose test double of the type the flag is read through "
+            "(or a `SutProvider` of a class that reads it) and never stubs this "
+            "flag, so before this pull request the read answered `false`. With the "
+            "flag now always on, a test whose assertions depended on the off "
+            "branch will fail; one that only exercises something else still "
+            "passes. Your CI decides: delete or update those that fail:",
+            ">",
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in default_kept[:20]],
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
@@ -2549,6 +2998,25 @@ def pr_body(
                 f"> - {_md_code(path)}: {_md_code(old)} → {_md_code(new)}"
                 + (f" (the old name is still written in {written})" if written else "")
                 for path, old, new, written in renamed_methods[:20]
+            ],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if renamed_for_gate:
+        count = len(renamed_for_gate)
+        noun = "kept test was" if count == 1 else "kept tests were"
+        lines += [
+            f"> **{count} {noun} renamed for the gate {'it' if count == 1 else 'each'} still sets.** "
+            f"{'Its' if count == 1 else 'Each'} name spoke of several gates at once (`Either`, `Both` or "
+            "`Any`), and this pull request removes one of them. The test now sets exactly one other "
+            "gate's fake, to the state its name gave, so the name says that gate instead, spelled from "
+            "the fake's type. No code or configuration spells the old name; where a document still "
+            "does, it is listed under the rename, for you to update:",
+            ">",
+            *[
+                f"> - {_md_code(path)}: {_md_code(old)} → {_md_code(new)}"
+                + (f" (the old name is still written in {written})" if written else "")
+                for path, old, new, written in renamed_for_gate[:20]
             ],
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
@@ -2818,8 +3286,8 @@ _WRAPPER_NOTES = ("sibling", "shared", "doc-reference", "residue", "residue-kept
 _TRIVIAL_ASSERTION = "assertion"
 #: Test-double removal kinds that are not a mock line.
 _NOT_MOCK_LINES = (
-    TEST, SETTER_TEST, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
-    FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
+    TEST, SETTER_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
+    FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, RENAMED_FOR_GATE, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
 )
 
 
@@ -3157,6 +3625,19 @@ def note_removed_comments(bindings: tuple[tuple[str, str, str], ...]) -> None:
         )
 
 
+def note_deleted_removed_branch_comments(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log the comments this run deleted because every sentence of them
+    described the branch it removed; the dry run's only outlet besides the
+    diff."""
+    rows = [
+        f"{path}:{text}"
+        for path, kind, text in bindings
+        if kind == stale_comments.DELETED_REMOVED_BRANCH_KIND
+    ]
+    if rows:
+        logger.info("%d comment(s) describing only the removed branch deleted: %s", len(rows), "; ".join(rows))
+
+
 def note_reworded_comments(bindings: tuple[tuple[str, str, str], ...]) -> None:
     """Log the comments this run cut down to their remaining sentences; the
     dry run's only outlet besides the diff."""
@@ -3185,10 +3666,39 @@ def note_flag_state_comments(bindings: tuple[tuple[str, str, str], ...]) -> None
         (stale_comments.REMOVED_BRANCH_KIND, "describe behaviour this run removed"),
         (stale_comments.KEPT_BRANCH_KIND, "describe the branch this run kept, now unconditional"),
         (stale_comments.FLAG_STATE_KIND, "beside the changes describe a flag's state"),
+        (stale_comments.KEPT_DIRECTIVE_KIND, "are tool directives above code this run changed"),
+        (stale_comments.KEPT_DIRECTIVE_EMPTY_BLOCK_KIND, "are tool directives kept: deleting them would empty the block"),
     ):
         rows = [f"{path}:{text}" for path, row_kind, text in bindings if row_kind == kind]
         if rows:
             logger.info("%d comment(s) %s (kept): %s", len(rows), what, "; ".join(rows))
+    # The type-checker rows are the pull request's warning, and say what
+    # happened to each directive: a warning here too.
+    for kind, what in (
+        (
+            stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_KIND,
+            "type-checker directive(s) kept over code this run rewrote; run the type checker",
+        ),
+        (
+            stale_comments.KEPT_TYPE_CHECKER_DIRECTIVE_EMPTY_BLOCK_KIND,
+            "type-checker directive(s) kept above nothing (deleting them would empty the block); "
+            "run the type checker",
+        ),
+        (
+            stale_comments.REMOVED_TYPE_CHECKER_DIRECTIVE_KIND,
+            "type-checker directive(s) removed with the declaration it covered, or with a line deleted from "
+            "a statement that stays (line before this run); the type error may now appear where the value is "
+            "used, or in what is left of the statement",
+        ),
+        (
+            stale_comments.DELETED_TYPE_CHECKER_DIRECTIVE_KIND,
+            "type-checker directive(s) removed with the statements below it (line before this run); "
+            "deleting them may change the types the code after them sees",
+        ),
+    ):
+        rows = [f"{path}:{text}" for path, row_kind, text in bindings if row_kind == kind]
+        if rows:
+            logger.warning("%d %s: %s", len(rows), what, "; ".join(rows))
 
 
 def note_removed_defaults(bindings: tuple[tuple[str, str, str], ...]) -> None:
@@ -3253,7 +3763,7 @@ def note_family_doubles(test_doubles: tuple[tuple[str, str, str], ...]) -> None:
     false_titles = [(p, t) for p, kind, t in test_doubles if kind == FALSE_TITLE]
     facts = [(p, t) for p, kind, t in test_doubles if kind == THEORY_FACT]
     counts = [(p, t) for p, kind, t in test_doubles if kind == COUNT_WORD]
-    renamed = [(p, t) for p, kind, t in test_doubles if kind == RENAMED_METHOD]
+    renamed = [(p, t) for p, kind, t in test_doubles if kind in (RENAMED_METHOD, RENAMED_FOR_GATE)]
     gate_named = [(p, t) for p, kind, t in test_doubles if kind == GATE_NAMED]
     duplicates = [(p, t) for p, kind, t in test_doubles if kind == DUPLICATE_TEST]
     folded = [(p, t) for p, kind, t in test_doubles if kind == FOLDED_TEST]
@@ -3294,7 +3804,7 @@ def note_family_doubles(test_doubles: tuple[tuple[str, str, str], ...]) -> None:
         )
     if renamed:
         logger.warning(
-            "%d kept test%s renamed without the removed gate's state: %s",
+            "%d kept test%s renamed for the removed gate: %s",
             len(renamed),
             "" if len(renamed) == 1 else "s",
             "; ".join(f"{p}: {_one_line(t.replace(chr(10), ' -> '))}" for p, t in renamed),

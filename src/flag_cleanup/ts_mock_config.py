@@ -156,6 +156,91 @@ def everything_mocked(repo_dir: str, *, automock_only: bool = False) -> bool:
     return found
 
 
+#: The tokens a JS/TS runner config may spell and still be read precisely,
+#: entry by entry (``ts_driven_clients._aliases_in`` reads its aliases and
+#: mappers; a setup file's own mock calls are scanned like any test's).
+_PRECISE_TOKENS = frozenset({"alias", "namemapper", "setupfiles"})
+
+
+#: Spellings (outside comments, any case) that resolve modules by code: a
+#: Vite alias's `customResolver` and a plugin's `resolveId` hook.
+_RESOLVING_TOKENS = ("customresolver", "resolveid")
+
+
+def remap_configs(repo_dir: str) -> tuple[Path, ...] | None:
+    """When :func:`everything_mocked` holds only because JS or TS runner
+    configs spell an alias, a ``moduleNameMapper`` or setup files: those
+    configs, for a caller that applies their entries itself. ``()`` when
+    nothing makes it hold; ``None`` when anything else does (automock, a
+    preset, a resolver, ``moduleDirectories``/``modulePaths``, ``projects``,
+    a JSON or ``package.json`` config, a script's flags, a config this cannot
+    read)."""
+    from flag_cleanup import source_index
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+
+    if not everything_mocked(repo_dir):
+        return ()
+    if everything_mocked(repo_dir, automock_only=True):
+        return None
+    root = source_index.checkout_root(repo_dir)
+    files = source_files(Path(root), {".json", ".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"}, _SKIP_DIRS)
+    texts: dict[Path, str | None] = {}
+    for path in files:
+        if path.name == "package.json" or _CONFIG_NAME.match(path.name) or _VITE_NAME.match(path.name):
+            try:
+                texts[path] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                texts[path] = None
+    vitest = any(
+        re.match(r"vitest.*\.config\.|vitest\.workspace\.", path.name, re.IGNORECASE) for path in files
+    ) or any(path.name == "package.json" and text is not None and _uses_vitest(text) for path, text in texts.items())
+    found: list[Path] = []
+    for path, text in texts.items():
+        package = path.name == "package.json"
+        if _VITE_NAME.match(path.name) and not vitest:
+            continue
+        if text is None:
+            return None
+        if not _file_mocks(text, package, path.suffix == ".json"):
+            continue
+        if package or path.suffix == ".json":
+            return None
+        lowered = _without_comments(text, path).lower()
+        spelled = {token for token in _TOKENS if token in lowered}
+        if not spelled <= _PRECISE_TOKENS:
+            return None
+        if any(token in lowered for token in _RESOLVING_TOKENS):
+            # An alias entry's `customResolver`, or a plugin's `resolveId`,
+            # resolves by code this does not run.
+            return None
+        # Every spelling must be a plain key the alias reader reads
+        # (`alias:`, `moduleNameMapper:`, `setupFiles:`); a computed one
+        # (`['module' + 'NameMapper']`) or one in prose it would not see.
+        for token in spelled:
+            every = len(re.findall(token, lowered))
+            keys = len(re.findall(r"(?<![\w$'\"`])\w*" + token + r"\w*\s*:", lowered))
+            if every != keys:
+                return None
+        found.append(path)
+    return tuple(found)
+
+
+def _without_comments(text: str, path: Path) -> str:
+    """``text`` with its comments blanked: prose that names an alias is not one.
+    Unparsable text stays as it is (every spelling then counts)."""
+    from flag_cleanup import ts_syntax
+
+    try:
+        root = ts_syntax._parse(text, "ts")
+    except Exception:  # noqa: BLE001 - a parse failure keeps every spelling
+        return text
+    data = bytearray(text.encode("utf-8"))
+    for node in ts_syntax._walk(root):
+        if node.type == "comment":
+            data[node.start_byte:node.end_byte] = b" " * (node.end_byte - node.start_byte)
+    return data.decode("utf-8", "replace")
+
+
 def _uses_vitest(text: str) -> bool:
     """Whether a ``package.json`` names vitest in its dependencies or scripts."""
     try:

@@ -44,6 +44,9 @@ from flag_cleanup.failing_assertions import FLAG_VALUE_ASSERTION
 from flag_cleanup import (
     constant_wrappers,
     cross_file_keys,
+    constant_args_csharp,
+    constant_method_csharp,
+    passthrough_csharp,
     forwarder_csharp,
     git_ops,
     github_ops,
@@ -915,6 +918,9 @@ def _dry_run_caveats(
     removed_ctor = sum(1 for _, kind, _ in bindings if kind == "removed parameter")
     removed_members = sum(1 for _, kind, _ in bindings if kind == "removed member")
     removed_comments = sum(1 for _, kind, _ in bindings if kind == "removed comment")
+    deleted_branch_comments = sum(
+        1 for _, kind, _ in bindings if kind == stale_comments.DELETED_REMOVED_BRANCH_KIND
+    )
     reworded_comments = sum(1 for _, kind, _ in bindings if kind == comment_sentences.REWORDED_KIND)
     renamed_tests = sum(1 for _, kind, _ in bindings if kind == RENAMED_TEST)
     scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE))
@@ -933,6 +939,13 @@ def _dry_run_caveats(
     hoisted_calls = sum(1 for _, kind, _ in bindings if kind == HOISTED_CALL)
     inlined_forwarders = sum(1 for _, kind, _ in bindings if kind == forwarder_csharp.INLINED)
     kept_forwarders = sum(1 for _, kind, _ in bindings if kind == forwarder_csharp.KEPT)
+    removed_constants = sum(1 for _, kind, _ in bindings if kind == constant_args_csharp.REMOVED)
+    kept_constants = sum(1 for _, kind, _ in bindings if kind == constant_args_csharp.KEPT)
+    inlined_methods = sum(1 for _, kind, _ in bindings if kind == constant_method_csharp.INLINED)
+    kept_methods = sum(1 for _, kind, _ in bindings if kind == constant_method_csharp.KEPT)
+    deleted_steps = sum(1 for _, kind, _ in bindings if kind == passthrough_csharp.DELETED)
+    kept_steps = sum(1 for _, kind, _ in bindings if kind == passthrough_csharp.KEPT)
+    named_steps = sum(1 for _, kind, _ in bindings if kind == passthrough_csharp.NAMED)
     state_comments = sum(
         1 for _, kind, _ in bindings
         if kind
@@ -947,6 +960,7 @@ def _dry_run_caveats(
         len(bindings) - unread - unread_members - unread_ctor - unread_bindings - emptied - dropped
         - left_out
         - removed_ctor - removed_members - changed_ctor - kept_locals - unread_locals - removed_comments - reworded_comments
+        - deleted_branch_comments
         - failing
         - state_comments
         - call_site
@@ -963,11 +977,30 @@ def _dry_run_caveats(
         - hoisted_calls
         - inlined_forwarders
         - kept_forwarders
+        - removed_constants
+        - kept_constants
+        - inlined_methods
+        - kept_methods
+        - deleted_steps
+        - kept_steps
+        - named_steps
     )
     if inlined_forwarders:
         notes.append(f"{inlined_forwarders} helper(s) left only forwarding a call would be inlined")
     if kept_forwarders:
         notes.append(f"{kept_forwarders} helper(s) left only forwarding a call would be kept (reported)")
+    if removed_constants:
+        notes.append(f"{removed_constants} parameter(s) passed one literal everywhere would be removed")
+    if kept_constants:
+        notes.append(f"{kept_constants} parameter(s) passed one literal everywhere would be kept (reported)")
+    if inlined_methods:
+        notes.append(f"{inlined_methods} method(s) returning one literal would be inlined")
+    if kept_methods:
+        notes.append(f"{kept_methods} method(s) returning one literal would be kept (reported)")
+    if deleted_steps:
+        notes.append(f"{deleted_steps} pipeline step(s) left only calling the next one would be deleted")
+    if kept_steps:
+        notes.append(f"{kept_steps} pipeline step(s) left only calling the next one would be kept (reported)")
     if declared_calls:
         notes.append(
             f"{declared_calls} discarded call(s) to a name listed in side-effect-free-calls "
@@ -1012,6 +1045,10 @@ def _dry_run_caveats(
         notes.append(f"{removed_members} private field(s) would be removed")
     if removed_comments:
         notes.append(f"{removed_comments} comment(s) naming only this flag would be removed")
+    if deleted_branch_comments:
+        notes.append(
+            f"{deleted_branch_comments} comment(s) describing only the removed branch would be deleted"
+        )
     if reworded_comments:
         notes.append(f"{reworded_comments} comment(s) would be reworded, the sentences naming this flag cut")
     if state_comments:
@@ -1041,6 +1078,9 @@ def _dry_run_caveats(
     dart_members = sum(
         1 for path, kind, _ in bindings if kind == "unread member" and path.endswith(".dart")
     )
+    cs_members = sum(
+        1 for path, kind, _ in bindings if kind == "unread member" and path.endswith(".cs")
+    )
     jvm_members = sum(
         1
         for path, kind, _ in bindings
@@ -1053,11 +1093,13 @@ def _dry_run_caveats(
         if kind == "unread constructor parameter" and path.endswith((".java", ".kt", ".kts"))
     )
     unread_ctor -= jvm_ctor
-    if unread_members - dart_members - (jvm_members - jvm_ctor):
+    if unread_members - dart_members - cs_members - (jvm_members - jvm_ctor):
         notes.append(
-            f"{unread_members - dart_members - (jvm_members - jvm_ctor)} TypeScript/JavaScript "
+            f"{unread_members - dart_members - cs_members - (jvm_members - jvm_ctor)} TypeScript/JavaScript "
             "private member(s) would be left unread (TS6133/TS6138)"
         )
+    if cs_members:
+        notes.append(f"{cs_members} C# private field(s) would be left unread (IDE0052)")
     if jvm_members:
         notes.append(
             f"{jvm_members} Java/Kotlin private member(s) or constructor parameter(s) would be "
@@ -1095,6 +1137,7 @@ def _dry_run_caveats(
     false_titles = sum(1 for _, kind, _ in test_doubles if kind == "false title")
     facts = sum(1 for _, kind, _ in test_doubles if kind == "theory made a fact")
     renamed_methods = sum(1 for _, kind, _ in test_doubles if kind == "renamed test method")
+    renamed_for_gate = sum(1 for _, kind, _ in test_doubles if kind == "test renamed for the gate left")
     gate_named = sum(1 for _, kind, _ in test_doubles if kind == "named for the gate")
     duplicates = sum(1 for _, kind, _ in test_doubles if kind == "may duplicate")
     folded = sum(1 for _, kind, _ in test_doubles if kind == "folded into a sibling")
@@ -1104,6 +1147,8 @@ def _dry_run_caveats(
         notes.append(f"{facts} [Theory] test(s) left with one row would become [Fact]s")
     if renamed_methods:
         notes.append(f"{renamed_methods} kept test(s) would be renamed without the removed gate's state")
+    if renamed_for_gate:
+        notes.append(f"{renamed_for_gate} kept test(s) named for several gates would be renamed for the gate left")
     if gate_named or false_titles:
         notes.append(
             f"{gate_named + false_titles} kept test(s) would still be named for the removed gate's "
@@ -1131,7 +1176,7 @@ def _dry_run_caveats(
         notes.append(f"{flag_value} assertion(s) of the flag's own value would be deleted")
     mock_lines = (
         len(test_doubles) - removed_tests - sibling_tests - pinned - phases - flag_value
-        - false_titles - facts - renamed_methods - gate_named - duplicates - folded - rows - rebuilt
+        - false_titles - facts - renamed_methods - renamed_for_gate - gate_named - duplicates - folded - rows - rebuilt
     )
     if mock_lines:
         notes.append(

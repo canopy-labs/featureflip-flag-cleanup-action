@@ -1,0 +1,113 @@
+# Reader templates for a Go accessor whose key is not its first argument and is
+# a constant declared in ANOTHER file: `GetFlagEnabled[2]` is
+# `GetFlagEnabled(ctx, store, flags.NewCheckout)` or, in the declaring package,
+# `GetFlagEnabled(ctx, store, NewCheckout)`. See `go_xconst.toml` for the
+# placeholders and `go_key_positions.toml` for the marker and the comment
+# filter. `rule_synthesis.cross_file_key_rules` clones each block once per
+# proven reference and per positioned accessor, the statement delete before
+# the read as everywhere in Go; `cross_file_go._read_call` is the proof, and
+# accepts exactly this slot. Never run as written.
+
+[[rules]]
+# xconst: qualified
+name = "xconst_qualified_delete_discarded_key_at_position_statement"
+# accessor-template: key-position
+query = """(
+  (expression_statement
+    (call_expression
+      function: [(selector_expression field: (field_identifier) @sdk_fn)
+                 (identifier) @sdk_fn]
+      arguments: (argument_list
+        . __KEY_POSITION__(selector_expression
+            operand: (identifier) @key_owner
+            field: (field_identifier) @key_member)))) @statement
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "statement"
+replace = ""
+holes = []
+
+[[rules.filters]]
+contains = """((argument_list) @arg_list)"""
+at_most = 1
+
+[[rules.filters]]
+not_contains = ["""((unary_expression) @receive_or_negation)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+# xconst: qualified
+name = "xconst_qualified_key_at_position"
+# accessor-template: key-position
+query = """(
+  (call_expression
+    function: [(selector_expression field: (field_identifier) @sdk_fn)
+               (identifier) @sdk_fn]
+    arguments: (argument_list
+      . __KEY_POSITION__(selector_expression
+            operand: (identifier) @key_owner
+            field: (field_identifier) @key_member))) @call
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+# xconst: bare
+name = "xconst_bare_delete_discarded_key_at_position_statement"
+# accessor-template: key-position
+query = """(
+  (expression_statement
+    (call_expression
+      function: [(selector_expression field: (field_identifier) @sdk_fn)
+                 (identifier) @sdk_fn]
+      arguments: (argument_list
+        . __KEY_POSITION__(identifier) @key_member))) @statement
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "statement"
+replace = ""
+holes = []
+
+[[rules.filters]]
+contains = """((argument_list) @arg_list)"""
+at_most = 1
+
+[[rules.filters]]
+not_contains = ["""((unary_expression) @receive_or_negation)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+# xconst: bare
+name = "xconst_bare_key_at_position"
+# accessor-template: key-position
+query = """(
+  (call_expression
+    function: [(selector_expression field: (field_identifier) @sdk_fn)
+               (identifier) @sdk_fn]
+    arguments: (argument_list
+      . __KEY_POSITION__(identifier) @key_member)) @call
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
