@@ -39,6 +39,12 @@ class Read:
     #: literal at this position (``Boolean.class``), C# and Python the default value
     #: (a ``true``/``false`` literal) at this position.
     boolean_argument: int | None = None
+    #: Method name -> the argument position of the default value the read is handed
+    #: (what it returns when it cannot evaluate). Go only, and only where documented.
+    defaults: dict[str, int] | None = None
+    #: Methods of the type that answer whether the client can evaluate yet
+    #: (LaunchDarkly's ``Initialized()``), taking nothing. Go only.
+    ready: tuple[str, ...] = ()
 
 
 def _same(position: int, *names: str) -> dict[str, int]:
@@ -113,7 +119,18 @@ CSHARP: tuple[Read, ...] = (
 GO: tuple[Read, ...] = (
     # LaunchDarkly Go server: (*LDClient).BoolVariation(key string, context ldcontext.Context, defaultVal bool) (bool, error)
     # https://pkg.go.dev/github.com/launchdarkly/go-server-sdk/v7#LDClient.BoolVariation
-    Read("LaunchDarkly", "LDClient", ("github.com/launchdarkly/go-server-sdk", "gopkg.in/launchdarkly/go-server-sdk.v5"), _same(0, "BoolVariation")),
+    # (*LDClient).BoolVariationCtx(ctx context.Context, key string, context ldcontext.Context, defaultVal bool) (bool, error)
+    # https://pkg.go.dev/github.com/launchdarkly/go-server-sdk/v7#LDClient.BoolVariationCtx
+    # (*LDClient).Initialized() bool: false until the client can evaluate, when every read returns its default.
+    # https://pkg.go.dev/github.com/launchdarkly/go-server-sdk/v7#LDClient.Initialized
+    Read(
+        "LaunchDarkly",
+        "LDClient",
+        ("github.com/launchdarkly/go-server-sdk", "gopkg.in/launchdarkly/go-server-sdk.v5"),
+        {"BoolVariation": 0, "BoolVariationCtx": 1},
+        defaults={"BoolVariation": 2, "BoolVariationCtx": 3},
+        ready=("Initialized",),
+    ),
     # OpenFeature Go: (*Client).BooleanValue(ctx context.Context, flag string, defaultValue bool, evalCtx EvaluationContext, …): the flag is second.
     # https://pkg.go.dev/github.com/open-feature/go-sdk/openfeature#Client.BooleanValue
     Read("OpenFeature", "Client", ("github.com/open-feature/go-sdk/openfeature",), _same(1, "BooleanValue")),
@@ -131,6 +148,84 @@ GO: tuple[Read, ...] = (
     # https://featureflip.io/docs/sdks/go/
     Read("Featureflip", "Client", ("github.com/canopy-labs/featureflip-go",), _same(0, "BoolVariation")),
 )
+
+#: Go functions of an SDK or the standard library that only build a value (no shared state,
+#: no I/O, no callback kept to run later): an argument made by one has no effect a fold could
+#: drop. Import-path pattern (a ``/vN`` element allowed where the SDK has one) -> (the
+#: package clause an unaliased import binds, the function names). Each verified in source.
+GO_PURE_CALLS: dict[str, tuple[str, frozenset[str]]] = {
+    # https://pkg.go.dev/context#Background, #TODO
+    r"context": ("context", frozenset({"Background", "TODO"})),
+    # https://pkg.go.dev/github.com/launchdarkly/go-sdk-common/v3/ldcontext (constructors.go,
+    # builder_simple.go, builder_multi.go in v3.3.0/v3.6.0: local builders and struct literals)
+    r"github\.com/launchdarkly/go-sdk-common(/v\d+)?/ldcontext": (
+        "ldcontext",
+        # `Kind` is `type Kind string`: a conversion. Not `Builder.TryBuild`: it returns
+        # `(Context, error)`, which Go spreads only as a call's sole argument, never beside a key.
+        frozenset({"New", "NewWithKind", "NewMulti", "NewBuilder", "NewBuilderWithCapacity", "NewBuilderFromContext", "NewMultiBuilder", "Kind"}),
+    ),
+    # https://pkg.go.dev/github.com/launchdarkly/go-sdk-common/v3/ldvalue (struct literals)
+    r"github\.com/launchdarkly/go-sdk-common(/v\d+)?/ldvalue": ("ldvalue", frozenset({"Null", "Bool", "Int", "Float64", "String"})),
+    # https://pkg.go.dev/github.com/open-feature/go-sdk/openfeature#NewEvaluationContext (v1.20.0:
+    # copies the attribute map into a new struct), #NewTargetlessEvaluationContext
+    r"github\.com/open-feature/go-sdk/openfeature": (
+        "openfeature",
+        frozenset({"NewEvaluationContext", "NewTargetlessEvaluationContext"}),
+    ),
+    # https://pkg.go.dev/github.com/Unleash/unleash-client-go/v4#WithContext, #WithFallback (v4.5.0
+    # config.go: a closure storing the value). NOT WithFallbackFunc: the client calls that
+    # callback when it evaluates (client.go, `opts.fallbackFunc(featureName, ctx)`).
+    r"github\.com/Unleash/unleash-client-go(/v\d+)?": ("unleash", frozenset({"WithContext", "WithFallback"})),
+}
+
+#: Methods that only change a builder of an SDK's own (and return it, or the value it built):
+#: pure when the builder is one the same expression just made with a :data:`GO_PURE_CALLS`
+#: constructor, never on a builder held anywhere else. (import-path pattern, type) -> names.
+GO_PURE_BUILDERS: dict[tuple[str, str], frozenset[str]] = {
+    (r"github\.com/launchdarkly/go-sdk-common(/v\d+)?/ldcontext", "Builder"): frozenset(
+        {"Kind", "Key", "Name", "Anonymous", "SetString", "SetBool", "SetInt", "SetFloat64", "SetValue", "Private", "Build"}
+    ),
+    (r"github\.com/launchdarkly/go-sdk-common(/v\d+)?/ldcontext", "MultiBuilder"): frozenset({"Add", "Build"}),
+}
+
+#: SDK types that are function types (a value of one is code the SDK calls when it reads):
+#: Unleash v4.5.0 config.go `type FeatureOption func(*featureOption)`, `type FallbackFunc
+#: func(…) bool`, `type VariantOption func(*variantOption)`; OpenFeature v1.20.0 client.go
+#: `type Option func(*EvaluationOptions)`. Import-path pattern -> type names.
+GO_SDK_FUNCTION_TYPES: dict[str, frozenset[str]] = {
+    r"github\.com/Unleash/unleash-client-go(/v\d+)?": frozenset({"FeatureOption", "FallbackFunc", "VariantOption"}),
+    r"github\.com/open-feature/go-sdk/openfeature": frozenset({"Option"}),
+}
+
+
+def go_sdk_function_type(import_path: str, name: str) -> bool:
+    return any(re.fullmatch(pattern, import_path) and name in names for pattern, names in GO_SDK_FUNCTION_TYPES.items())
+
+
+#: The constructors that make each builder type.
+GO_BUILDER_CONSTRUCTORS: dict[str, tuple[str, str]] = {
+    "NewBuilder": ("ldcontext", "Builder"),
+    "NewBuilderWithCapacity": ("ldcontext", "Builder"),
+    "NewBuilderFromContext": ("ldcontext", "Builder"),
+    "NewMultiBuilder": ("ldcontext", "MultiBuilder"),
+}
+
+
+def go_pure_call(import_path: str, name: str) -> bool:
+    return any(re.fullmatch(pattern, import_path) and name in names for pattern, (_, names) in GO_PURE_CALLS.items())
+
+
+def go_pure_clause(import_path: str) -> str | None:
+    """The package clause of a :data:`GO_PURE_CALLS` package, or None."""
+    return next((clause for pattern, (clause, _) in GO_PURE_CALLS.items() if re.fullmatch(pattern, import_path)), None)
+
+
+def go_builder_method(import_path: str, type_name: str, method: str) -> bool:
+    return any(
+        re.fullmatch(pattern, import_path) and kind == type_name and method in names
+        for (pattern, kind), names in GO_PURE_BUILDERS.items()
+    )
+
 
 #: Python. The origins are modules the receiver's class is imported from.
 PYTHON: tuple[Read, ...] = (
@@ -234,13 +329,24 @@ class LibraryMethod:
     returns: str
     #: For a boolean read under a key: the key's argument position.
     key: int | None = None
+    #: For such a read: the position of the value it returns when the store holds no
+    #: value under the key (``getBoolean(key, defValue)``). The signature types it, and
+    #: it cannot change which key is read.
+    default: int | None = None
+    #: A query of the store under a key that reads no value and changes nothing
+    #: (``contains(key)``): the key's argument position.
+    lookup: int | None = None
 
 
 #: JVM library methods (Java and Kotlin). Exact signatures only, each one documented by
 #: its library; a method whose return type depends on its arguments is never listed.
 JVM_LIBRARY: tuple[LibraryMethod, ...] = (
     # android.content.SharedPreferences: boolean getBoolean(String key, boolean defValue)
-    LibraryMethod("android.content.SharedPreferences", "getBoolean", 2, "boolean", key=0),
+    # https://developer.android.com/reference/android/content/SharedPreferences#getBoolean(java.lang.String,%20boolean)
+    LibraryMethod("android.content.SharedPreferences", "getBoolean", 2, "boolean", key=0, default=1),
+    # android.content.SharedPreferences: boolean contains(String key)
+    # https://developer.android.com/reference/android/content/SharedPreferences#contains(java.lang.String)
+    LibraryMethod("android.content.SharedPreferences", "contains", 1, "boolean", lookup=0),
     # android.content.Context: SharedPreferences getSharedPreferences(String name, int mode)
     LibraryMethod("android.content.Context", "getSharedPreferences", 2, "android.content.SharedPreferences"),
     # androidx.preference.PreferenceManager / android.preference.PreferenceManager (static):
@@ -252,6 +358,23 @@ JVM_LIBRARY: tuple[LibraryMethod, ...] = (
     # java.util.prefs.Preferences: boolean getBoolean(String key, boolean def)
     LibraryMethod("java.util.prefs.Preferences", "getBoolean", 2, "boolean", key=0),
 )
+
+
+#: Typed reads of a flag SDK's already-fetched values that change nothing the SDK answers
+#: next and return a type whose ``toString`` is the library's: printing one in a log line
+#: cannot change what a read of the same key returns. JVM, by the receiver's qualified type.
+JVM_LOG_READS: tuple[Read, ...] = (
+    # Firebase Remote Config: getBoolean/getDouble/getLong/getString(String key) on the
+    # activated config. https://firebase.google.com/docs/reference/android/com/google/firebase/remoteconfig/FirebaseRemoteConfig
+    Read(
+        "Firebase", "FirebaseRemoteConfig", ("com.google.firebase.remoteconfig.FirebaseRemoteConfig",),
+        _same(0, "getBoolean", "getDouble", "getLong", "getString"),
+    ),
+)
+
+
+def jvm_log_reads(type_name: str) -> list[Read]:
+    return [r for r in JVM_LOG_READS if r.type_name == type_name]
 
 
 def jvm_library(owner: str, method: str, arity: int) -> LibraryMethod | None:

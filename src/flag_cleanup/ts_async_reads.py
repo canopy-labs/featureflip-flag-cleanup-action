@@ -201,25 +201,216 @@ def _union_members(node: Node) -> list[Node]:
 def _sync_function_annotation(annotation: Node | None) -> bool:
     """Whether an annotation PROVES its value is a function returning a
     primitive, or nothing callable: the annotation itself (through
-    ``type_annotation`` and parentheses) is a function type whose return type
-    is a primitive keyword, literal type or a union of them, or a union whose
-    every member is such a function type or ``null``/``undefined``. Nothing
-    else proves it: not an alias, a generic (``Wrap<(k) => boolean>`` may be
-    ``(k) => Promise<boolean>``), an object type with a call signature, or a
-    union with any other member, whatever order its members come in."""
-    bare = _bare_type(annotation)
-    if bare is None:
-        return False
-    members = _union_members(bare) if bare.type == "union_type" else [bare]
+    ``type_annotation``, parentheses and the file's own type aliases,
+    :func:`_annotation_members`) is a function type whose return type is
+    proven primitive (:func:`_proven_primitive`), or a union whose every
+    member is such a function type or ``null``/``undefined``. Nothing else
+    proves it: not an alias of another file, a generic (``Wrap<(k) =>
+    boolean>`` may be ``(k) => Promise<boolean>``), an object type with a
+    call signature, or a union with any other member, whatever order its
+    members come in."""
+    members = _annotation_members(annotation)
     functions = 0
     for member in members:
         if member.type == "function_type":
-            if not _primitive_return(member.child_by_field_name("return_type")):
+            if not _proven_primitive(member.child_by_field_name("return_type")):
                 return False
             functions += 1
         elif _text(member).strip() not in ("null", "undefined"):
             return False
     return functions > 0
+
+
+#: How many type aliases, and type parameter constraints, a proof follows.
+_LOCAL_TYPE_DEPTH = 4
+#: Declarations that give a type its name in a file.
+_TYPE_NAMERS = frozenset(
+    {"type_alias_declaration", "interface_declaration", "class_declaration", "abstract_class_declaration",
+     "enum_declaration", "internal_module", "module"}
+)
+
+
+def _annotation_members(annotation: Node | None, depth: int = 0) -> list[Node]:
+    """The members of an annotation's union (one member when it is no union),
+    each through parentheses and, when it is a plain reference to a type
+    alias of its own file (:func:`_local_alias`), through that alias. Empty
+    when there is no annotation."""
+    bare = _bare_type(annotation)
+    if bare is None:
+        return []
+    members: list[Node] = []
+    for member in _union_members(bare) if bare.type == "union_type" else [bare]:
+        alias = _local_alias(member) if member.type == "type_identifier" and depth < _LOCAL_TYPE_DEPTH else None
+        if alias is not None:
+            expanded = _annotation_members(alias.child_by_field_name("value"), depth + 1)
+            members.extend(expanded or [member])
+        else:
+            members.append(member)
+    return members
+
+
+def _proven_primitive(type_node: Node | None, depth: int = 0) -> bool:
+    """A return type that no Promise can be: :func:`_primitive_return`, or a
+    union whose every member is a primitive keyword or literal type, a type
+    parameter whose CONSTRAINT is proven primitive (``T extends boolean |
+    string``; an unconstrained one may be instantiated as a Promise), or a
+    plain reference to a type alias of the same file whose value is proven
+    primitive. ``any``, ``unknown``, an object, a generic, an import and
+    anything else prove nothing."""
+    if _primitive_return(type_node):
+        return True
+    bare = _bare_type(type_node)
+    if bare is None or depth >= _LOCAL_TYPE_DEPTH:
+        return False
+    if bare.type == "union_type":
+        return all(_proven_primitive(member, depth + 1) for member in _union_members(bare))
+    if bare.type != "type_identifier":
+        return False
+    parameter = _type_parameter_of(bare)
+    if parameter is not None:
+        # A bare reference to a generic alias or interface instantiates the
+        # parameter with its DEFAULT, which the constraint does not bound
+        # (`<T extends boolean = any>`): both must be proven.
+        constraint = parameter.child_by_field_name("constraint")
+        default = parameter.child_by_field_name("value")
+        return (
+            constraint is not None
+            and _proven_primitive(_bare_constraint(constraint), depth + 1)
+            and (default is None or _proven_primitive(_bare_constraint(default), depth + 1))
+        )
+    alias = _local_alias(bare)
+    return alias is not None and _proven_primitive(alias.child_by_field_name("value"), depth + 1)
+
+
+def _bare_constraint(constraint: Node) -> Node | None:
+    """The type of a ``constraint`` (``extends T``) or ``default_type`` (``= T``) node."""
+    return next((c for c in constraint.named_children if c.type != "comment"), None)
+
+
+def _type_parameter_of(reference: Node) -> Node | None:
+    """The ``type_parameter`` a type name means, read lexically: the nearest
+    enclosing declaration (a function type, a function, an alias, a class, an
+    interface, a method) whose type parameters declare the name."""
+    name = _text(reference)
+    current = reference.parent
+    while current is not None:
+        parameters = current.child_by_field_name("type_parameters")
+        if parameters is not None:
+            for parameter in parameters.named_children:
+                declared = parameter.child_by_field_name("name") if parameter.type == "type_parameter" else None
+                if declared is not None and _text(declared) == name:
+                    return parameter
+        current = current.parent
+    return None
+
+
+def _local_alias(reference: Node) -> Node | None:
+    """The ``type_alias_declaration`` a plain type name means when it can be
+    told from its own file alone: no type parameter in scope is so named, and
+    the file declares the name exactly once, at its top, as a type alias, with
+    no import, interface, class, enum or namespace of the same name anywhere
+    in it (any of which could merge with or shadow it)."""
+    if _type_parameter_of(reference) is not None:
+        return None
+    name = _text(reference)
+    root = reference
+    while root.parent is not None:
+        root = root.parent
+    found: list[Node] = []
+    for node in ts_syntax._walk(root):
+        if node.type in _TYPE_NAMERS:
+            declared = node.child_by_field_name("name")
+            if declared is not None and _text(declared) == name:
+                found.append(node)
+        elif node.type in ("import_statement", "import_alias") and any(
+            leaf.type in ("identifier", "type_identifier") and _text(leaf) == name for leaf in ts_syntax._walk(node)
+        ):
+            return None
+    if len(found) != 1 or found[0].type != "type_alias_declaration":
+        return None
+    holder = found[0].parent
+    if holder is not None and holder.type == "export_statement":
+        holder = holder.parent
+    return found[0] if holder is not None and holder.type == "program" else None
+
+
+def _nested_type_declaration(tree: Node, name: str) -> bool:
+    """Whether the file declares a type ``name`` anywhere but at its top
+    level (in a block, a namespace or ``declare global``), which a reference
+    inside that scope would mean instead of the top-level one."""
+    for node in ts_syntax._walk(tree):
+        if node.type in _TYPE_NAMERS:
+            declared = node.child_by_field_name("name")
+            if declared is not None and _text(declared) == name:
+                holder = node.parent
+                if holder is not None and holder.type == "export_statement":
+                    holder = holder.parent
+                if holder is None or holder.type != "program":
+                    return True
+    return False
+
+
+#: Comments that switch the compiler's checking off for a file or a line.
+_NO_CHECK = re.compile(rb"@ts-nocheck")
+_SUPPRESSED = re.compile(rb"@ts-(?:ignore|expect-error)")
+
+
+def _unchecked(node: Node, value: Node | None = None) -> bool:
+    """Whether the compiler may not have checked ``value`` against the type
+    ``node`` declares: the file says ``@ts-nocheck``, or ``value`` holds a
+    ``@ts-ignore`` / ``@ts-expect-error`` comment. Either lets an ``async``
+    function through a type that says it returns a primitive."""
+    if _NO_CHECK.search(source_bytes.of(node)):
+        return True
+    return value is not None and _SUPPRESSED.search(value.text or b"") is not None
+
+
+def _body_const(function: Node, name: str) -> Node | None:
+    """The value of the one ``const`` declarator of ``name`` directly in the
+    statements of ``function``'s body, when nothing else in the body binds
+    or assigns the name."""
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return None
+    found: list[Node] = []
+    for node in ts_syntax._walk(body):
+        if node.type in ("identifier", "shorthand_property_identifier_pattern") and _text(node) == name:
+            parent = node.parent
+            if parent is not None and parent.type == "variable_declarator" and parent.child_by_field_name("name") == node:
+                found.append(parent)
+            elif _binder_site(node) is not None or (
+                parent is not None and parent.type in ("assignment_expression", "augmented_assignment_expression")
+                and parent.child_by_field_name("left") == node
+            ):
+                return None
+    if len(found) != 1 or not _const_declarator(found[0]) or found[0].parent is None or found[0].parent.parent != body:
+        return None
+    return found[0].child_by_field_name("value")
+
+
+def _typed_source(path: str) -> bool:
+    """A TypeScript source the compiler checks: ``.ts``, ``.tsx``, ``.mts`` or
+    ``.cts``, and not a declaration file, which only describes code."""
+    name = Path(path).name
+    return name.endswith((".ts", ".tsx", ".mts", ".cts")) and re.search(r"\.d\.[mc]?ts\Z", name) is None
+
+
+def _member_proven_sync(member: Node) -> bool:
+    """Whether one member of an interface or object type declares a function
+    that returns no Promise: a required property whose type is a function
+    type (through the file's own aliases) with a proven primitive return
+    (:func:`_sync_function_annotation`), or a required method signature with
+    one (:func:`_proven_primitive`). An optional member, a union with
+    ``undefined``, a call or index signature, or no type proves nothing."""
+    if any(child.type == "?" for child in member.children) or _has_async_token(member):
+        return False
+    if member.type == "property_signature":
+        annotation = member.child_by_field_name("type")
+        members = _annotation_members(annotation)
+        return bool(members) and all(m.type == "function_type" for m in members) and _sync_function_annotation(annotation)
+    if member.type == "method_signature":
+        return _proven_primitive(member.child_by_field_name("return_type"))
+    return False
 
 
 def _name_of(node: Node) -> str | None:
@@ -301,9 +492,8 @@ def _member_kind(node: Node) -> str | None:
         if _sync_function_annotation(annotation):
             # Every member returns a primitive; `sync` only when each says
             # `boolean` (or a nullable one), as a lone function type must.
-            bare = _bare_type(annotation)
-            members = _union_members(bare) if bare is not None and bare.type == "union_type" else [bare]
-            kinds = {return_kind(m.child_by_field_name("return_type")) for m in members if m is not None and m.type == "function_type"}
+            members = _annotation_members(annotation)
+            kinds = {return_kind(m.child_by_field_name("return_type")) for m in members if m.type == "function_type"}
             return "sync" if kinds == {"sync"} else "other"
         ftype = _whole_function_type(annotation)
         if ftype is not None:
@@ -1906,6 +2096,102 @@ _PATH_SETTERS = frozenset({"set", "setWith", "update", "updateWith"})
 _LEGACY_DEFINERS = frozenset({"__defineGetter__", "__defineSetter__"})
 
 
+#: Compound assignments that may store their right side as it is (``o[k] ??= f``).
+_LOGICAL_ASSIGNMENTS = frozenset({"??=", "||=", "&&="})
+#: Global functions that run a string they are given as code.
+_STRING_TIMERS = frozenset({"setTimeout", "setInterval"})
+
+
+def _free(node: Node, name: str) -> bool:
+    """Whether ``name`` is bound nowhere in ``node``'s file: a global."""
+    from flag_cleanup import ts_scope
+
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    return not ts_scope.bindings(root, name)
+
+
+def _evaluates_code(node: Node) -> bool:
+    """Whether ``node`` may run a string as code, which can write anything to
+    any module (``require('./flags').isOn = …`` in the string): the global
+    ``eval`` mentioned anywhere but under ``typeof`` (a direct or an indirect
+    call, an alias, ``window.eval``), the global ``Function`` called,
+    constructed or handed on (``instanceof Function`` and a member of
+    ``Function.prototype`` other than its ``constructor`` run nothing), a
+    ``.constructor`` put to use (:func:`_constructor_runs`:
+    ``(() => {}).constructor(src)`` is ``Function``), ``globalThis['eval']``,
+    and ``setTimeout``/``setInterval`` handed a string."""
+    parent = node.parent
+    if node.type == "identifier":
+        name = _text(node)
+        if name not in ("eval", "Function") or _in_type(node) or not _free(node, name):
+            return False
+        if parent is not None and parent.type == "unary_expression" and _text(parent.children[0]) == "typeof":
+            return False
+        if name == "Function":
+            if parent is not None and parent.type == "binary_expression" and _text(parent.child_by_field_name("operator")) == "instanceof":
+                return parent.child_by_field_name("right") != node
+            if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == node:
+                prop = parent.child_by_field_name("property")
+                above = parent.parent
+                if prop is not None and _text(prop) == "prototype" and above is not None and above.type == "member_expression":
+                    after = above.child_by_field_name("property")
+                    return after is None or _text(after) == "constructor"
+                return prop is None or _text(prop) != "prototype" or above is None or above.type != "member_expression"
+        return True
+    if node.type in ("member_expression", "subscript_expression"):
+        key = _fixed_key(node)
+        obj = node.child_by_field_name("object")
+        if key in ("eval", "Function"):
+            # `window.eval`, `globalThis['eval']`, `globalThis.Function(src)`, `new window.Function(src)`
+            return obj is not None and _text(obj) in _GLOBAL_RECEIVERS - {"this"}
+        return key == "constructor" and _constructor_runs(node)
+    if node.type != "call_expression":
+        return False
+    callee = node.child_by_field_name("function")
+    args = node.child_by_field_name("arguments")
+    if callee is None or args is None:
+        return False
+    if callee.type == "member_expression":
+        prop = callee.child_by_field_name("property")
+        if prop is not None and _text(prop) == "constructor":
+            return True
+    name = _callee_name(callee)
+    if name.rsplit(".", 1)[-1] in _STRING_TIMERS and (name in _STRING_TIMERS or name.split(".", 1)[0] in _GLOBAL_RECEIVERS):
+        first = next((c for c in args.named_children if c.type != "comment"), None)
+        return first is not None and first.type in ("string", "template_string", "binary_expression")
+    return False
+
+
+def _constructor_runs(member: Node) -> bool:
+    """Whether a ``.constructor`` member may be ``Function`` put to use:
+    anything but a member read off it (``x.constructor.name``), an operand
+    of a comparison, ``instanceof`` or ``typeof``, and ``new
+    this.constructor(…)`` in a class (its own class). Called, constructed,
+    held by a name or handed on, it can run a string:
+    ``(() => {}).constructor(src)``."""
+    current = member
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    parent = current.parent
+    if parent is None:
+        return True
+    if parent.type in ("member_expression", "subscript_expression") and parent.child_by_field_name("object") == current:
+        return False
+    if parent.type == "binary_expression" and _text(parent.child_by_field_name("operator")) in (*_COMPARISON, "instanceof"):
+        return False
+    if parent.type == "unary_expression" and _text(parent.children[0]) == "typeof":
+        return False
+    if parent.type == "new_expression" and parent.child_by_field_name("constructor") == current:
+        obj = member.child_by_field_name("object")
+        holder = member.parent
+        while holder is not None and holder.type != "class_body":
+            holder = holder.parent
+        return not (obj is not None and obj.type == "this" and holder is not None)
+    return True
+
+
 def _callee_name(callee: Node) -> str:
     """The callee's text, a string-keyed member spelled as a dotted one
     (``Object['assign']`` reads ``Object.assign``)."""
@@ -1929,6 +2215,14 @@ def _bulk_copy(node: Node) -> tuple[list[Node] | None, list[Node] | None] | None
     ``(None, None)``. A string source is the key or path it spells
     (:func:`_carries`); ``sources`` is None when they cannot be listed, and
     ``targets`` when the target cannot be."""
+    if _evaluates_code(node):
+        return None, None  # `eval(src)`, `new Function(src)`: code this cannot read may write anything
+    if node.type in ("member_expression", "subscript_expression") and _callee_name(node) in ("Object.assign", "Object.defineProperties"):
+        holder = node.parent
+        if holder is not None and holder.type == "call_expression" and holder.child_by_field_name("function") == node:
+            pass  # the callee: judged as the call
+        else:
+            return None, None  # `Object['assign']` as a value copies onto what this cannot see
     if node.type == "subscript_expression":
         # `o[k] = v`: a property whose name is computed, which may be any.
         index = node.child_by_field_name("index")
@@ -1937,10 +2231,12 @@ def _bulk_copy(node: Node) -> tuple[list[Node] | None, list[Node] | None] | None
         holder = node.parent
         while holder is not None and holder.type in _SEE_THROUGH:
             holder = holder.parent
-        if holder is not None and holder.type == "augmented_assignment_expression":
+        operator = holder.child_by_field_name("operator") if holder is not None else None
+        logical = operator is not None and _text(operator) in _LOGICAL_ASSIGNMENTS
+        if holder is not None and holder.type == "augmented_assignment_expression" and not logical:
             return None  # `o[k] += v`: a number or a string, never a function
-        if holder is not None and holder.type == "assignment_expression" and _never_function(holder.child_by_field_name("right")):
-            return None  # `o[k] = a + b`: whatever it replaces, it returns no Promise
+        if holder is not None and holder.type in _ASSIGNMENTS and _never_function(holder.child_by_field_name("right")):
+            return None  # `o[k] = a + b`, `o[k] ??= 0`: whatever it replaces, it returns no Promise
         return [node.child_by_field_name("object")], None
     if node.type in ("member_expression", "identifier"):
         text = _callee_name(node)
@@ -2101,6 +2397,12 @@ def _target_kind(repo: "_Repo", path: str, tree: Node, node: Node | None, module
     if node is None or depth > 6:
         return "unknown"
     kind = node.type
+    if kind == "new_expression":
+        # `new Proxy(F, …)` is F seen through traps: a write to it writes F.
+        proxied = _proxied(node)
+        if proxied is not False:
+            return _target_kind(repo, path, tree, proxied, modules, depth + 1) if proxied is not None else "unknown"
+        return "fresh"
     if kind in _FRESH_VALUES:
         return "fresh"
     if kind == "this":
@@ -2110,6 +2412,10 @@ def _target_kind(repo: "_Repo", path: str, tree: Node, node: Node | None, module
     if kind == "call_expression":
         spec = _loaded_specifier(tree, node)
         if spec is None:
+            returned = _returned_argument(node)
+            if returned is not None:
+                # `Object.assign(F, …)`, `Object.freeze(F)`: F itself.
+                return _target_kind(repo, path, tree, returned, modules, depth + 1)
             return "unknown"
         return "module" if _specifier_may_be(repo, path, spec, modules) else "fresh"
     spelling = _own_exports(node)
@@ -2128,8 +2434,13 @@ def _target_kind(repo: "_Repo", path: str, tree: Node, node: Node | None, module
         imported = file.import_of(name) if file is not None else None
         if imported is None or imported.specifier is None:
             return "unknown"
-        if imported.imported is None or imported.imported == "=":
-            return "module" if _specifier_may_be(repo, path, imported.specifier, modules) else "fresh"
+        if imported.imported in (None, "=", "default"):
+            # A default import of a CommonJS module is its exports object
+            # (`esModuleInterop`, every bundler): counted as the namespace is.
+            if _specifier_may_be(repo, path, imported.specifier, modules):
+                return "module"
+            if imported.imported != "default":
+                return "fresh"
         # A named or default import is a value another module exports.
         if imported.module is None and cross_file_ts.package_outside(path, imported.specifier, repo.scope_files().repo_dir):
             return "fresh"
@@ -2186,7 +2497,7 @@ def _exports_may_be(repo: "_Repo", module: str, modules: frozenset[str]) -> bool
     return False
 
 
-def _copied_onto(repo: "_Repo", modules: frozenset[str], accessor: str) -> tuple[str, int] | None:
+def _copied_onto(repo: "_Repo", modules: frozenset[str], accessor: str) -> tuple[str, int, str] | None:
     """Where a bulk copy, a setter or a computed write (:func:`_bulk_copy`)
     may put a property ``accessor`` onto the exports object of one of
     ``modules``, or None: anywhere in the scanned sources, and in the modules
@@ -2215,16 +2526,981 @@ def _copied_onto(repo: "_Repo", modules: frozenset[str], accessor: str) -> tuple
                 copy = _bulk_copy(node)
                 if copy is not None:
                     repo.bulk_copies.append((module, tree, *copy))
-    found: tuple[str, int] | None = None
-    for path, tree, targets, sources in repo.bulk_copies:
+    values = _module_values(repo, modules)
+    found: tuple[str, int, str] | None = (*values.handed, "a call it is handed to") if values.handed is not None else None
+    for path, tree, targets, sources in repo.bulk_copies if found is None else ():
         if sources is not None and not any(_carries(source, accessor) for source in sources):
             continue
-        if targets is not None and all(_target_kind(repo, path, tree, t, modules) == "fresh" for t in targets):
-            continue
+        if targets is not None:
+            kinds = [_target_kind(repo, path, tree, t, modules) for t in targets]
+            if all(k == "fresh" for k in kinds):
+                continue
+            if values.escape is None and not any(
+                k == "module" or _holds_module(values, path, t) for k, t in zip(kinds, targets) if k != "fresh"
+            ):
+                # Nothing hands the module on (:func:`_module_values`): a
+                # target that is not one of its values is another object.
+                continue
         node = targets[0] if targets else tree
-        found = (_shown(repo, path), node.start_point[0] + 1)
+        found = (_shown(repo, path), node.start_point[0] + 1, "a write that names no member")
         break
     cache[key] = found
+    return found
+
+
+def _proxied(new: Node) -> Node | None | bool:
+    """What ``new C(…)`` sees through when ``C`` may be ``Proxy``: its first
+    argument (None when it has none), or False when ``C`` is provably
+    another constructor (a class or function the file declares or imports,
+    or a global other than ``Proxy``). ``C`` held by a ``const`` is followed;
+    a parameter, a ``let`` or a member may be ``Proxy``."""
+    from flag_cleanup import ts_scope
+
+    args = new.child_by_field_name("arguments")
+    items = [c for c in args.named_children if c.type != "comment"] if args is not None else []
+    first = items[0] if items else None
+    if first is not None and first.type == "spread_element":
+        first = None
+    constructor = new.child_by_field_name("constructor")
+    tree = new
+    while tree.parent is not None:
+        tree = tree.parent
+    for _depth in range(6):
+        while constructor is not None and constructor.type in _SEE_THROUGH:
+            constructor = _unwrap_once(constructor)
+        if constructor is None:
+            return first
+        if constructor.type in _FRESH_VALUES:
+            return False
+        if constructor.type != "identifier":
+            return first  # `new globalThis.Proxy(…)`, `new (pick())(…)`
+        name = _text(constructor)
+        binders = ts_scope.bindings(tree, name)
+        if not binders:
+            return first if name == "Proxy" else False
+        if len(binders) != 1:
+            return first
+        holder = binders[0].parent
+        if ts_scope._in_import(binders[0]) or (holder is not None and holder.type in (
+            "class_declaration", "function_declaration", "abstract_class_declaration", "generator_function_declaration"
+        )):
+            return False
+        if holder is not None and holder.type == "variable_declarator" and _const_declarator(holder):
+            constructor = holder.child_by_field_name("value")
+            continue
+        return first
+    return first
+
+
+#: Calls that return their first argument and write nothing that can be a function.
+_RETURNS_FIRST = frozenset({"Object.freeze", "Object.seal", "Object.preventExtensions"})
+#: Calls that only read what they are handed (``console.log(F)``).
+_PURE_CALLEES = frozenset(
+    {"console.log", "console.info", "console.warn", "console.error", "console.debug", "console.trace", "console.dir",
+     "console.table", "JSON.stringify", "Object.keys", "Object.values", "Object.entries", "Object.getOwnPropertyNames",
+     "Object.getOwnPropertySymbols", "Object.getOwnPropertyDescriptors", "Object.getPrototypeOf", "Object.isFrozen",
+     "Object.isSealed", "Object.isExtensible", "Array.isArray", "String", "Boolean", "Number", "util.inspect"}
+)
+
+
+def _pure_callee(call: Node) -> str | None:
+    """The name of ``call``'s callee when it is one of :data:`_PURE_CALLEES`
+    or :data:`_RETURNS_FIRST` and its root is the global (``util``: the
+    ``util`` module)."""
+    from flag_cleanup import ts_scope
+
+    callee = call.child_by_field_name("function") if call.type == "call_expression" else None
+    if callee is None or callee.type not in ("identifier", "member_expression"):
+        return None
+    name = _callee_name(callee)
+    if name not in _PURE_CALLEES and name not in _RETURNS_FIRST:
+        return None
+    root = name.split(".", 1)[0]
+    if root == "util":
+        tree = call
+        while tree.parent is not None:
+            tree = tree.parent
+        for binder in ts_scope.bindings(tree, "util"):
+            holder = binder
+            while holder is not None and holder.type not in ("import_statement", "variable_declarator"):
+                holder = holder.parent
+            spec = None
+            if holder is not None and holder.type == "import_statement":
+                spec = _string_of(holder.child_by_field_name("source"))
+            elif holder is not None:
+                value = holder.child_by_field_name("value")
+                spec = _loaded_specifier(tree, value) if value is not None and value.type == "call_expression" else None
+            if spec not in ("util", "node:util"):
+                return None
+        return name
+    return name if _free(call, root) else None
+
+
+def _string_of(node: Node | None) -> str | None:
+    """A string literal's value (an import's source), else None."""
+    from flag_cleanup import cross_file_ts
+
+    return cross_file_ts._string_value(node) if node is not None else None
+
+
+def _returned_argument(call: Node) -> Node | None:
+    """The argument a call returns as it is: a copier's or a definer's target
+    (``Object.assign(F, s)``), or ``Object.freeze(F)``'s."""
+    args = call.child_by_field_name("arguments")
+    items = [c for c in args.named_children if c.type != "comment"] if args is not None else []
+    if not items or items[0].type == "spread_element":
+        return None
+    if _pure_callee(call) in _RETURNS_FIRST:
+        return items[0]
+    copy = _bulk_copy(call)
+    if copy is not None and copy[0] is not None and any(t.start_byte == items[0].start_byte for t in copy[0]):
+        return items[0]
+    return None
+
+
+@dataclass(frozen=True)
+class _ModuleValues:
+    """Where the module objects of a set of modules appear as values (:func:`_module_values`)."""
+
+    #: The spans ``(path, start, end)`` of every expression that may be one.
+    spans: frozenset[tuple[str, int, int]]
+    #: Where one may be handed on to code this does not follow (stored,
+    #: returned, exported, assigned, loaded by a computed specifier), or None.
+    escape: tuple[str, int] | None
+    #: Where one is handed to a call (or ``new``) that may write it, or None.
+    handed: tuple[str, int] | None
+
+
+#: Globals that load modules by a name this cannot read.
+_LOADER_GLOBALS = frozenset(
+    {"__webpack_require__", "__non_webpack_require__", "__webpack_modules__", "define", "requirejs", "System"}
+)
+#: The free names :func:`_values_in` judges at every mention.
+_VALUE_SPELLINGS = frozenset({"require", "module", "exports", "arguments", "process"}) | _LOADER_GLOBALS
+#: Members of the free ``module`` that hand no module object on.
+_MODULE_FIELDS = frozenset({"hot", "id", "filename", "loaded", "paths"})
+#: Packages whose API loads modules by a name (``createRequire``, ``Module._load``).
+_LOADER_PACKAGES = frozenset({"module", "node:module"})
+
+
+def _holds_module(values: _ModuleValues, path: str, target: Node) -> bool:
+    """Whether a write target in ``path`` may be a module object although
+    :func:`_target_kind` cannot say so, when nothing hands one on: its object
+    chain (through ``const`` aliases) starts at a ``this`` that is not a
+    fresh instance, which a call through the module (``F.m()``, a getter)
+    makes the module while any value of it exists. A module value itself is
+    never a write target then: writing through one is an escape
+    (:func:`_module_use`)."""
+    if not values.spans:
+        return False
+    node: Node | None = target
+    for _depth in range(8):
+        while node is not None and node.type in _SEE_THROUGH:
+            node = _unwrap_once(node)
+        if node is None:
+            return True
+        if node.type in ("member_expression", "subscript_expression"):
+            node = node.child_by_field_name("object")
+            continue
+        if node.type == "this":
+            return not _fresh_this(node)
+        if node.type == "identifier":
+            from flag_cleanup import ts_scope
+
+            tree = node
+            while tree.parent is not None:
+                tree = tree.parent
+            binders = ts_scope.bindings(tree, _text(node))
+            holder = binders[0].parent if len(binders) == 1 else None
+            if holder is not None and holder.type == "variable_declarator" and _const_declarator(holder) and holder.child_by_field_name("name") == binders[0]:
+                node = holder.child_by_field_name("value")
+                continue
+        return False
+    return True
+
+
+def _module_values(repo: "_Repo", modules: frozenset[str]) -> _ModuleValues:
+    """Every expression that may evaluate to the module object of one of
+    ``modules`` (its CommonJS exports object or its namespace), in the
+    scanned sources and the modules themselves, and whether any of them is
+    handed on.
+
+    A module object reaches code only as a value: a ``require``/``import()``
+    of a specifier that may name it (:func:`_names_module`), a namespace,
+    default, ``{ default as F }`` or ``import = require`` import of one, a
+    ``const`` holding one, ``ns.default``, and in the module itself
+    ``exports``, ``module.exports`` and a top-level ``this``. Each use is
+    judged against a WHITELIST (:func:`_module_use`): the object of a member
+    read by a fixed name (``F.isOn``, ``F["isOn"]``, a callee receiver
+    ``F.m()``), a plain destructuring read, or a ``const`` that is not
+    exported, whose own uses are judged the same way. Every other use is an
+    ``escape`` (a write through it, a computed index, an operand, a
+    pass-through, a return, an export, a ``let``, ``await``, a spread...),
+    and an argument of a call or ``new`` is ``handed`` too: that callee may
+    write it however it likes. Any loader that can return a module by a name
+    this cannot read (a computed ``require``/``import()``, ``import()`` of it
+    at all, ``require`` itself as a value, ``require.cache``,
+    ``module.children``, ``process.mainModule``, a CommonJS module's
+    top-level ``arguments``, an ``import.meta`` member other than the ones
+    that load nothing (:data:`_META_FIELDS`), webpack's and AMD's loaders,
+    the ``module`` package by any specifier) and a component file importing
+    the module whole are escapes as well.
+
+    When nothing escapes, no write target can be a module value, and one
+    whose object chain starts at no shared ``this`` (:func:`_holds_module`)
+    is another object. ``this`` is the module in a function called through
+    it, so while any value exists a ``this`` used other than as a receiver
+    is an escape too. Kept per run."""
+    cache = repo.__dict__.setdefault("_module_values", {})
+    if modules in cache:
+        return cache[modules]
+    spans: set[tuple[str, int, int]] = set()
+    escape: list[tuple[str, int]] = []
+    handed: list[tuple[str, int]] = []
+    loose_this: list[tuple[str, int]] = []
+    files: dict[str, Node] = {}
+    for path, tree in getattr(repo, "sources", ()):
+        files.setdefault(str(Path(path).resolve()), tree)
+    for module in sorted(modules):
+        tree = repo.tree(module)
+        if tree is not None:
+            files.setdefault(module, tree)
+        elif module not in files:
+            escape.append((_shown(repo, module), 1))
+    for here, tree in files.items():
+        _values_in(repo, here, tree, modules, spans, escape, handed, loose_this)
+    escape += _component_escapes(repo, modules)
+    if spans and loose_this:
+        escape += loose_this
+    found = _ModuleValues(
+        frozenset(spans),
+        min(escape) if escape else (min(handed) if handed else None),
+        min(handed) if handed else None,
+    )
+    cache[modules] = found
+    return found
+
+
+#: ``import.meta`` members that load nothing.
+_META_FIELDS = frozenset({"url", "env", "dirname", "filename", "resolve"})
+
+
+def _values_in(
+    repo: "_Repo",
+    here: str,
+    tree: Node,
+    modules: frozenset[str],
+    spans: set,
+    escape: list,
+    handed: list,
+    loose_this: list,
+) -> None:
+    """:func:`_module_values` for one file."""
+    own = here in modules
+
+    def at(node: Node) -> tuple[str, int]:
+        return (_shown(repo, here), node.start_point[0] + 1)
+
+    def may_be(spec: str | None) -> bool:
+        return spec is not None and _names_module(repo, here, spec, modules)
+
+    def loads_by_name(spec: str | None, node: Node) -> None:
+        if spec in _LOADER_PACKAGES:
+            escape.append(at(node))  # `createRequire`, `Module._load`: any module by a name
+
+    def free_at(node: Node, name: str) -> bool:
+        """Whether this mention of ``name`` means the global one (the
+        module's own, for ``module``/``exports``): no binding of the name has
+        a scope that holds it (:func:`_scope_of`, which can only take a scope
+        too narrow, so a doubt reads as free). A name written by an
+        assignment (``require = …``) is an escape wherever it is."""
+        for binder in _binders_by_name(repo, here, tree).get(name, ()):
+            if _ambient(binder):
+                continue  # `declare const require: any` declares a type, binds nothing
+            if _written_target(binder):
+                escape.append(at(binder))
+                continue
+            scope = _scope_of(binder)
+            if scope is not None and scope.start_byte <= node.start_byte and node.end_byte <= scope.end_byte:
+                return False
+        return True
+
+    queue: list[Node] = []
+    here_this: list[Node] = []
+    tracked: set[tuple[int, int]] = set()  # binder spans whose uses are values
+    names: dict[str, list[Node]] = defaultdict(list)
+    for node in ts_syntax._walk(tree):
+        kind = node.type
+        if kind in ("identifier", "shorthand_property_identifier"):
+            name = _text(node)
+            names[name].append(node)
+            if kind != "identifier" or name not in _VALUE_SPELLINGS or _in_type(node):
+                continue
+            parent = node.parent
+            if name == "require":
+                if not free_at(node, name):
+                    continue
+                if parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+                    spec = _only_string_argument(parent)
+                    if spec is None:
+                        escape.append(at(node))  # `require(name)`: any module
+                        continue
+                    loads_by_name(spec, node)
+                    if may_be(spec):
+                        queue.append(parent)
+                elif not (
+                    (parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == node
+                     and (_text(parent.child_by_field_name("property")) == "resolve"
+                          or (_text(parent.child_by_field_name("property")) == "main" and _compared(parent))))
+                    or _under_typeof(node)
+                ):
+                    escape.append(at(node))  # `require.cache`, `require` handed on
+            elif name == "module":
+                if not free_at(node, name):
+                    continue
+                prop = parent.child_by_field_name("property") if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == node else None
+                field = _text(prop) if prop is not None else None
+                if field == "exports":
+                    if own:
+                        queue.append(parent)
+                elif field not in _MODULE_FIELDS and not _under_typeof(node) and not (prop is None and _compared(node)):
+                    escape.append(at(node))  # `module.children`, `module.require`, `module` handed on
+            elif name == "exports":
+                if own and free_at(node, name):
+                    queue.append(node)
+            elif name in _LOADER_GLOBALS:
+                if free_at(node, name):
+                    escape.append(at(node))
+            elif name == "arguments":
+                if _top_level_this(node):
+                    escape.append(at(node))  # a CommonJS module's wrapper: `exports, require, module, …`
+            elif name == "process":
+                if free_at(node, name) and parent is not None and parent.type == "member_expression" and _text(
+                    parent.child_by_field_name("property")
+                ) == "mainModule":
+                    escape.append(at(node))  # `process.mainModule.require(…)`
+        elif kind == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is not None and callee.type == "import":
+                spec = _only_string_argument(node)
+                loads_by_name(spec, node)
+                if spec is None or may_be(spec):
+                    escape.append(at(node))  # a Promise of a module: `.then(m => …)`, `await` hands it on
+        elif kind == "meta_property":
+            parent = node.parent
+            prop = parent.child_by_field_name("property") if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == node else None
+            if prop is None or _text(prop) not in _META_FIELDS:
+                escape.append(at(node))  # `import.meta.glob`, `import.meta.webpackContext`, `import.meta` handed on
+        elif kind == "this":
+            if not _fresh_this(node):
+                if own and _top_level_this(node):
+                    queue.append(node)
+                else:
+                    here_this.append(node)
+        elif kind == "import_statement":
+            spec = _string_of(node.child_by_field_name("source"))
+            loads_by_name(spec, node)
+            if any(c.type == "type" for c in node.children):
+                continue
+            for part in node.named_children:
+                if part.type == "import_require_clause":
+                    name_node = next((c for c in part.named_children if c.type == "identifier"), None)
+                    source = _string_of(part.child_by_field_name("source"))
+                    loads_by_name(source, part)
+                    if name_node is not None and may_be(source):
+                        tracked.add((name_node.start_byte, name_node.end_byte))
+                        if node.parent is not None and node.parent.type == "export_statement":
+                            escape.append(at(node))  # `export import F = require(…)`
+                elif part.type == "import_clause":
+                    for clause in part.named_children:
+                        if clause.type == "identifier":
+                            if may_be(spec) and not _es_default(repo, here, spec):
+                                tracked.add((clause.start_byte, clause.end_byte))
+                        elif clause.type == "namespace_import":
+                            name_node = next((c for c in clause.named_children if c.type == "identifier"), None)
+                            if name_node is not None and may_be(spec):
+                                tracked.add((name_node.start_byte, name_node.end_byte))
+                        elif clause.type == "named_imports":
+                            for item in clause.named_children:
+                                imported = item.child_by_field_name("name") if item.type == "import_specifier" else None
+                                if imported is None or _text(imported).strip("'\"") != "default" or any(c.type == "type" for c in item.children):
+                                    continue
+                                local = item.child_by_field_name("alias") or imported
+                                if may_be(spec):
+                                    # `{ default as F }` of a CommonJS module is its exports object
+                                    tracked.add((local.start_byte, local.end_byte))
+        elif kind == "export_statement":
+            spec = _string_of(node.child_by_field_name("source"))
+            if spec is not None:
+                loads_by_name(spec, node)
+                if (
+                    any(c.type == "namespace_export" for c in node.named_children)
+                    or any(_text(c).strip("'\"") == "default" for c in ts_syntax._walk(node) if c.type in ("identifier", "property_identifier", "string"))
+                ) and may_be(spec):
+                    escape.append(at(node))  # `export * as ns from`, `export { default } from`
+    loose_this += [at(n) for n in here_this if _this_handed_on(n)]
+    seen_binders: set[tuple[int, int]] = set()
+
+    def follow(binder_span: tuple[int, int], name: str) -> None:
+        if binder_span in seen_binders:
+            return
+        seen_binders.add(binder_span)
+        binders = _binders_by_name(repo, here, tree).get(name, [])
+        only = len(binders) == 1
+        for use in names.get(name, ()):
+            if (use.start_byte, use.end_byte) == binder_span:
+                continue
+            if use.type == "identifier" and (_binds(use, binders) or _in_type(use)):
+                continue
+            if not only and _shadowed(use, binder_span, binders):
+                continue
+            queue.append(use)
+
+    for binder_span in list(tracked):
+        node = tree.descendant_for_byte_range(binder_span[0], binder_span[1])
+        if node is not None:
+            follow(binder_span, _text(node))
+    while queue:
+        value = queue.pop()
+        spans.add((here, value.start_byte, value.end_byte))
+        verdict, where = _module_use(value)
+        if verdict == "alias":
+            spans.add((here, where.start_byte, where.end_byte))
+            follow((where.start_byte, where.end_byte), _text(where))
+        elif verdict == "default":
+            queue.append(where)  # `ns.default`: the exports object again under interop
+        elif verdict == "handed":
+            handed.append(at(where))
+            escape.append(at(where))
+        elif verdict == "escape":
+            escape.append(at(where))
+
+
+def _only_string_argument(call: Node) -> str | None:
+    """The literal of a call's one argument (``require("./x")``), else None."""
+    from flag_cleanup import cross_file_ts
+
+    arguments = call.child_by_field_name("arguments")
+    args = [c for c in arguments.named_children if c.type != "comment"] if arguments is not None else []
+    return cross_file_ts._string_value(args[0]) if len(args) == 1 else None
+
+
+def _config_scope(repo: "_Repo", folder: str) -> str:
+    """The nearest folder at or above ``folder`` holding a ``package.json``,
+    ``tsconfig.json`` or ``jsconfig.json``: what a bare specifier read from
+    ``folder`` resolves against (its ``paths``, ``baseUrl``, workspace and
+    ``node_modules``). Kept per run."""
+    cache = repo.__dict__.setdefault("_config_scopes", {})
+    if folder in cache:
+        return cache[folder]
+    current = Path(folder)
+    found = folder
+    for candidate in (current, *current.parents):
+        if any((candidate / name).is_file() for name in ("package.json", "tsconfig.json", "jsconfig.json")) or (candidate / "node_modules").is_dir():
+            found = str(candidate)
+            break
+    cache[folder] = found
+    return found
+
+
+def _ambient(node: Node) -> bool:
+    """Whether ``node`` sits in a ``declare`` statement (types only)."""
+    current = node.parent
+    while current is not None:
+        if current.type == "ambient_declaration":
+            return True
+        current = current.parent
+    return False
+
+
+def _binds(node: Node, binders: list[Node]) -> bool:
+    return any(b.start_byte == node.start_byte and b.end_byte == node.end_byte for b in binders)
+
+
+#: Nodes that open a scope a binding inside them is confined to.
+_SCOPES = frozenset(
+    {"statement_block", "for_statement", "for_in_statement", "catch_clause", "class_body", "program",
+     *_FUNCTION_NODES}
+)
+
+
+def _scope_of(binder: Node) -> Node | None:
+    """The node a binding is visible in: the nearest scope-opening ancestor
+    (a parameter's function, a ``let``/``const``/``class``'s block), past
+    the function a declaration names. A ``var`` is taken at its block,
+    narrower than its function, which only ever widens what counts as the
+    tracked binding's use."""
+    current = binder.parent
+    if current is not None and current.child_by_field_name("name") == binder:
+        if current.type in _NAMED_EXPRESSIONS:
+            return current  # `const f = function require() {}`: the name is bound inside it only
+        if current.type in _FUNCTION_NODES:
+            current = current.parent  # `function f() {}`: `f` lives where it is declared
+    while current is not None and current.type not in _SCOPES:
+        current = current.parent
+    return current
+
+
+#: Function and class expressions, whose own name only their body sees.
+_NAMED_EXPRESSIONS = frozenset({"function_expression", "function", "generator_function", "class"})
+
+
+def _shadowed(use: Node, binder_span: tuple[int, int], binders: list[Node]) -> bool:
+    """Whether ``use`` provably means another binding of its name than the
+    tracked one at ``binder_span``: one whose scope holds the use and sits
+    inside the tracked one's scope. Anything else (no such binding, or
+    scopes this cannot order) is taken as the tracked one."""
+    tracked = next((b for b in binders if (b.start_byte, b.end_byte) == binder_span), None)
+    outer = _scope_of(tracked) if tracked is not None else None
+    if outer is None:
+        return False
+    for other in binders:
+        if other == tracked or (other.start_byte, other.end_byte) == binder_span:
+            continue
+        scope = _scope_of(other)
+        if scope is None or scope == outer:
+            continue
+        inside_outer = outer.start_byte <= scope.start_byte and scope.end_byte <= outer.end_byte
+        holds_use = scope.start_byte <= use.start_byte and use.end_byte <= scope.end_byte
+        if inside_outer and holds_use:
+            return True
+    return False
+
+
+def _binders_by_name(repo: "_Repo", path: str, tree: Node) -> dict[str, list[Node]]:
+    """:func:`ts_scope.bindings` of every name in the file at once (the same
+    nodes, in one walk), kept per run."""
+    from flag_cleanup import cross_file_keys, ts_scope
+
+    cache = repo.__dict__.setdefault("_binders_by_name", {})
+    if path in cache:
+        return cache[path]
+    found: dict[str, list[Node]] = defaultdict(list)
+    for node in ts_syntax.binding_nodes(tree):
+        parent = node.parent
+        if parent is not None and parent.type == "export_specifier":
+            continue
+        if parent is not None and parent.type == "import_specifier" and parent.child_by_field_name("alias") is not None and parent.child_by_field_name("name") == node:
+            continue
+        found[_text(node)].append(node)
+    for node in cross_file_keys.walk(tree):
+        if node.type == "import_specifier":
+            alias = node.child_by_field_name("alias")
+            if alias is not None:
+                found[_text(alias)].append(alias)
+        elif node.type in ts_scope._IMPORT_HOLDERS:
+            for c in node.named_children:
+                if c.type == "identifier":
+                    found[_text(c)].append(c)
+        elif node.type in ("assignment_expression", "augmented_assignment_expression"):
+            target = ts_scope._assigned_identifier(node.child_by_field_name("left"))
+            if target is not None and not any(t.id == target.id for t in found[_text(target)]):
+                found[_text(target)].append(target)
+    result = dict(found)
+    cache[path] = result
+    return result
+
+
+def _module_stems(modules: frozenset[str]) -> frozenset[str]:
+    """The names a specifier's last segment may spell to reach one of
+    ``modules``: each file's name before its first dot, and its folder's name
+    for an ``index``."""
+    stems = set()
+    for module in modules:
+        stem = Path(module).name.split(".", 1)[0]
+        stems.add(stem)
+        if stem == "index":
+            stems.add(Path(module).parent.name)
+    return frozenset(stems)
+
+
+def _could_name(spec: str, stems: frozenset[str]) -> bool:
+    """Whether a relative specifier may resolve to a file of one of ``stems``
+    (:func:`_module_stems`): its last segment, before any dot, is one, or it
+    names a folder (``./``, ``..``)."""
+    last = spec.rstrip("/").rsplit("/", 1)[-1]
+    if last in ("", ".", "..") or spec.endswith("/"):
+        return True
+    return last.split(".", 1)[0] in stems
+
+
+def _compared(node: Node) -> bool:
+    """Whether ``node`` is an operand of an equality (``require.main === module``)."""
+    parent = node.parent
+    operator = parent.child_by_field_name("operator") if parent is not None and parent.type == "binary_expression" else None
+    return operator is not None and _text(operator) in _COMPARISON
+
+
+def _es_default(repo: "_Repo", path: str, spec: str) -> bool:
+    """Whether a default import of ``spec`` from ``path`` is an ES module's
+    ``export default`` (a binding, never the module object): the specifier
+    resolves to a file that has an ``export`` statement other than
+    ``export =``. Interop gives a CommonJS module's exports object instead."""
+    from flag_cleanup import ts_scope
+
+    cache = repo.__dict__.setdefault("_es_default", {})
+    key = (str(Path(path).parent), spec)
+    if key in cache:
+        return cache[key]
+    target = ts_scope.resolve(path, spec, repo.scope_files().repo_dir)
+    tree = repo.tree(target) if target is not None else None
+    cache[key] = tree is not None and any(
+        c.type == "export_statement" and not _text(c).replace(" ", "").startswith("export=")
+        for c in tree.named_children
+    )
+    return cache[key]
+
+
+def _under_typeof(node: Node) -> bool:
+    parent = node.parent
+    while parent is not None and parent.type in _SEE_THROUGH:
+        parent = parent.parent
+    return parent is not None and parent.type == "unary_expression" and _text(parent.children[0]) == "typeof"
+
+
+def _top_level_this(node: Node) -> bool:
+    """Whether ``this`` is the module's own (no function or class around it but arrows)."""
+    current = node.parent
+    while current is not None:
+        if current.type in _FUNCTION_NODES and current.type != "arrow_function":
+            return False
+        if current.type in ("class_body", "class_static_block"):
+            return False
+        current = current.parent
+    return True
+
+
+def _this_handed_on(node: Node) -> bool:
+    """Whether a ``this`` is used other than as the object of a member (a
+    receiver, or a write by name, which moves no object): handed on, stored,
+    returned, compared or aliased."""
+    current = node
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    parent = current.parent
+    return not (
+        parent is not None
+        and parent.type in ("member_expression", "subscript_expression")
+        and parent.child_by_field_name("object") == current
+    )
+
+
+def _fixed_key(member: Node) -> str | None:
+    """The name a member expression reads by: ``F.isOn``, ``F["isOn"]``,
+    ``F[0]``; None for a computed one."""
+    from flag_cleanup import cross_file_ts
+
+    if member.type == "member_expression":
+        prop = member.child_by_field_name("property")
+        return _text(prop) if prop is not None and prop.type in ("property_identifier", "private_property_identifier") else None
+    index = member.child_by_field_name("index")
+    if index is None:
+        return None
+    if index.type == "number":
+        return _text(index)
+    return cross_file_ts._string_value(index) if index.type == "string" else None
+
+
+def _member_written(member: Node) -> bool:
+    """Whether a member expression is written (an assignment's or update's
+    target, a ``for … in/of`` or destructuring target) or deleted."""
+    current = member
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    parent = current.parent
+    if parent is not None and parent.type == "unary_expression" and _text(parent.children[0]) == "delete":
+        return True
+    return _written_target(member)
+
+
+def _plain_read_pattern(pattern: Node) -> bool:
+    """Whether an object pattern only reads members by fixed names other
+    than ``default`` (``{ isOn, getAll: all, ...rest }``): no computed key."""
+    for entry in pattern.named_children:
+        if entry.type == "comment":
+            continue
+        if entry.type == "shorthand_property_identifier_pattern":
+            if _text(entry) == "default":
+                return False
+        elif entry.type == "object_assignment_pattern":
+            left = entry.child_by_field_name("left")
+            if left is None or _text(left) == "default":
+                return False
+        elif entry.type == "pair_pattern":
+            key = entry.child_by_field_name("key")
+            if key is None or key.type not in ("property_identifier", "string") or _text(key).strip("'\"`") == "default":
+                return False
+        elif entry.type != "rest_pattern":
+            return False
+    return True
+
+
+def _module_use(value: Node) -> tuple[str, Node]:
+    """How a module value is used, against a whitelist: ``("safe", node)``
+    as the object of a member read by a fixed name (``F.isOn``, a callee
+    receiver ``F.m()``, ``F["x"]``), or a plain destructuring read;
+    ``("alias", name)`` held by a ``const`` that is not exported;
+    ``("default", member)`` for ``F.default`` (the exports object under
+    interop, followed as a value); ``("handed", call)`` as an argument of a
+    call or ``new``; ``("escape", node)`` for every other use. Casts and
+    parentheses are seen through (they change no object)."""
+    current = value
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    parent = current.parent
+    if parent is None:
+        return "escape", current
+    kind = parent.type
+    if kind in ("member_expression", "subscript_expression") and parent.child_by_field_name("object") == current:
+        key = _fixed_key(parent)
+        if key is None:
+            return "escape", parent  # a computed index
+        if _member_written(parent):
+            # `F.name = v` writes one name, which the declaration scan judges
+            # by name, and moves no object (a function it installs is
+            # called with `this` the module: the `this` rule). Any other
+            # write (`F.name += v`, `delete F.name`, a destructuring target)
+            # is an escape.
+            holder = parent
+            while holder.parent is not None and holder.parent.type in _SEE_THROUGH:
+                holder = holder.parent
+            plain = (
+                holder.parent is not None and holder.parent.type == "assignment_expression"
+                and holder.parent.child_by_field_name("left") == holder and key != "default"
+            )
+            return ("safe", parent) if plain else ("escape", parent)
+        if key == "default":
+            return "default", parent
+        return "safe", parent
+    if kind == "variable_declarator" and parent.child_by_field_name("value") == current:
+        declaration = parent.parent
+        if declaration is not None and declaration.parent is not None and declaration.parent.type == "export_statement":
+            return "escape", parent  # an exported holder: followed in no other file
+        name = parent.child_by_field_name("name")
+        if name is not None and name.type == "identifier" and _const_declarator(parent):
+            return "alias", name
+        if name is not None and name.type == "object_pattern" and _plain_read_pattern(name):
+            return "safe", parent
+        return "escape", parent
+    holder = current
+    while holder.parent is not None and holder.parent.type in _HOLDERS:
+        holder = holder.parent  # `[F, s]`, `{ m: F }`, `...[F]`: still handed if the holder is an argument
+    above = holder.parent
+    if above is not None and above.type == "arguments" and above.parent is not None and above.parent.type in ("call_expression", "new_expression"):
+        call = above.parent
+        copy = _bulk_copy(call) if call.type == "call_expression" and holder == current else None
+        if copy is not None and copy[0] is not None and any(t.start_byte == current.start_byte and t.end_byte == current.end_byte for t in copy[0]):
+            return "escape", call  # a known copier's target: an escape, the copy judged with the others
+        return "handed", call
+    return "escape", parent
+
+
+#: Expressions that hold a value as part of a bigger one: still handed when an argument.
+_HOLDERS = frozenset(
+    {"array", "object", "pair", "spread_element", "parenthesized_expression", "as_expression", "satisfies_expression",
+     "non_null_expression", "type_assertion"}
+)
+
+
+#: Node's built-in modules: a bare specifier naming one is never a file of the checkout.
+_NODE_BUILTINS = frozenset(
+    {"assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+     "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+     "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream",
+     "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
+     "worker_threads", "zlib", "test", "sqlite", "sea"}
+)
+
+
+def _names_module(repo: "_Repo", here: str, spec: str, modules: frozenset[str]) -> bool:
+    """Whether a load of ``spec`` from ``here`` may be one of ``modules``.
+
+    A relative specifier: one that names a folder counts when the folder has
+    a ``package.json`` (its ``main`` may be the module) or its index resolves
+    to the module or to nothing; a file counts when its last segment, before
+    any dot, is a module's stem (:func:`_could_name`) and it resolves to the
+    module or not at all. ``#name`` is read from the nearest
+    ``package.json`` ``imports`` (every condition), and counts when any
+    target may be the module or no entry maps it. Any other bare specifier
+    counts when it resolves to the module, and, when it resolves to nothing,
+    unless it names a Node built-in, a package a ``package.json`` in reach
+    declares that is no package of the checkout, or a package installed
+    under a ``node_modules`` above the file: an alias this cannot read
+    (webpack, vite, babel) may map anything else to the module. Declared
+    packages are excluded because a checkout in CI has no ``node_modules``:
+    without that, every package import would be a module value. (A module
+    re-exporting one, ``module.exports = require(…)``, needs no resolution
+    here: that require is an escape in its own file.) Kept per run."""
+    from flag_cleanup import ts_scope
+
+    cache = repo.__dict__.setdefault("_names_module", {})
+    folder = str(Path(here).parent)
+    relative = spec.startswith((".", "/"))
+    key = (folder if relative or spec.startswith("#") else _config_scope(repo, folder), spec, modules)
+    if key in cache:
+        return cache[key]
+    repo_dir = repo.scope_files().repo_dir
+
+    def lands(target: str | None) -> bool:
+        return target is None or str(Path(target).resolve()) in modules
+
+    if relative:
+        joined = Path(spec) if spec.startswith("/") else Path(folder) / spec
+        if joined.is_dir():
+            found = (joined / "package.json").is_file() or lands(ts_scope.resolve(here, spec, repo_dir))
+        else:
+            linked = any(
+                c.is_symlink() for c in (joined, *(joined.with_name(joined.name + e) for e in _EXTENSIONS))
+            )  # `./flags-v2.js` linked to `flags.js`: named otherwise, the same file
+            found = (linked or _could_name(spec, _module_stems(modules))) and lands(ts_scope.resolve(here, spec, repo_dir))
+    elif spec.startswith("#"):
+        targets = _package_imports(here, spec)
+        found = targets is None or any(t.is_dir() or str(t.resolve()) in modules or not t.exists() for t in targets)
+    else:
+        target = ts_scope.resolve(here, spec, repo_dir)
+        found = str(Path(target).resolve()) in modules if target is not None else not _known_package(repo, here, spec)
+    cache[key] = found
+    return found
+
+
+def _known_package(repo: "_Repo", here: str, spec: str) -> bool:
+    """Whether a bare specifier that resolves to no file names a package
+    outside the checkout: a Node built-in, a dependency a ``package.json``
+    from the file up declares that no ``package.json`` of the checkout is
+    named after, or one installed in a ``node_modules`` above the file."""
+    if spec.startswith("node:"):
+        return True
+    package = _package_name(spec)
+    if package is None:
+        return False
+    if package in _NODE_BUILTINS:
+        return True
+    folder = Path(here).resolve().parent
+    memo = repo.__dict__.setdefault("_package_facts", {})
+    if "top" not in memo:
+        memo["top"] = _checkout_top(repo.root)
+        memo["workspace"] = frozenset(_workspace_packages(memo["top"]))
+    if folder not in memo:
+        memo[folder] = _dependencies_in_reach(memo["top"], here)
+    if "local" not in memo:
+        memo["local"] = _local_dependencies(memo["top"], memo["workspace"])
+    if package in memo[folder] and package not in memo["workspace"] and package not in memo["local"]:
+        return True
+    cache = repo.__dict__.setdefault("_installed", {})
+    if (folder, package) not in cache:
+        cache[(folder, package)] = any((d / "node_modules" / package).exists() for d in (folder, *folder.parents))
+    return cache[(folder, package)]
+
+
+#: Dependency specs that point into the checkout.
+_LOCAL_SPECS = ("workspace:", "file:", "link:", "portal:")
+
+
+def _local_dependencies(top: Path, workspace: frozenset[str]) -> frozenset[str]:
+    """Every dependency name any ``package.json`` of the checkout maps to a
+    local package (``workspace:``, ``file:``, ``link:``, ``portal:``, or
+    ``npm:<name>`` of a package of the checkout): such a name is a file of
+    the checkout under another name, never a package outside it."""
+    found: set[str] = set()
+    for directory in _workspace_package_dirs(top):
+        for name, spec in _declared_dependencies(_manifest(directory / "package.json")).items():
+            if spec.startswith(_LOCAL_SPECS) or (spec.startswith("npm:") and _package_name(spec) in workspace):
+                found.add(name)
+    return frozenset(found)
+
+
+def _workspace_package_dirs(top: Path) -> list[Path]:
+    """Every folder of the checkout holding a ``package.json``, named or not."""
+    found: list[Path] = []
+    for current, directories, files in os.walk(top):
+        directories[:] = [
+            d for d in directories
+            if d not in {"node_modules", ".git", ".worktrees", ".claude"} and not (Path(current) / d / ".git").exists()
+        ]
+        if "package.json" in files:
+            found.append(Path(current))
+    return found
+
+
+def _package_imports(here: str, spec: str) -> list[Path] | None:
+    """The files a ``#name`` specifier may load, from the nearest
+    ``package.json`` with an ``imports`` field (exact key or ``*`` pattern,
+    every condition's target), or None when no entry maps it or it maps to a
+    package."""
+    folder = Path(here).resolve().parent
+    for directory in (folder, *folder.parents):
+        manifest = directory / "package.json"
+        if not manifest.is_file():
+            continue
+        imports = (_manifest(manifest) or {}).get("imports")
+        if not isinstance(imports, dict):
+            continue
+        targets: list[str] = []
+        for pattern, target in imports.items():
+            if not isinstance(pattern, str):
+                continue
+            if pattern == spec:
+                targets += _strings_in(target)
+            elif "*" in pattern:
+                head, _, tail = pattern.partition("*")
+                if spec.startswith(head) and spec.endswith(tail) and len(spec) >= len(head) + len(tail):
+                    middle = spec[len(head):len(spec) - len(tail)]
+                    targets += [t.replace("*", middle) for t in _strings_in(target)]
+        if not targets:
+            return None
+        found: list[Path] = []
+        for target in targets:
+            if not target.startswith("."):
+                return None  # a package: followed no further
+            base = (directory / target).resolve()
+            candidates = [base] + [base.with_name(base.name + ext) for ext in (".js", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".jsx")]
+            found.append(next((c for c in candidates if c.is_file()), base))
+        return found
+    return None
+
+
+def _strings_in(value: object) -> list[str]:
+    """Every string in a ``package.json`` target (a string, a conditions object, an array)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings_in(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings_in(v)]
+    return []
+
+
+def _component_escapes(repo: "_Repo", modules: frozenset[str]) -> list[tuple[str, int]]:
+    """Where a component file (``.vue``, ``.svelte``, ``.astro``, ``.mdx``),
+    which the scan does not parse, may hold one of ``modules`` whole: a
+    namespace or default import, a ``require`` or ``import()`` of a specifier
+    ending in its name, or any loader by a computed name. Read as text."""
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+
+    texts = repo.__dict__.get("_component_texts")
+    if texts is None:
+        texts = []
+        if repo.root.is_dir():
+            for path in source_files(repo.root, (*_FOREIGN_SUFFIXES, ".html", ".htm"), _SKIP_DIRS):
+                try:
+                    texts.append((path, path.read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    texts.append((path, "require.cache"))
+        repo._component_texts = texts  # type: ignore[attr-defined]
+    found: list[tuple[str, int]] = []
+    stems = set()
+    for module in modules:
+        stem = Path(module).name.split(".", 1)[0]
+        stems.add(Path(module).parent.name if stem == "index" else stem)
+    whole = re.compile(
+        r"""(?:import\s+(?:\*\s*as\s+[\w$]+|[\w$]+)\s*(?:,\s*(?:\{[^}]*\}|\*\s*as\s+[\w$]+))?\s*from|require\s*\(|import\s*\(|export\s*\*\s*as\s+[\w$]+\s*from)"""
+        r"""\s*['"`][^'"`]*\b(?:""" + "|".join(re.escape(s) for s in sorted(stems)) + r""")(?:\.[\w.]+)?['"`]"""
+    ) if stems else None
+    loaders = re.compile(r"require\.cache|require\.context|import\.meta\.glob|__webpack_require__|\bcreateRequire\b|require\s*\(\s*[^'\"`\s)]")
+    for path, text in texts:
+        match = (whole.search(text) if whole is not None else None) or loaders.search(text)
+        if match is not None:
+            found.append((_shown(repo, str(path)), text.count("\n", 0, match.start()) + 1))
     return found
 
 
@@ -2864,7 +4140,7 @@ def _possibly_async(
                 # `const isEnabled: (k: string) => R = (k) => …`: a primitive R
                 # decides; else the body does when the binding is a `const`
                 # and R names no Promise (:func:`_body_decides`).
-                if _sync_function_annotation(annotation):
+                if _sync_function_annotation(annotation) and not _unchecked(node, value):
                     return False
                 if ftype is not None:
                     declared = ftype.child_by_field_name("return_type")
@@ -2874,7 +4150,7 @@ def _possibly_async(
                 if _function_type(annotation) is not None:
                     return True  # a union, an object or a generic of function types proves nothing
         else:
-            if _sync_function_annotation(annotation):
+            if _sync_function_annotation(annotation) and not _unchecked(node, value):
                 return _jsdoc_promise(node)
             if _function_type(annotation) is not None:
                 return True  # a function type inside a union, an object, a generic or an alias
@@ -2909,8 +4185,8 @@ def _possibly_async(
     if _has_async_token(subject) or _jsdoc_promise(node):
         return True
     rtype = subject.child_by_field_name("return_type")
-    if rtype is not None and (_primitive_return(rtype) or not _body_decides(node, rtype)):
-        return not _primitive_return(rtype)
+    if rtype is not None and (_proven_primitive(rtype) or not _body_decides(node, rtype)):
+        return not _proven_primitive(rtype)
     if node.type in _SIGNATURE_KINDS:
         return True
     return not _returns_only_booleans(subject, sync_call, boolean_leaf)
@@ -3254,7 +4530,7 @@ class Site:
 class _Repo:
     """Repo-wide facts, built once per plan: declarations by name, parsed files."""
 
-    def __init__(self, repo_dir: str, accessors: frozenset[str], flag_key: str | None = None) -> None:
+    def __init__(self, repo_dir: str, accessors: frozenset[str], flag_key: str | None = None, scan: bool = True) -> None:
         from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
 
         self.accessors = accessors
@@ -3310,6 +4586,10 @@ class _Repo:
         #: guards (rewire, `<script src>`) read, whatever directory the run is given.
         self.checkout = Path(source_index.checkout_root(repo_dir)) if root.is_dir() else root.parent
         files = [root] if root.is_file() else source_files(root, _EXTENSIONS, _SKIP_DIRS)
+        if not scan:
+            # Only the per-file facts are asked for (a plain SDK read's
+            # receiver and packages): no declaration scan of the repository.
+            files = []
         sources = []
         for path in files:
             tree = self.tree(str(path))
@@ -3318,6 +4598,8 @@ class _Repo:
             if _TEST_FILE.search(str(path).replace("\\", "/")):
                 continue  # a test file's fakes say nothing about the production accessor
             sources.append((path, tree))
+        #: The parsed sources the scan reads: what :func:`_module_values` reads.
+        self.sources = sources
         for path, tree in sources:
             support = root.is_dir() and _TEST_DIRECTORY.search(path.relative_to(root).as_posix()) is not None
             shown = str(path.relative_to(root)) if root.is_dir() else path.name
@@ -3472,6 +4754,8 @@ class _Repo:
                         lambda expr: _builtin_result(self, str(path), tree, expr),
                     )
                     verdict = True if site is None else _binder_possibly_async(node, site, written)
+                    if verdict and site is not None and self.destructured_sync(str(path), node, site):
+                        verdict = None  # `const { isOn } = useHook()`, the hook's type says what it holds
                     if verdict:
                         # A `for … in` key is a string, whatever escapes: it can
                         # be the callee only of a read inside its own loop.
@@ -3595,6 +4879,286 @@ class _Repo:
                 if value is not None and value.type == "object_type":
                     found.append(node)
         return found
+
+    def destructured_sync(self, path: str, node: Node, site: Node) -> bool:
+        """Whether the binder ``node`` of ``const { name } = hook()``, of a
+        parameter ``({ name }: Props)``, or of ``const { name } = props`` with
+        ``props: Props`` a parameter, is proven to hold no async function by
+        the TYPE the value is declared with.
+
+        Proven only in a TypeScript source file (not JavaScript, whose
+        values no type checks, nor a declaration file), for a shorthand
+        binder of the declarator's or the parameter's own object pattern,
+        with no default. A parameter's annotation is that type: the compiler
+        checks every argument against it. For a declarator, a ``const``
+        whose value is a plain call (no ``?.``, no type arguments) of a bare
+        name that :meth:`_hook_function` resolves to one function implemented
+        in a TypeScript source of the checkout. That function is not
+        ``async``, has no type parameters, and declares its return type, on
+        itself or as its ``const``'s function type (through the file's own
+        aliases, :func:`_annotation_members`): the compiler checks the hook's
+        own ``return`` against it. Either type must be an inline object type
+        or a plain reference to an interface or object type alias
+        (:meth:`resolve_type`) whose every member of that name is a required
+        function returning a proven primitive (:func:`_member_proven_sync`)."""
+        if not _typed_source(path) or node.type != "shorthand_property_identifier_pattern":
+            return False
+        pattern = node.parent
+        if pattern is None or pattern.type != "object_pattern" or _binder_default(node) is not None:
+            return False
+        name = _text(node)
+        if _unchecked(node):
+            return False  # `@ts-nocheck`: nothing here was checked against a type
+        if site.type == "required_parameter" and site.child_by_field_name("pattern") == pattern:
+            # `({ isOn }: { isOn: (k: string) => boolean }) => …`
+            return self._declares_sync_member(path, _bare_type(site.child_by_field_name("type")), name)
+        if site.type != "variable_declarator" or site.child_by_field_name("name") != pattern or not _const_declarator(site):
+            return False
+        value = site.child_by_field_name("value")
+        while value is not None and value.type == "parenthesized_expression" and value.named_children:
+            value = value.named_children[0]
+        if value is not None and value.type == "identifier":
+            # `const { isOn } = input`, `input` a typed parameter of an
+            # enclosing function that nothing in it rebinds.
+            return self._declares_sync_member(path, _parameter_annotation(site, _text(value)), name)
+        if (
+            value is None
+            or value.type != "call_expression"
+            or value.child_by_field_name("type_arguments") is not None
+            or any(c.type == "?." for c in value.children)
+        ):
+            return False
+        callee = value.child_by_field_name("function")
+        if callee is None or callee.type != "identifier":
+            return False
+        found = self._hook_function(path, _text(callee))
+        if found is None:
+            return False
+        hook_path, function, holder = found
+        if _has_async_token(function) or function.child_by_field_name("type_parameters") is not None:
+            return False
+        if _unchecked(function, function) or not self._returns_typed_values(hook_path, function, name):
+            return False  # the compiler may have let `any` (an async function among them) through
+        returned = function.child_by_field_name("return_type")
+        if returned is None and holder is not None:
+            # `const useInfos: UseInfos = () => …`, the function type read
+            # through an alias of the file (`type UseInfos = () => { … }`).
+            typed = _annotation_members(holder.child_by_field_name("type"))
+            ftype = typed[0] if len(typed) == 1 and typed[0].type == "function_type" else None
+            if ftype is None or ftype.child_by_field_name("type_parameters") is not None:
+                return False
+            returned = ftype.child_by_field_name("return_type")
+        return self._declares_sync_member(hook_path, _bare_type(returned), name)
+
+    def _declares_sync_member(self, path: str, declared: Node | str | None, name: str) -> bool:
+        """Whether ``declared``, a type written in ``path``, is an inline object
+        type or a plain reference to an interface or object type alias
+        (:meth:`resolve_type`, never a type parameter; a name is one
+        :func:`_parameter_annotation` already proved is none) that declares
+        ``name``, every declaration of it a required function returning a
+        proven primitive (:func:`_member_proven_sync`)."""
+        if declared is None:
+            return False
+        if isinstance(declared, str) or (declared.type == "type_identifier" and _type_parameter_of(declared) is None):
+            type_name = declared if isinstance(declared, str) else _text(declared)
+            tree = self.tree(path)
+            if tree is None or _nested_type_declaration(tree, type_name):
+                return False  # a block's or namespace's own type may be the one meant
+            declarations: list[Node] | None = self.resolve_type(path, type_name)
+        elif declared.type == "object_type":
+            declarations = [declared]
+        else:
+            return False
+        members = [member for decl in declarations or [] for member in self._members(decl, name)]
+        return bool(members) and all(_member_proven_sync(member) for member in members)
+
+    def _returns_typed_values(self, path: str, function: Node, member: str) -> bool:
+        """Whether nothing the hook returns for ``member`` can be an ``any``
+        the compiler passes unchecked into its declared type.
+
+        Followed from each returned expression (through parentheses and
+        ``!``): a ``const`` of the hook's own body it names, the ``member``
+        property, shorthand or spread of an object literal, and what a
+        function value given for it returns. Each is rooted (the callee of a
+        call, the object of a member read, or the name itself) in no import,
+        or in an import whose module is typed (:meth:`_typed_import`).
+        ``useContext(Ctx)`` is judged by ``Ctx``: a ``createContext<T>(…)``
+        whose ``T`` names no ``any`` (:meth:`_typed_context`)."""
+        files = self.scope_files()
+        file = files.file(path)
+        if file is None:
+            return False
+        pending = [expr for expr in _returned_expressions(function) if expr is not None]
+        steps = 0
+        while pending:
+            steps += 1
+            if steps > 64:
+                return False
+            expr = pending.pop()
+            while expr.type in ("parenthesized_expression", "non_null_expression") and expr.named_children:
+                expr = expr.named_children[0]
+            if expr.type == "object":
+                for entry in expr.named_children:
+                    if entry.type == "spread_element":
+                        pending.extend(c for c in entry.named_children if c.type != "comment")
+                    elif entry.type == "shorthand_property_identifier" and _text(entry) == member:
+                        pending.append(entry)
+                    elif entry.type == "pair" and _name_of(entry) == member and entry.child_by_field_name("value") is not None:
+                        pending.append(entry.child_by_field_name("value"))
+                continue
+            if expr.type in _FUNCTION_VALUES:
+                pending.extend(e for e in _returned_expressions(expr) if e is not None)
+                continue
+            root = expr
+            if expr.type == "call_expression":
+                callee = expr.child_by_field_name("function")
+                called = callee.child_by_field_name("property") if callee is not None and callee.type == "member_expression" else callee
+                if called is not None and _text(called) == "useContext":
+                    args = expr.child_by_field_name("arguments")
+                    first = next((a for a in (args.named_children if args is not None else []) if a.type != "comment"), None)
+                    if first is None or first.type != "identifier" or not self._typed_context(file, _text(first)):
+                        return False
+                    continue
+            while root is not None and root.type in (
+                "member_expression", "call_expression", "subscript_expression", "non_null_expression", "parenthesized_expression"
+            ):
+                root = root.child_by_field_name("object") or root.child_by_field_name("function") or (
+                    root.named_children[0] if root.named_children else None
+                )
+            if root is None or root.type not in ("identifier", "shorthand_property_identifier"):
+                continue
+            local = _body_const(function, _text(root))
+            if local is not None:
+                pending.append(local)
+                continue
+            imported = file.import_of(_text(root))
+            if imported is not None and not self._typed_import(path, imported):
+                return False
+        return True
+
+    def _typed_context(self, file, name: str) -> bool:
+        """Whether ``name`` in ``file`` is a top-level ``const`` set to
+        ``createContext<T>(…)`` (or ``React.createContext<T>(…)``) with a ``T``
+        that names no ``any``, there or in the checkout TypeScript module a
+        named import of it reaches."""
+        from flag_cleanup import ts_scope
+
+        module, target = file, name
+        imported = file.import_of(name)
+        if imported is not None:
+            if imported.module is None or imported.type_only or imported.imported in (None, "default", "="):
+                return False
+            module = self.scope_files().file(imported.module)
+            target = imported.imported
+            if module is None or not _typed_source(module.path):
+                return False
+        declarator = ts_scope.top_value(module.root, target)
+        value = declarator.child_by_field_name("value") if declarator is not None else None
+        if value is None or value.type != "call_expression":
+            return False
+        callee = value.child_by_field_name("function")
+        made = callee.child_by_field_name("property") if callee is not None and callee.type == "member_expression" else callee
+        arguments = value.child_by_field_name("type_arguments")
+        return (
+            made is not None
+            and _text(made) == "createContext"
+            and arguments is not None
+            and re.search(r"\bany\b", _text(arguments)) is None
+        )
+
+    def _typed_import(self, path: str, imported) -> bool:
+        """Whether a value import's module declares types: a TypeScript source
+        or declaration file of the checkout (a JavaScript one only with its
+        own declaration file beside it), or an installed package that ships
+        types (``types``/``typings``, an ``index.d.ts``) or has ``@types``.
+        A package that is not installed, or not found, is not."""
+        if imported.type_only:
+            return True
+        if imported.module is not None:
+            module = Path(imported.module)
+            if _typed_source(str(module)) or re.search(r"\.d\.[mc]?ts\Z", module.name):
+                return True
+            stem = module.name.split(".", 1)[0]
+            return any(module.with_name(stem + suffix).is_file() for suffix in (".d.ts", ".d.mts", ".d.cts"))
+        package = _package_name(imported.specifier or "")
+        if package is None:
+            return False
+        root = self.root if self.root.is_dir() else self.root.parent
+        directory = Path(path).resolve().parent
+        while True:
+            modules = directory / "node_modules"
+            installed = modules / package
+            if (installed / "package.json").is_file():
+                try:
+                    data = json.loads((installed / "package.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    data = {}
+                if isinstance(data, dict) and (data.get("types") or data.get("typings")):
+                    return True
+                if (installed / "index.d.ts").is_file():
+                    return True
+            mangled = package[1:].replace("/", "__") if package.startswith("@") else package
+            if (modules / "@types" / mangled / "package.json").is_file():
+                return True
+            if directory == root.resolve() or directory.parent == directory:
+                return False
+            directory = directory.parent
+
+    def _hook_function(self, path: str, name: str) -> tuple[str, Node, Node | None] | None:
+        """``(file, function, declarator or None)`` for the one function a bare
+        ``name`` means in ``path``: a top-level ``function`` declaration (never
+        assigned to) or ``const`` arrow or function expression of the file, or
+        of the checkout module a named import of ``name`` reaches, which exports
+        it directly under that name. Both files must be TypeScript sources."""
+        from flag_cleanup import ts_scope
+
+        files = self.scope_files()
+        file = files.file(path)
+        if file is None:
+            return None
+        bound = file.binding(name)
+        if bound is None:
+            return None
+        module, target = file, name
+        if ts_scope._in_import(bound):
+            imported = file.import_of(name)
+            if (
+                imported is None
+                or imported.module is None
+                or imported.type_only
+                or not imported.top
+                or imported.imported in (None, "default", "=")
+                or ts_scope._via_require(bound)
+                or "node_modules" in Path(imported.module).parts
+            ):
+                return None
+            module = files.file(imported.module)
+            target = imported.imported
+            if module is None or not ts_scope._exports_directly(module.root, target):
+                return None
+        if not _typed_source(module.path):
+            return None
+        bound = module.binding(target)
+        parent = bound.parent if bound is not None else None
+        if parent is None or not ts_scope.top_level(parent if parent.type != "variable_declarator" else parent.parent):
+            return None
+        if parent.type == "function_declaration" and parent.child_by_field_name("name") == bound:
+            if ts_scope.top_declarations(module.root, ("function_signature",), target):
+                return None  # overloads: a call is typed by a signature, not the implementation
+            if parent.child_by_field_name("body") is None or any(
+                n.type in ("assignment_expression", "augmented_assignment_expression")
+                and (left := n.child_by_field_name("left")) is not None
+                and left.type == "identifier"
+                and _text(left) == target
+                for n in ts_syntax._walk(module.root)
+            ):
+                return None
+            return module.path, parent, None
+        if parent.type == "variable_declarator" and parent.child_by_field_name("name") == bound and _const_declarator(parent):
+            value = parent.child_by_field_name("value")
+            if value is not None and value.type in _FUNCTION_VALUES:
+                return module.path, value, parent
+        return None
 
     def resolve_type(self, path: str, type_name: str) -> list[Node] | None:
         """The declarations of ``type_name`` as ``path`` itself sees it: a
@@ -4186,6 +5750,794 @@ def _declared_member_kind(declarations: list[Node], accessor: str) -> str | None
     return kinds.pop() if len(kinds) == 1 else "other"
 
 
+# --- installed packages and LaunchDarkly's server SDKs -------------------------------------------
+#
+# A read whose Promise is declared only in an installed package's types, or
+# whose client is a LaunchDarkly server SDK's, says nothing in the repository
+# itself. What this section adds is EVIDENCE only: it never proves a read
+# synchronous for a fold the rules would not already make.
+#
+# What it reads of the disk (``package.json`` files, installed declaration
+# files) is kept for the whole run (:func:`source_index.run_memo`): a run
+# edits source files only, never a manifest or ``node_modules``.
+
+
+#: LaunchDarkly's JavaScript packages whose client reads synchronously
+#: (``boolVariation(key, defaultValue): boolean``, ``variation`` from the flag
+#: store), or that hold no flag client at all. Read off the published types in
+#: 2026-12 (``@launchdarkly/js-client-sdk-common`` 1.35.5 for the client SDKs
+#: built on it). Every OTHER ``@launchdarkly/*``, ``launchdarkly-*`` or
+#: ``ldclient-node`` package counts as a server SDK, whose
+#: ``variation``/``boolVariation``/… return a Promise
+#: (``@launchdarkly/js-server-sdk-common`` 2.27.0, which the Node, edge and
+#: serverless SDKs re-export): a package that does not exist yet must not be
+#: trusted by default.
+_LAUNCHDARKLY_SYNC_PACKAGES = frozenset(
+    {
+        # client SDKs (synchronous reads)
+        "@launchdarkly/js-client-sdk", "@launchdarkly/js-client-sdk-common", "@launchdarkly/node-client-sdk",
+        "@launchdarkly/react-native-client-sdk", "@launchdarkly/vue-client-sdk",
+        "launchdarkly-js-client-sdk", "launchdarkly-js-sdk-common", "launchdarkly-react-client-sdk",
+        "launchdarkly-node-client-sdk", "launchdarkly-electron-client-sdk", "launchdarkly-vue-client-sdk",
+        # no flag client
+        "@launchdarkly/js-sdk-common", "@launchdarkly/observability", "@launchdarkly/observability-next",
+        "@launchdarkly/observability-react-native", "@launchdarkly/session-replay", "@launchdarkly/o11y",
+        "@launchdarkly/toolbar", "@launchdarkly/eventsource", "launchdarkly-eventsource", "@launchdarkly/sdk-meta",
+        "@launchdarkly/ldcli", "@launchdarkly/mcp-server", "launchdarkly-api-typescript", "launchdarkly-typegen",
+        "launchdarkly-js-test-helpers", "@launchdarkly/client-testing-plugin",
+    }
+)
+#: ``ldclient-node`` is the Node server SDK's name before it was renamed.
+_LAUNCHDARKLY_PACKAGE = re.compile(r"\A(?:@launchdarkly/[^/]+|launchdarkly-[^/]+|ldclient-node)\Z")
+#: Text that may name a LaunchDarkly package, for the cheap pre-check.
+_LAUNCHDARKLY_TEXT = ("launchdarkly", "ldclient")
+#: A LaunchDarkly server client's reads, all of which return a Promise.
+_LAUNCHDARKLY_SERVER_READS = frozenset(
+    f"{kind}{suffix}"
+    for kind in ("variation", "boolVariation", "stringVariation", "numberVariation", "jsonVariation")
+    for suffix in ("", "Detail")
+)
+#: Featureflip's own JavaScript SDKs: ``boolVariation(…): boolean`` in every release.
+_FEATUREFLIP_SYNC_PACKAGES = frozenset({"@featureflip/js", "@featureflip/node", "@featureflip/browser", "@featureflip/react"})
+#: What of an installed package is read before giving up on it (unknown, never
+#: synchronous): its declaration files, in number and in bytes.
+_PACKAGE_FILE_LIMIT = 5000
+_PACKAGE_BYTE_LIMIT = 32 * 1024 * 1024
+#: Depth of type aliases followed inside a package (``type B = A; type A = Promise<…>``).
+_ALIAS_DEPTH = 4
+
+
+def _memo(repo: _Repo, name: str) -> dict:
+    """The run's memo ``name`` (:func:`source_index.run_memo`), or the plan's
+    own outside a run."""
+    memo = source_index.run_memo(f"ts_async_reads.{name}")
+    return memo if memo is not None else repo.__dict__.setdefault(f"_{name}", {})
+
+
+def _package_name(specifier: str) -> str | None:
+    """The package a bare module specifier names: ``@scope/pkg/sub`` ->
+    ``@scope/pkg``; Deno's ``npm:pkg@1/sub`` and ``jsr:@scope/pkg@1`` -> the
+    package, version dropped."""
+    if specifier.startswith(("npm:", "jsr:")):
+        specifier = specifier[4:].lstrip("/")
+        versioned = True
+    else:
+        versioned = False
+    if not specifier or specifier.startswith((".", "/", "node:")) or "\\" in specifier or ":" in specifier:
+        return None
+    parts = specifier.split("/")
+    if specifier.startswith("@"):
+        if len(parts) < 2 or not parts[1]:
+            return None
+        name = parts[1].split("@")[0] if versioned else parts[1]
+        return f"{parts[0]}/{name}" if name else None
+    name = parts[0].split("@")[0] if versioned else parts[0]
+    return name or None
+
+
+def _launchdarkly_server_package(package: str) -> bool:
+    return _LAUNCHDARKLY_PACKAGE.match(package) is not None and package not in _LAUNCHDARKLY_SYNC_PACKAGES
+
+
+def _string_specifier(node: Node | None) -> str | None:
+    if node is None or node.type != "string":
+        return None
+    fragments = node.named_children
+    if len(fragments) != 1 or fragments[0].type != "string_fragment":
+        return None
+    return _text(fragments[0])
+
+
+def _import_source(statement: Node) -> str | None:
+    """The specifier of an import or re-export, ``import x = require("…")`` included."""
+    source = _string_specifier(statement.child_by_field_name("source"))
+    if source is None and statement.type == "import_statement":
+        for clause in statement.named_children:
+            if clause.type == "import_require_clause":
+                source = next((_string_specifier(c) for c in clause.named_children if c.type == "string"), None)
+    return source
+
+
+def _imported_packages(repo: _Repo, path: str) -> frozenset[str]:
+    """Every package the file loads by a bare specifier: an import or
+    re-export (``import x = require(…)`` too), ``require(…)`` or ``import(…)``."""
+    cache = repo.__dict__.setdefault("_imported_packages", {})
+    found = cache.get(path)
+    if found is not None:
+        return found
+    tree = repo.tree(path)
+    names: set[str] = set()
+    if tree is not None:
+        for node in ts_syntax._walk(tree):
+            specifier = None
+            if node.type in ("import_statement", "export_statement"):
+                specifier = _import_source(node)
+            elif node.type == "call_expression":
+                function = node.child_by_field_name("function")
+                args = node.child_by_field_name("arguments")
+                if function is not None and function.type in ("identifier", "import") and _text(function) in ("require", "import"):
+                    first = [a for a in args.named_children if a.type != "comment"] if args is not None else []
+                    specifier = _string_specifier(first[0]) if first else None
+            package = _package_name(specifier) if specifier is not None else None
+            if package is not None:
+                names.add(package)
+    found = cache[path] = frozenset(names)
+    return found
+
+
+def _checkout_top(repo_dir: str | Path) -> Path:
+    root = Path(repo_dir)
+    return Path(source_index.checkout_root(str(root))).resolve() if root.is_dir() else root.resolve().parent
+
+
+def _manifest(file: Path) -> dict | None:
+    """A ``package.json``, parsed (once per run per version of the file)."""
+    try:
+        stat = file.stat()
+    except OSError:
+        return None
+    memo = source_index.run_memo("ts_async_reads.manifest")
+    key = (str(file), stat.st_mtime_ns, stat.st_size)
+    if memo is not None and key in memo:
+        return memo[key]
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        data = None
+    data = data if isinstance(data, dict) else None
+    if memo is not None:
+        memo[key] = data
+    return data
+
+
+def _declared_dependencies(data: dict | None) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for field in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        value = (data or {}).get(field)
+        if isinstance(value, dict):
+            found.update((k, v if isinstance(v, str) else "") for k, v in value.items() if isinstance(k, str))
+    return found
+
+
+def _workspace_packages(top: Path) -> dict[str, Path]:
+    """Every ``package.json`` of the checkout outside ``node_modules``, by its
+    ``name``: the packages a workspace dependency can name. Walked once per run."""
+    memo = source_index.run_memo("ts_async_reads.workspace_packages")
+    if memo is not None and top in memo:
+        return memo[top]
+    found: dict[str, Path] = {}
+    for current, directories, files in os.walk(top):
+        # Not another checkout inside this one (a worktree, a submodule, a
+        # nested clone: a directory holding `.git`), nor tool state.
+        directories[:] = [
+            d for d in directories
+            if d not in {"node_modules", ".git", ".worktrees", ".claude"} and not (Path(current) / d / ".git").exists()
+        ]
+        if "package.json" in files:
+            name = (_manifest(Path(current) / "package.json") or {}).get("name")
+            if isinstance(name, str):
+                found.setdefault(name, Path(current))
+    if memo is not None:
+        memo[top] = found
+    return found
+
+
+def _dependencies_in_reach(top: Path, path: str) -> frozenset[str]:
+    """Every package a ``package.json`` from the file's directory up to the
+    checkout's root depends on (any dependency field), and, transitively,
+    every package a dependency INSIDE the checkout depends on: one named
+    like a ``package.json`` of the checkout (a ``workspace:`` spec or a plain
+    version), or a ``file:``/``link:`` path to one. An ``npm:`` alias counts
+    as the package it names too."""
+    directory = Path(path).resolve().parent
+    memo = source_index.run_memo("ts_async_reads.dependencies_in_reach")
+    if memo is not None and (top, directory) in memo:
+        return memo[(top, directory)]
+    queue: list[tuple[str, str, Path]] = []
+    current = directory
+    while True:
+        manifest = current / "package.json"
+        if manifest.is_file():
+            queue.extend((n, s, current) for n, s in _declared_dependencies(_manifest(manifest)).items())
+        if current == top or current.parent == current or top not in current.parents:
+            break
+        current = current.parent
+    workspace: dict[str, Path] | None = None
+    names: set[str] = set()
+    visited: set[Path] = set()
+    while queue:
+        name, spec, base = queue.pop()
+        names.add(name)
+        aliased = _package_name(spec) if spec.startswith("npm:") else None
+        if aliased is not None:
+            names.add(aliased)
+        target: Path | None = None
+        if spec.startswith(("file:", "link:")):
+            candidate = (base / spec.split(":", 1)[1]).resolve()
+            target = candidate if (candidate / "package.json").is_file() else None
+        else:
+            if workspace is None:
+                workspace = _workspace_packages(top)
+            target = workspace.get(name)
+        if target is None or target in visited:
+            continue
+        visited.add(target)
+        queue.extend((n, s, target) for n, s in _declared_dependencies(_manifest(target / "package.json")).items())
+    found = frozenset(names)
+    if memo is not None:
+        memo[(top, directory)] = found
+    return found
+
+
+def _launchdarkly_server_why(repo: _Repo, path: str) -> str | None:
+    """Why a LaunchDarkly server client may be what a read goes through: the
+    file loads a LaunchDarkly server SDK, or a ``package.json`` over it (or a
+    workspace package it depends on) depends on one."""
+    for package in sorted(_imported_packages(repo, path)):
+        if _launchdarkly_server_package(package):
+            return f"the file loads {package}, a LaunchDarkly server SDK whose reads return a Promise"
+    for package in sorted(_dependencies_in_reach(Path(repo.checkout).resolve(), path)):
+        if _launchdarkly_server_package(package):
+            return f"its package depends on {package}, a LaunchDarkly server SDK whose reads return a Promise"
+    return None
+
+
+def _installed_package_dirs(repo: _Repo, path: str, package: str) -> list[Path]:
+    """The nearest installed copy of ``package`` and of its ``@types`` package,
+    looked up from the file's directory to the checkout's root."""
+    top = Path(repo.checkout).resolve()
+    directory = Path(path).resolve().parent
+    memo = _memo(repo, "installed_package_dirs")
+    key = (top, directory, package)
+    if key in memo:
+        return memo[key]
+    typings = "@types/" + (package[1:].replace("/", "__") if package.startswith("@") else package)
+    found: list[Path] = []
+    for name in (package, typings):
+        current = directory
+        while True:
+            candidate = current / "node_modules" / name
+            if candidate.is_dir():
+                found.append(candidate.resolve())
+                break
+            if current == top or current.parent == current or top not in current.parents:
+                break
+            current = current.parent
+    memo[key] = found
+    return found
+
+
+def _package_declaration_files(repo: _Repo, directory: Path) -> list[Path] | None:
+    """The declaration files of an installed package (its own, not its
+    dependencies'); None when there are more, in number or bytes, than are read."""
+    memo = _memo(repo, "package_declaration_files")
+    if directory in memo:
+        return memo[directory]
+    files: list[Path] | None = []
+    size = 0
+    for current, directories, names in os.walk(directory):
+        directories[:] = [d for d in directories if d != "node_modules"]
+        for name in names:
+            if name.endswith((".d.ts", ".d.mts", ".d.cts")):
+                file = Path(current) / name
+                files.append(file)
+                try:
+                    size += file.stat().st_size
+                except OSError:
+                    pass
+        if len(files) > _PACKAGE_FILE_LIMIT or size > _PACKAGE_BYTE_LIMIT:
+            files = None
+            break
+    memo[directory] = files
+    return files
+
+
+_DECLARED_KINDS = _CALLABLE_KINDS | _VALUE_KINDS
+_TYPE_DECLARATIONS = frozenset({"class_declaration", "abstract_class_declaration", "interface_declaration"})
+_ALIAS_DECLARATIONS = frozenset({"type_alias_declaration"})
+
+
+#: Declaration text kept in memory for a run, across packages: past it, a
+#: package's files are read again for each name asked of them.
+_PACKAGE_TEXT_LIMIT = 128 * 1024 * 1024
+
+
+def _package_texts(repo: _Repo, directory: Path) -> list[tuple[Path, bytes]] | None:
+    """Every declaration file of an installed package with its bytes, read once
+    per run while the run's text budget lasts; None when the package is
+    unknown (:func:`_package_declaration_files`)."""
+    memo = _memo(repo, "package_texts")
+    if directory in memo:
+        return memo[directory]
+    files = _package_declaration_files(repo, directory)
+    if files is None:
+        memo[directory] = None
+        return None
+    texts: list[tuple[Path, bytes]] = []
+    for file in files:
+        try:
+            texts.append((file, file.read_bytes()))
+        except OSError:
+            continue
+    size = sum(len(data) for _f, data in texts)
+    held = memo.get("__bytes__", 0)
+    if held + size <= _PACKAGE_TEXT_LIMIT:
+        memo[directory] = texts
+        memo["__bytes__"] = held + size
+    return texts
+
+
+def _package_declarations(repo: _Repo, path: str, package: str, name: str, kinds: frozenset[str]) -> list[tuple[Path, Node]] | None:
+    """Every declaration of one of ``kinds`` named ``name`` in the installed
+    package's declaration files; None when the package is installed but too
+    big to read (unknown). Kept per package directory for the run."""
+    found: list[tuple[Path, Node]] = []
+    needle = name.encode()
+    memo = _memo(repo, "package_declarations")
+    for directory in _installed_package_dirs(repo, path, package):
+        key = (directory, name, kinds)
+        if key not in memo:
+            texts = _package_texts(repo, directory)
+            hits: list[tuple[Path, Node]] | None = None if texts is None else []
+            for file, data in texts or []:
+                if needle not in data:
+                    continue
+                tree = ts_syntax._parse(data.decode("utf-8", "replace"), "ts")
+                if tree is None:
+                    continue
+                hits.extend((file, node) for node in ts_syntax._walk(tree) if node.type in kinds and _name_of(node) == name)
+            memo[key] = hits
+        hits = memo[key]
+        if hits is None:
+            return None
+        found.extend(hits)
+    return found
+
+
+def _type_body(node: Node | None) -> Node | None:
+    """The type a ``type_annotation`` (or parenthesized type) holds."""
+    while node is not None and node.type in ("type_annotation", "parenthesized_type"):
+        inner = [c for c in node.named_children if c.type != "comment"]
+        node = inner[0] if inner else None
+    return node
+
+
+def _names_promise(repo: _Repo, path: str, package: str, node: Node | None, depth: int = 0) -> bool:
+    """Whether a type of a package's declaration names a Promise, directly
+    or through a type alias the package declares."""
+    if node is None:
+        return False
+    if _PROMISE_NAMED.search(_text(node)):
+        return True
+    if depth >= _ALIAS_DEPTH:
+        return False
+    for part in ts_syntax._walk(node):
+        if part.type != "type_identifier":
+            continue
+        for _file, alias in _package_declarations(repo, path, package, _text(part), _ALIAS_DECLARATIONS) or []:
+            if _names_promise(repo, path, package, alias.child_by_field_name("value"), depth + 1):
+                return True
+    return False
+
+
+def _function_return(repo: _Repo, path: str, package: str, node: Node | None, depth: int = 0) -> Node | None:
+    """The return type of a function type, through the package's type aliases
+    (``isEnabled: Check`` with ``type Check = (k) => Promise<boolean>``)."""
+    node = _type_body(node)
+    if node is None:
+        return None
+    if node.type == "function_type":
+        return node.child_by_field_name("return_type")
+    if node.type == "type_identifier" and depth < _ALIAS_DEPTH:
+        for _file, alias in _package_declarations(repo, path, package, _text(node), _ALIAS_DECLARATIONS) or []:
+            found = _function_return(repo, path, package, alias.child_by_field_name("value"), depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _says_promise(repo: _Repo, path: str, package: str, node: Node) -> bool:
+    """Whether a package's declaration says its result is a Promise: ``async``,
+    or a return type naming one (``boolean | Promise<boolean>``, an alias such
+    as ``MaybePromise<boolean>``, a package alias of one), its own or its
+    function type's. A Promise named anywhere else in it (a callback
+    parameter's type) is not."""
+    if _member_kind(node) == "promise":
+        return True
+    returns: Node | None = None
+    if node.type in _CALLABLE_KINDS:
+        returns = node.child_by_field_name("return_type")
+    elif node.type in _VALUE_KINDS:
+        value = node.child_by_field_name("value")
+        if value is not None and value.type in _FUNCTION_VALUES:
+            if _has_async_token(value):
+                return True
+            returns = value.child_by_field_name("return_type")
+        else:
+            returns = _function_return(repo, path, package, node.child_by_field_name("type"))
+    return _names_promise(repo, path, package, returns)
+
+
+def _may_say_promise(repo: _Repo, path: str, package: str, node: Node) -> bool:
+    """:func:`_says_promise`, or a return type that may be one (``any``, an
+    object, a type this cannot expand: :func:`_may_return_promise`)."""
+    return _says_promise(repo, path, package, node) or _may_return_promise(node)
+
+
+def _shown_package_file(file: Path) -> str:
+    parts = file.parts
+    return "/".join(parts[parts.index("node_modules"):]) if "node_modules" in parts else file.name
+
+
+def _type_import(tree: Node, type_name: str) -> tuple[str, bool] | None:
+    """``(specifier, by name)`` of the import binding ``type_name``: by name and
+    unrenamed (a type-only import too), or as the default or
+    ``import x = require(…)`` binding (``by name`` False)."""
+    for child in tree.named_children:
+        if child.type != "import_statement":
+            continue
+        source = _import_source(child)
+        for spec in ts_syntax._walk(child):
+            if spec.type == "import_specifier" and spec.child_by_field_name("alias") is None:
+                imported = spec.child_by_field_name("name")
+                if imported is not None and _text(imported) == type_name and source is not None:
+                    return source, True
+            elif spec.type in ("import_clause", "import_require_clause") and source is not None:
+                own = next((c for c in spec.named_children if c.type == "identifier"), None)
+                if own is not None and _text(own) == type_name:
+                    return source, False
+    return None
+
+
+def _featureflip_receiver(repo: _Repo, path: str, call: Node, callee: Node) -> bool:
+    """Whether the read's receiver is a Featureflip SDK client: a parameter
+    typed with a type imported from one, or the one ``const`` of the file bound
+    to ``new C(…)``, ``C.get(…)``/``C.create(…)`` (awaited or not) or ``f(…)``,
+    with ``C``/``f`` imported from one."""
+    if callee.type != "member_expression":
+        return False
+    receiver = callee.child_by_field_name("object")
+    tree = repo.tree(path)
+    if receiver is None or receiver.type != "identifier" or tree is None or b"@featureflip/" not in (tree.text or b""):  # root-text-ok
+        return False
+    type_name = _nullable_parameter_type(call, _text(receiver))
+    if type_name is not None:
+        imported = _type_import(tree, type_name)
+        return imported is not None and imported[1] and _package_name(imported[0]) in _FEATUREFLIP_SYNC_PACKAGES
+    value = _const_value(tree, receiver)
+    if value is not None and value.type == "await_expression":
+        inner = [c for c in value.named_children if c.type != "comment"]
+        value = inner[0] if inner else None
+    if value is None or value.type not in ("new_expression", "call_expression"):
+        return False
+    maker = value.child_by_field_name("constructor" if value.type == "new_expression" else "function")
+    if maker is not None and maker.type == "member_expression" and value.type == "call_expression":
+        prop = maker.child_by_field_name("property")
+        if prop is None or _text(prop) not in ("get", "create"):
+            return False
+        maker = maker.child_by_field_name("object")
+    if maker is None or maker.type != "identifier":
+        return False
+    imported = _import_of(tree, maker)
+    return imported is not None and _package_name(imported[0]) in _FEATUREFLIP_SYNC_PACKAGES
+
+
+def _receiver_proven_sync(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> bool:
+    """Whether something already says the read is synchronous: its receiver's
+    declared type (the repository's, or the package's own exported one), an
+    audited SDK accessor, or a Featureflip client."""
+    return (
+        repo.receiver_kind(path, call, callee, accessor) == "sync"
+        or _package_receiver_kind(repo, path, call, callee, accessor) == "sync"
+        or _audited_sync_read(repo, path, call, callee)
+        or _featureflip_receiver(repo, path, call, callee)
+    )
+
+
+#: How far the repository modules a file loads are followed, and how many,
+#: before the reach is called unknown (:func:`_reachable_packages`).
+_REACH_DEPTH = 8
+_REACH_FILES = 400
+
+
+def _module_specifiers(repo: _Repo, path: str) -> tuple[list[str], bool]:
+    """Every module specifier the file loads (imports and re-exports, type
+    ones and ``import x = require(…)`` included, ``require``/``import()`` of a
+    literal), and whether it also loads one no literal names (``import(x)``)."""
+    tree = repo.tree(path)
+    if tree is None:
+        return [], True
+    found: list[str] = []
+    computed = False
+    for node in ts_syntax._walk(tree):
+        if node.type in ("import_statement", "export_statement"):
+            source = _import_source(node)
+            if source is not None:
+                found.append(source)
+        elif node.type == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is not None and function.type in ("identifier", "import") and _text(function) in ("require", "import"):
+                args = node.child_by_field_name("arguments")
+                first = [a for a in args.named_children if a.type != "comment"] if args is not None else []
+                specifier = _string_specifier(first[0]) if first else None
+                if specifier is None:
+                    computed = True
+                else:
+                    found.append(specifier)
+    return found, computed
+
+
+def _reachable_packages(repo: _Repo, path: str) -> frozenset[str]:
+    """Every package the file can load: the packages it and every module of
+    the repository it reaches load (relative imports, compiler ``paths``/
+    ``baseUrl`` aliases and workspace package sources, through the
+    key-constant resolver), followed to :data:`_REACH_DEPTH`; plus every
+    dependency the nearest ``package.json`` files (and the workspace
+    packages they reach) declare whenever anything on the way cannot be
+    resolved; plus the installed dependencies of each of those packages, one
+    step (a type a package re-exports from its own dependency)."""
+    from flag_cleanup import cross_file_ts, ts_workspace
+
+    memo = repo.__dict__.setdefault("_reachable_packages", {})
+    if path in memo:
+        return memo[path]
+    repo_dir = str(repo.root)
+    top = Path(repo.checkout).resolve()
+    packages: set[str] = set()
+    unresolved = False
+    seen: set[str] = {str(Path(path).resolve())}
+    queue: list[tuple[str, int]] = [(path, 0)]
+    while queue:
+        current, depth = queue.pop()
+        specifiers, computed = _module_specifiers(repo, current)
+        unresolved = unresolved or computed
+        in_reach = None
+        for specifier in specifiers:
+            suffix = Path(specifier.split("?", 1)[0]).suffix
+            if specifier.startswith((".", "/")) and suffix and suffix not in _EXTENSIONS and suffix != ".js":
+                continue  # a stylesheet, an image, JSON: no client comes from one
+            target = None
+            try:
+                target = cross_file_ts.resolve_specifier(current, specifier, repo_dir, base_url=lambda _r, _s: True)
+            except Exception:  # noqa: BLE001 - an unreadable config is an unknown reach, never an error
+                target = None
+            if target is None and not specifier.startswith((".", "/")):
+                target = ts_workspace.entry(specifier, repo_dir)
+                package = _package_name(specifier)
+                if package is not None:
+                    if in_reach is None:
+                        in_reach = _dependencies_in_reach(top, current) | frozenset(_workspace_packages(top))
+                    if target is not None or package in in_reach or _installed_package_dirs(repo, current, package):
+                        packages.add(package)
+                    elif target is None:
+                        unresolved = True  # an alias nothing resolved (`@/lib/flags`), or an undeclared package
+            if target is None:
+                if specifier.startswith((".", "/")):
+                    unresolved = True
+                continue
+            resolved = str(Path(target).resolve())
+            if resolved in seen or "node_modules" in Path(resolved).parts:
+                continue
+            seen.add(resolved)
+            if depth + 1 > _REACH_DEPTH or len(seen) > _REACH_FILES:
+                unresolved = True
+                continue
+            queue.append((target, depth + 1))
+    if unresolved:
+        packages |= _dependencies_in_reach(top, path)
+    for package in list(packages):
+        for directory in _installed_package_dirs(repo, path, package):
+            named = set(_declared_dependencies(_manifest(directory / "package.json"))) | _package_type_imports(repo, directory)
+            for dependency in named:
+                if _installed_package_dirs(repo, str(directory / "index.d.ts"), dependency):
+                    packages.add(dependency)
+    found = memo[path] = frozenset(packages)
+    return found
+
+
+_TYPE_IMPORT = re.compile(rb"""(?:\bfrom|\bimport|\brequire\(|\bimport\()\s*['"]([^'"./][^'"]*)['"]""")
+
+
+def _package_type_imports(repo: _Repo, directory: Path) -> set[str]:
+    """The packages an installed package's declaration files import (a type it
+    re-exports or exposes from another package: ``readonly client: Client``
+    with ``Client`` from its dependency), whether it declares them or not."""
+    memo = _memo(repo, "package_type_imports")
+    if directory in memo:
+        return memo[directory]
+    found: set[str] = set()
+    for _file, data in _package_texts(repo, directory) or []:
+        for match in _TYPE_IMPORT.finditer(data):
+            package = _package_name(match.group(1).decode("utf-8", "replace"))
+            if package is not None:
+                found.add(package)
+    memo[directory] = found
+    return found
+
+
+def _loaded_package_why(repo: _Repo, path: str, accessor: str, packages: frozenset[str]) -> str | None:
+    """An installed package of ``packages`` (every one the file can reach:
+    :func:`_reachable_packages`) that declares a member or function named
+    ``accessor`` to return a Promise."""
+    for package in sorted(packages):
+        for file, node in _package_declarations(repo, path, package, accessor, _DECLARED_KINDS) or []:
+            if _says_promise(repo, path, package, node):
+                return (
+                    f"the installed package {package}, which the file can load, declares {accessor} "
+                    f"to return a Promise ({_shown_package_file(file)}:{node.start_point[0] + 1})"
+                )
+    return None
+
+
+def _package_promise_why(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> str | None:
+    """Why an un-awaited read may be a Promise that only an installed package
+    or a LaunchDarkly server SDK says so, or ``None``.
+
+    - (a) a bare call of a name imported from an installed package that
+      declares it async or Promise-returning;
+    - (b) a receiver parameter typed with a type an installed package
+      declares: :func:`_package_receiver_kind`, or, when the package's entry
+      cannot be followed, every class or interface of that name in it. Only a
+      ``sync`` answer ends the search; ``other`` (overloads, a union) is
+      evidence when any member may return a Promise;
+    - (c) a read (a), (b) did not settle: an installed package the file can
+      reach (:func:`_reachable_packages`) declares a member or function of the
+      accessor's name async or Promise-returning. Where this one value came
+      from is not asked: three rounds of review found origins that tracking
+      it missed, so any reachable declaration counts;
+    - (d) a LaunchDarkly server read (``boolVariation``, ``variation``, …),
+      bare or through a receiver, in a file that loads, or a package that
+      depends on (directly or through a workspace package), a LaunchDarkly
+      server SDK.
+
+    None whenever the receiver is proven synchronous (:func:`_receiver_proven_sync`),
+    which is asked only once there is evidence: most reads have none, and
+    the proofs read the file's bindings per read."""
+    why = _package_evidence(repo, path, call, callee, accessor)
+    if why is not None and callee.type == "member_expression" and _receiver_proven_sync(repo, path, call, callee, accessor):
+        return None
+    return why
+
+
+def _package_evidence(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> str | None:
+    """:func:`_package_promise_why` before the receiver's proofs."""
+    tree = repo.tree(path)
+    if tree is None:
+        return None
+    if callee.type == "identifier":
+        imported = _import_of(tree, callee)
+        package = _package_name(imported[0]) if imported is not None else None
+        if package is not None:
+            for file, node in _package_declarations(repo, path, package, imported[1], _DECLARED_KINDS) or []:
+                if _says_promise(repo, path, package, node):
+                    return (
+                        f"{imported[1]} is declared in the installed package {package} to return a Promise "
+                        f"({_shown_package_file(file)}:{node.start_point[0] + 1})"
+                    )
+        why = _loaded_package_why(repo, path, accessor, _reachable_packages(repo, path))
+        if why is not None:
+            return why
+    elif callee.type == "member_expression":
+        settled = False
+        receiver = callee.child_by_field_name("object")
+        type_name = _nullable_parameter_type(call, _text(receiver)) if receiver is not None and receiver.type == "identifier" else None
+        imported_type = _type_import(tree, type_name) if type_name is not None else None
+        package = _package_name(imported_type[0]) if imported_type is not None else None
+        if package is not None:
+            kind = _package_receiver_kind(repo, path, call, callee, accessor) if imported_type[1] else None
+            types = [n for _f, n in _package_declarations(repo, path, package, type_name, _TYPE_DECLARATIONS) or []]
+            members = [m for t in types for m in _Repo._members(t, accessor)]
+            if kind is None:
+                kind = _declared_member_kind(types, accessor)
+            if kind == "promise" or any(_says_promise(repo, path, package, m) for m in members) or (
+                kind == "other" and any(_may_say_promise(repo, path, package, m) for m in members)
+            ):
+                return f"the receiver's type {type_name}, declared in the installed package {package}, may make it return a Promise"
+            settled = kind == "sync"
+        if not settled:
+            why = _loaded_package_why(repo, path, accessor, _reachable_packages(repo, path))
+            if why is not None:
+                return why
+    else:
+        return None
+    if accessor in _LAUNCHDARKLY_SERVER_READS:
+        return _launchdarkly_server_why(repo, path)
+    return None
+
+
+def _logical_operand(top: Node) -> bool:
+    """Whether a returned read is an operand of ``&&``/``||``/``??`` on its way
+    to the ``return`` (a ternary ARM hands it on whole; an operand does not:
+    ``p || other()`` returns ``p`` itself only while ``p`` is truthy)."""
+    node = top
+    while True:
+        parent = node.parent
+        if parent is None:
+            return False
+        if parent.type in _TRANSPARENT:
+            node = parent
+        elif parent.type == "ternary_expression" and parent.child_by_field_name("condition") != node:
+            node = parent
+        elif parent.type == "binary_expression" and _text(parent.child_by_field_name("operator")) in {"&&", "||", "??"}:
+            return True
+        else:
+            return False
+
+
+def _builtin_read_hazard(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> str | None:
+    """Why a plain, un-awaited read of the SDK's own ``boolVariation`` (which
+    the seed rules fold without a configured accessor) may not become a
+    literal: the receiver's declared type says Promise, or
+    :func:`_package_promise_why`. A read whose value only an awaiting
+    consumer takes is exempt: one returned whole (a ternary arm counts, an
+    ``&&``/``||``/``??`` operand does not) from an ``async`` function, or an
+    element of a ``Promise.all``/``allSettled``/``race``/``any`` array."""
+    top, _cast = _unwrap(call)
+    function, _composite = _returned(top)
+    if function is not None and _has_async_token(function) and not _logical_operand(top):
+        return None
+    holder = top.parent
+    if holder is not None and holder.type == "array" and holder.parent is not None and holder.parent.type == "arguments":
+        combinator = holder.parent.parent.child_by_field_name("function") if holder.parent.parent is not None else None
+        if combinator is not None and _text(combinator) in ("Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"):
+            return None
+    kind = repo.receiver_kind(path, call, callee, accessor)
+    if kind == "promise" or (kind == "other" and repo.receiver_may_return_promise(path, call, callee, accessor)):
+        return "the receiver's declared type makes it return a Promise, and only an awaited read may fold"
+    why = _package_promise_why(repo, path, call, callee, accessor)
+    return f"{why}, and only an awaited read may fold" if why is not None else None
+
+
+def _builtin_hazard_possible(repo_dir: str, paths: list[str]) -> bool:
+    """Whether a plain ``boolVariation`` read in ``paths`` could be judged
+    unsafe at all: one is spelled, and its file names a LaunchDarkly package,
+    a package it depends on (directly or through a workspace package) is one,
+    or an installed package is in reach. Cheap, so a run with none of these
+    reads no more of the repository than before."""
+    top = _checkout_top(repo_dir)
+    for path in dict.fromkeys(paths):
+        if _EXTENSIONS.get(Path(path).suffix) is None:
+            continue
+        try:
+            source = mock_stubs._read_exact(path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _OPTIONAL_BUILTINS[0] not in source:
+            continue
+        if any(text in source for text in _LAUNCHDARKLY_TEXT):
+            return True
+        if any(_launchdarkly_server_package(p) for p in _dependencies_in_reach(top, path)):
+            return True
+        directory = Path(path).resolve().parent
+        while True:
+            if (directory / "node_modules").is_dir():
+                return True
+            if directory == top or directory.parent == directory or top not in directory.parents:
+                break
+            directory = directory.parent
+    return False
+
+
 def _local_receiver_kind(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> str | None:
     """The same, for a receiver parameter whose type ``T`` (``T | undefined``) is
     a class, interface or object type of its own file, or an interface or object
@@ -4580,7 +6932,7 @@ def _promise_evidence(repo: _Repo, path: str, call: Node, callee: Node, accessor
         return None
     if kind == "other" and repo.receiver_may_return_promise(path, call, callee, accessor):
         return "the receiver's declared type may return a Promise (a union, an overload or an alias)"
-    return _async_why(repo, path, callee, accessor)
+    return _async_why(repo, path, callee, accessor) or _package_promise_why(repo, path, call, callee, accessor)
 
 
 def _async_why(repo: _Repo, path: str, callee: Node, accessor: str) -> str | None:
@@ -4613,10 +6965,7 @@ def _async_why(repo: _Repo, path: str, callee: Node, accessor: str) -> str | Non
         if replaced is not None:
             # `flags[k] = async …`, `Object.assign(module.exports, impl)`:
             # a write that names no member may replace the export.
-            return (
-                f"{accessor} may be replaced on the module the read reaches by a write that names no member "
-                f"({replaced[0]}:{replaced[1]})"
-            )
+            return f"{accessor} may be replaced on the module the read reaches by {replaced[2]} ({replaced[0]}:{replaced[1]})"
         if bare:
             found = [a for a in (repo.binding_nonlocal_async.get(accessor), repo.shared_write_async.get(accessor)) if a]
             at = min(found) if found else None
@@ -5447,16 +7796,51 @@ def _named_signatures(annotation: Node | None, tree: Node) -> list[Node]:
 
 def _jsdoc_type(function: Node) -> str | None:
     """The type of the ``@return {T}`` of the doc comment in front of
-    ``function`` or of the declaration holding it (:func:`_jsdoc_return`)."""
+    ``function`` or of the declaration holding it (:func:`_jsdoc_return`),
+    or else the return type of a function type its ``@type`` gives
+    (``@type {(f: string) => string}``, ``@type {function(string): string}``)."""
     node: Node | None = function
     while node is not None:
         previous = node.prev_sibling
         if previous is not None and previous.type == "comment":
             tag = _JSDOC_RETURN.search(_text(previous))
-            return tag.group(1).strip() if tag is not None else None
+            return tag.group(1).strip() if tag is not None else _jsdoc_type_return(_text(previous))
         node = node.parent
         if node is None or node.type not in _DOC_HOLDERS:
             return None
+    return None
+
+
+def _jsdoc_type_return(comment: str) -> str | None:
+    """The return type of the function type in a doc comment's ``@type {…}``
+    (braces balanced): what follows its last top-level ``=>``, or the ``:``
+    after a ``function(…)``'s parameters. None when the tag is missing or is
+    not a function type."""
+    found = re.search(r"@type\s*\{", comment)
+    if found is None:
+        return None
+    depth, start = 1, found.end()
+    end = start
+    while end < len(comment) and depth:
+        depth += {"{": 1, "}": -1}.get(comment[end], 0)
+        end += 1
+    if depth:
+        return None
+    body = comment[start:end - 1].strip()
+    level, arrow, closing = 0, None, None
+    for index, char in enumerate(body):
+        if char in "([{<":
+            level += 1
+        elif char in ")]}>" and not (char == ">" and index and body[index - 1] == "="):
+            level -= 1
+            if char == ")" and level == 0 and closing is None:
+                closing = index
+        elif char == "=" and body[index + 1:index + 2] == ">" and level == 0:
+            arrow = index
+    if arrow is not None:
+        return body[arrow + 2:].strip() or None
+    if body.startswith("function") and closing is not None and body[closing + 1:].lstrip().startswith(":"):
+        return body[closing + 1:].lstrip()[1:].strip() or None
     return None
 
 
@@ -5548,10 +7932,17 @@ def _decide(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> 
     # `any`. Which declarations it can call: :func:`_async_why`; the one it
     # reaches directly is judged whatever its name there (an anonymous
     # default export, a renamed or default-exported binding).
-    async_why = _async_why(repo, path, callee, accessor)
+    async_why = _async_why(repo, path, callee, accessor) or _package_promise_why(repo, path, call, callee, accessor)
     function, composite = _returned(top)
     if function is not None:
         if _has_async_token(function):
+            if _logical_operand(top):
+                # `return read || other()`: a Promise is truthy, so the
+                # operator hands back the Promise, never `other()`; the
+                # literal would change what the function resolves to.
+                evidence = _promise_evidence(repo, path, call, callee, accessor)
+                if evidence is not None:
+                    return LEAVE, f"it is an operand of `&&`, `||` or `??` returned from an async function, and {evidence}"
             return LITERAL, ""
         annotated = declared_return_kind(function)
         if composite:
@@ -5565,6 +7956,11 @@ def _decide(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> 
         if annotated == "other":
             return LEAVE, "it is returned from a function whose return type is neither Promise nor boolean"
     kind = repo.receiver_kind(path, call, callee, accessor)
+    if kind is None and _package_receiver_kind(repo, path, call, callee, accessor) == "promise":
+        # The installed package's own declaration of the receiver's type: as
+        # certain as the repository's for a Promise, never taken as proof of
+        # a boolean (a package's types can be augmented).
+        kind = "promise"
     if kind == "promise":
         if function is not None:
             return PROMISE, ""
@@ -5624,10 +8020,14 @@ def plan(
     """Every un-awaited accessor read in ``paths`` that is, or may be, of ``flag_key``, with its decision.
 
     With ``optional_builtins``, also every optional-chained read of the SDK's own
-    ``boolVariation`` that the optional-chain rules fold."""
+    ``boolVariation`` that the optional-chain rules fold, and every plain
+    un-awaited one that a Promise-returning client may be making
+    (:func:`_builtin_read_hazard`): those are only ever LEFT."""
     if language not in ("ts", "tsx", "js"):
         return []
-    if not accessors and not (optional_builtins and _mentions_optional_builtin(paths)):
+    optional_mentioned = optional_builtins and _mentions_optional_builtin(paths)
+    plain_builtins = optional_builtins and _builtin_hazard_possible(repo_dir, paths)
+    if not accessors and not optional_mentioned and not plain_builtins:
         return []
     positions = rule_synthesis.positions_of(accessors)
     props = {n: p for n, p in positions.items() if isinstance(p, str)}
@@ -5639,7 +8039,10 @@ def plan(
     # planned at those sites only, under the same proof.
     builtin = frozenset(_OPTIONAL_BUILTINS if optional_builtins else ()) - names
     names |= builtin
-    repo = _Repo(repo_dir, names | frozenset(props) | frozenset(indexes), flag_key)
+    # Only plain SDK reads to judge: their checks read single files, never the
+    # repository's declarations.
+    scanned = bool(accessors) or optional_mentioned
+    repo = _Repo(repo_dir, names | frozenset(props) | frozenset(indexes), flag_key, scan=scanned)
     sites: list[Site] = []
     for path in dict.fromkeys(paths):
         if _EXTENSIONS.get(Path(path).suffix) is None:
@@ -5669,8 +8072,22 @@ def plan(
             optional = _is_optional(node, callee)
             if optional and not _optional_literal_comparison(node, callee):
                 continue
-            if name in builtin and not optional:
-                continue  # a plain SDK read is the seed rules', as it always was
+            if name in builtin and (not optional or not scanned):
+                # A plain SDK read is the seed rules', as it always was: it is
+                # only LEFT, when its client may return a Promise.
+                top, _cast = _unwrap(node)
+                if optional or not plain_builtins or (top.parent is not None and top.parent.type == "await_expression"):
+                    continue
+                literal, could_name_key = _first_argument(node)
+                if literal != flag_key and not could_name_key:
+                    continue
+                why = _builtin_read_hazard(repo, path, node, callee, name)
+                if why is not None:
+                    sites.append(
+                        Site(path, name, (callee.start_byte, callee.end_byte), (node.start_byte, node.end_byte),
+                             LEAVE, literal == flag_key, why, False, False)
+                    )
+                continue
             prop = props.get(name) if name not in names else None
             index = indexes.get(name) if name not in names and prop is None else None
             if prop is not None:
@@ -5777,7 +8194,9 @@ def _index_read_hazard(repo: "_Repo", path: str, call: Node, callee: Node, acces
     # `await` (those reads never reach here). No use of the un-awaited result
     # is enumerated. An accessor with no such declaration (lodash `get[1]`)
     # keeps the narrow rule below.
-    if repo.receiver_kind(path, call, callee, accessor) == "promise":
+    if repo.receiver_kind(path, call, callee, accessor) == "promise" or (
+        _package_receiver_kind(repo, path, call, callee, accessor) == "promise"
+    ):
         return "its result is a Promise (the receiver's declared type), and only an awaited read may fold"
     top, _cast = _unwrap(call)
     yielded = top.parent is not None and top.parent.type == "yield_expression"

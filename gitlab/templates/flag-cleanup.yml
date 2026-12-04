@@ -48,6 +48,9 @@ spec:
     side-effect-free-calls:
       default: ''
       description: The Action's `side-effect-free-calls` input; see README.md.
+    trusted-loggers:
+      default: ''
+      description: The Action's `trusted-loggers` input; see README.md.
     test-setters:
       default: ''
       description: The Action's `test-setters` input; see README.md.
@@ -101,6 +104,7 @@ featureflip-flag-cleanup:
     FEATUREFLIP_INLINE_WRAPPERS: $[[ inputs.inline-wrappers ]]
     FEATUREFLIP_SIDE_EFFECT_FREE_MODULES: $[[ inputs.side-effect-free-modules ]]
     FEATUREFLIP_SIDE_EFFECT_FREE_CALLS: $[[ inputs.side-effect-free-calls ]]
+    FEATUREFLIP_TRUSTED_LOGGERS: $[[ inputs.trusted-loggers ]]
     FEATUREFLIP_TEST_SETTERS: $[[ inputs.test-setters ]]
     FEATUREFLIP_KEY_ALIASES: $[[ inputs.key-aliases ]]
     FEATUREFLIP_FLAG_MAPS: $[[ inputs.flag-maps ]]

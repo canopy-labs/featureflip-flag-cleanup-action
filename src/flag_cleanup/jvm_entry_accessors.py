@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -622,6 +623,9 @@ class _Proof:
     closures: dict[str, tuple[frozenset[str], bool]] = field(default_factory=dict)
     #: String-key mode: judge test-only declarations too (the calling file is test code).
     tests: bool = False
+    #: The enum holding the entry, by simple name, and its package (entry mode only).
+    owner: str = ""
+    module: str = ""
 
 
 def _key_names(spellings: frozenset[str]) -> frozenset[str]:
@@ -663,6 +667,13 @@ def _discarded_argument(node: Node, callable_: "_Callable", repo_dir: str | None
     stack = [node]
     while stack:
         inner = stack.pop()
+        if (
+            inner.type == "interpolation"
+            and repo_dir is not None
+            and len(inner.named_children) == 1
+            and _log_read_hole(inner.named_children[0], callable_, repo_dir)
+        ):
+            continue  # an SDK's read of the same key: it changes nothing a read then sees
         if inner.type in ("lambda_literal", "anonymous_function", "call_expression", "assignment"):
             return False  # (a template that runs code of its own may change state)
         stack.extend(inner.named_children)
@@ -1037,10 +1048,23 @@ def _judge(
         return False
     if _default_mentions(callable_, parameter):
         return False
+    if _defaults_refusal(callable_, proof.repo_dir) is not None:
+        return False  # a default the call leaves out runs code, whatever it does with the entry
     if callable_.body is None:
         return not callable_.sam
     if callable_.language == "kt" and _interpolates(callable_.body, parameter):
         return False
+    texts = {f"{parameter}.{k}" for k in proof.keys} | {f"{parameter}.{k}()" for k in proof.keys}
+    with _same_key(callable_, frozenset(texts), proof, parameter):
+        return _judge_body(proof, scan, callable_, parameter, depth, stack)
+
+
+def _judge_body(
+    proof: _Proof, scan: _Scan, callable_: _Callable, parameter: str, depth: int, stack: tuple[tuple[str, int], ...]
+) -> bool:
+    selected = _selector(proof, callable_, parameter, depth, stack) if callable_.language == "kt" else None
+    if selected is not None:
+        return selected
     if _body_refusal(callable_, proof.repo_dir, returns_read=True, depth=depth) is not None:
         return False  # a statement beside the read may change what it returns
     verdicts: list[str] = []
@@ -1049,6 +1073,9 @@ def _judge(
         node = walk.pop()
         walk.extend(node.named_children)
         if node.type != "identifier" or (_plain(node) if callable_.language == "kt" else _text(node)) != parameter:
+            continue
+        if callable_.language == "kt" and _in_discarded_template(node, callable_, proof.repo_dir):
+            verdicts.append(_DISCARDED)  # inside a log line's template: its value is never read
             continue
         verdict = _use(proof, scan, callable_, node, depth, stack + (callable_.where,))
         if verdict == _REFUSE:
@@ -2418,7 +2445,10 @@ def _key_use(
             return None, place
         if _typed_sdk_read(call, callable_, proof.repo_dir, name, position, extensions=False):
             return _finding(callable_, f"hands the key to `{name}`, whose SDK runs a provider or hook your repository implements, which may answer something else"), ""
-        others = [a for i, a in enumerate(_arguments(call, language)) if i != position]
+        others = [
+            a for i, a in enumerate(_arguments(call, language))
+            if i != position and not _entry_default(a, i, call, callable_, proof.repo_dir)
+        ]
         if not all(_inert_sibling(a, callable_) for a in others):
             return _finding(callable_, f"hands the key to `{name}` beside a string, or an argument that may be one, which may test the key rather than read it"), ""
         return None, place
@@ -2427,7 +2457,10 @@ def _key_use(
         # the repository can be: none of the repository's `name` declarations runs.
         if loose:
             return None, place
-        others = [a for i, a in enumerate(_arguments(call, language)) if i != position]
+        others = [
+            a for i, a in enumerate(_arguments(call, language))
+            if i != position and not _entry_default(a, i, call, callable_, proof.repo_dir)
+        ]
         if not all(_inert_sibling(a, callable_) for a in others):
             return _finding(callable_, f"hands the key to `{name}` beside a string, or an argument that may be one, which may test the key rather than read it"), ""
         return None, place
@@ -2547,6 +2580,8 @@ def _supertype_sections(text: str) -> list[str]:
     never in one."""
     sections: list[str] = []
     for match in _TYPE_KEYWORD.finditer(text):
+        if text[:match.start()].rstrip().endswith("::"):
+            continue  # `Foo::class`: a class literal, never a header
         if match.group(0).startswith("new"):
             end = match.end()
             depth = 1
@@ -2774,18 +2809,26 @@ def _library_read(call: Node, callable_: _Callable, repo_dir: str, name: str, po
     (:data:`flag_cleanup.sdk_signatures.JVM_LIBRARY`) with the key at its key position, on
     a receiver whose type :func:`_library_type` proves, a type no class of the repository
     extends, implements or delegates."""
+    signature = _library_signature(call, callable_, repo_dir, name)
+    return signature is not None and signature.returns == "boolean" and signature.key == position
+
+
+def _library_signature(call: Node, callable_: _Callable, repo_dir: str, name: str):
+    """The documented library method (:data:`flag_cleanup.sdk_signatures.JVM_LIBRARY`) a Kotlin
+    call runs, on a receiver whose type :func:`_library_type` proves and no class of the
+    repository extends, implements or delegates, or None."""
     from flag_cleanup import sdk_signatures
 
     receiver = _receiver_node(call, callable_.language)
     if receiver is None:
-        return False
+        return None
     owner = _library_type(receiver, callable_, repo_dir)
     if owner is None:
-        return False
+        return None
     signature = sdk_signatures.jvm_library(owner, name, _argument_count(call, callable_.language))
-    if signature is None or signature.returns != "boolean" or signature.key != position:
-        return False
-    return not _repository_implements(repo_dir, owner.rsplit(".", 1)[-1])
+    if signature is None or _repository_implements(repo_dir, owner.rsplit(".", 1)[-1]):
+        return None
+    return signature
 
 
 def _stdlib_map(target: Node, callable_: _Callable, repo_dir: str) -> bool:
@@ -2850,10 +2893,12 @@ _JVM_LOGGER_FACTORIES = {
     ("io.github.oshai.kotlinlogging.KotlinLogging", "logger"): ("io.github.oshai.kotlinlogging.KLogger", _JVM_LOG_LEVELS),
 }
 _JVM_PURE_DEPTH = 4
-#: Types whose `toString` is the library's: a value of one is inert as a log argument.
+#: Types whose `toString` is the library's: a value of one is inert as a log argument. FINAL
+#: types only: an interface (`CharSequence`) may be implemented by a class whose `toString`
+#: runs code.
 _JVM_PLAIN_TYPES = frozenset(
     {"String", "Boolean", "Int", "Long", "Short", "Byte", "Char", "Double", "Float", "boolean", "int", "long",
-     "short", "byte", "char", "double", "float", "Integer", "Character", "CharSequence"}
+     "short", "byte", "char", "double", "float", "Integer", "Character"}
 )
 
 
@@ -2939,33 +2984,37 @@ def _repository_implements(repo_dir: str, simple: str) -> bool:
 def _jvm_sink(call: Node, callable_: _Callable, repo_dir: str, inert: frozenset[str]) -> bool:
     """Whether ``call`` is a known logging or printing call every argument of which is inert
     (:func:`_inert_value`): a static logger (Android's ``Log``, Timber, ``System.out``/``err``,
-    Kotlin's ``println``), or a method of a ``val``/``final`` logger field a known factory
+    Kotlin's ``println``), a method of a ``val``/``final`` logger field a known factory
     makes (``LoggerFactory.getLogger``, ``KotlinLogging.logger``, ``LogManager.getLogger``,
-    ``Logger.getLogger``). No class of the repository may implement the logger's type, and
+    ``Logger.getLogger``), or the Xposed framework's ``log`` in a module class
+    (:func:`_libxposed_log`). No class of the repository may implement the logger's type, and
     a trailing lambda is never inert."""
     language = callable_.language
     if language == "kt" and any(c.type == "annotated_lambda" for c in call.named_children):
         return False
-    if not all(_inert_value(a, callable_, inert) for a in _arguments(call, language)):
+    if not all(_inert_value(a, callable_, inert, repo_dir) for a in _arguments(call, language)):
         return False
     name = _call_name(call, language)
     receiver = _receiver_node(call, language)
     root = _file_root(call)
     if receiver is None:
         if language == "kt" and name in ("println", "print"):
-            declared = _scan(repo_dir, frozenset({name}), None, tolerant=True)
-            return not declared.unparsed and not any(c.named(name) for c in declared.callables)
+            return _library_name_ok(name, call, callable_, repo_dir)
+        if language == "kt" and name == "log":
+            return _libxposed_log(call, callable_, repo_dir)
         return False
     receiver = _parenthesised(receiver)
     spelled = re.sub(r"\s+", "", _text(receiver))
     if spelled in ("System.out", "System.err") and name in ("println", "print", "printf", "format"):
-        return not _declared_type(repo_dir, "System")
+        return _library_name(language, "System", call, callable_, repo_dir)
     if receiver.type != "identifier":
         return False
     simple = _plain(receiver)
     for qualified, methods in _JVM_STATIC_LOGS.items():
         if qualified.rsplit(".", 1)[-1] == simple and name in methods:
-            if _binding(simple, call, callable_, repo_dir) is None and _imported_as(root, language, simple, qualified, repo_dir):
+            # "No binding found" is no proof nothing hides the logger: the name must have no
+            # repository declaration of any kind, in a scope whose receivers are all known.
+            if _library_name(language, simple, call, callable_, repo_dir) and _imported_as(root, language, simple, qualified, repo_dir):
                 return True
     found = _binding(simple, call, callable_, repo_dir)
     holder = found.declaration if found is not None else None
@@ -2992,43 +3041,218 @@ def _jvm_sink(call: Node, callable_: _Callable, repo_dir: str, inert: frozenset[
     return False
 
 
+def _library_name(language: str, name: str, site: Node, callable_: _Callable, repo_dir: str) -> bool:
+    if language == "kt":
+        return _library_name_ok(name, site, callable_, repo_dir)
+    return _java_library_name_ok(name, site, callable_, repo_dir)
+
+
 def _parameter_types(callable_: _Callable) -> dict[str, str]:
     return {name: kind for name, kind in callable_.parameters if name}
 
 
-def _inert_value(node: Node, callable_: _Callable, inert: frozenset[str]) -> bool:
+def _inert_value(node: Node, callable_: _Callable, inert: frozenset[str], repo_dir: str | None = None) -> bool:
     """A value that runs no code when read or printed: a literal; a parameter of a plain type
     (``String``, a primitive: its ``toString`` is the library's) or a local of the body this
     accepted (``inert``); a string template or a concatenation of those. No call, lambda,
-    property or field read (a getter may run), ``this``."""
+    property or field read (a getter may run), ``this``.
+
+    Kotlin, with ``repo_dir``, also: a ``const val`` in scope (a constant has no getter);
+    a level constant of Android's ``Log``; the class name of ``this``
+    (:func:`_inert_class_name`); and ``if (c) a else b`` over inert parts, its condition
+    one :func:`_inert_condition` accepts."""
     node = _parenthesised(node)
     if node.type in _PLAIN_LITERALS or node.type == "number_literal" or (
         node.type == "identifier" and _plain(node) in ("true", "false", "null")
     ):
         return True
     if node.type in _STRING_LITERALS:
-        return all(_inert_name(n, callable_, inert) for n in _string_holes(node))
+        accepted = (lambda hole: _log_read_hole(hole, callable_, repo_dir)) if repo_dir is not None and callable_.language == "kt" else None
+        return all(_inert_name(n, callable_, inert, repo_dir) for n in _string_holes(node, accepted))
     if node.type == "identifier":
-        return _inert_name(_plain(node), callable_, inert)
+        if _inert_name(_plain(node), callable_, inert, repo_dir):
+            return True
+        return repo_dir is not None and callable_.language == "kt" and _kotlin_constant(node, callable_, repo_dir)
     if node.type == "binary_expression" and _operator(node) == "+" and len(node.named_children) == 2:
-        return all(_inert_value(c, callable_, inert) for c in node.named_children)
+        return all(_inert_value(c, callable_, inert, repo_dir) for c in node.named_children)
+    if repo_dir is None or callable_.language != "kt":
+        return False
+    if node.type == "navigation_expression":
+        return _log_level(node, callable_, repo_dir) or _inert_class_name(node, callable_, repo_dir)
+    if node.type == "if_expression":
+        parts = node.named_children
+        if len(parts) != 3 or "else" not in {c.type for c in node.children}:
+            return False
+        branches = [_single_expression(b) for b in parts[1:]]
+        return _inert_condition(parts[0], callable_, inert, repo_dir) and all(
+            b is not None and _inert_value(b, callable_, inert, repo_dir) for b in branches
+        )
     return False
 
 
-def _inert_name(name: str, callable_: _Callable, inert: frozenset[str]) -> bool:
+def _generated_build_config(node: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """Whether ``BuildConfig`` here can only be a generated class (:func:`_library_name_ok`)."""
+    return _library_name_ok("BuildConfig", node, callable_, repo_dir)
+
+
+def _single_expression(branch: Node) -> Node | None:
+    """The one expression a Kotlin ``if`` branch is (``a`` or ``{ a }``), or None."""
+    if branch.type == "control_structure_body" and len(branch.named_children) == 1:
+        branch = branch.named_children[0]
+    if branch.type != "block":
+        return branch
+    parts = [c for c in branch.named_children if c.type not in _JVM_COMMENTS]
+    if len(parts) == 1 and parts[0].type == "statements":
+        parts = [c for c in parts[0].named_children if c.type not in _JVM_COMMENTS]
+    return parts[0] if len(parts) == 1 else None
+
+
+def _kotlin_constant(node: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """Whether a Kotlin name resolves to a ``const val``: a compile-time constant, inlined
+    where it is read, which no getter can stand behind. Every repository declaration the
+    name may resolve to at that site must be one (:func:`_name_refusal`), and so must the
+    one it resolves to lexically."""
+    name = _plain(node)
+    _functions, why = _name_refusal(name, node, callable_, repo_dir, allow="const")
+    if why is not None:
+        return False
+    found = _kotlin_binding(name, node, repo_dir)
+    declaration = found.declaration if found is not None else None
+    if declaration is None or declaration.type != "property_declaration":
+        return False
+    modifiers = next((c for c in declaration.named_children if c.type == "modifiers"), None)
+    return modifiers is not None and "const" in _text(modifiers).split() and "val" in {c.type for c in declaration.children}
+
+
+#: Android's ``Log`` priority constants (``public static final int``).
+_ANDROID_LOG_LEVELS = frozenset({"VERBOSE", "DEBUG", "INFO", "WARN", "ERROR", "ASSERT"})
+
+
+def _log_level(node: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """``Log.INFO`` and its siblings, ``Log`` being Android's (imported, no repository type
+    of the name, no value of the name in scope)."""
+    parts = node.named_children
+    if len(parts) != 2 or parts[0].type != "identifier" or parts[1].type != "identifier":
+        return False
+    if _plain(parts[0]) != "Log" or _plain(parts[1]) not in _ANDROID_LOG_LEVELS:
+        return False
+    if "".join(c.type for c in node.children if not c.is_named) != ".":
+        return False
+    return _library_name_ok("Log", node, callable_, repo_dir) and _imported_as(_file_root(node), "kt", "Log", "android.util.Log", repo_dir)
+
+
+#: The class name of ``this``, read through the standard library's reflection: ``KClass``
+#: and ``Class`` are final library types whose ``simpleName`` runs no repository code.
+_CLASS_NAMES = frozenset(
+    {"this::class.simpleName", "this::class.qualifiedName", "this::class.java.simpleName", "this::class.java.name",
+     "javaClass.simpleName", "javaClass.name", "this.javaClass.simpleName", "this.javaClass.name"}
+)
+
+
+def _inert_class_name(node: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """``this::class.simpleName``, ``javaClass.simpleName`` and the like. ``java`` and
+    ``javaClass`` are the standard library's extension properties, so each spelled must be
+    a library name (:func:`_library_name_ok`); ``simpleName`` and ``name`` are members of
+    the library's final ``KClass``/``Class``, which always win."""
+    spelled = "".join(_text(node).split())
+    if spelled not in _CLASS_NAMES:
+        return False
+    for name in ("java", "javaClass"):
+        if name in re.split(r"[.:]+", spelled) and not _library_name_ok(name, node, callable_, repo_dir):
+            return False
+    return True
+
+
+def _inert_condition(node: Node, callable_: _Callable, inert: frozenset[str], repo_dir: str) -> bool:
+    """A Kotlin condition that runs no code: a boolean literal; a ``Boolean`` parameter or an
+    inert local; ``!``, ``&&`` and ``||`` of those; ``x == null`` / ``x != null`` of a
+    parameter or local (a reference test, never ``equals``); or a constant of Android's
+    generated ``BuildConfig`` (a ``static final`` field) when the repository declares no type
+    of that name."""
+    node = _parenthesised(node)
+    while node.type == "parenthesized_expression" and len(node.named_children) == 1:
+        node = node.named_children[0]
+    if node.type == "identifier":
+        name = _plain(node)
+        if name in ("true", "false"):
+            return True
+        kind = _parameter_types(callable_).get(name)
+        return name in inert or (kind is not None and kind.rstrip("?") in ("Boolean", "boolean") and not _repository_type(repo_dir, kind.rstrip("?")))
+    if node.type in ("unary_expression", "prefix_expression") and _operator(node) == "!" and len(node.named_children) == 1:
+        return _inert_condition(node.named_children[0], callable_, inert, repo_dir)
+    if node.type in ("binary_expression", "conjunction_expression", "disjunction_expression") and len(node.named_children) == 2:
+        operator = _operator(node)
+        left, right = node.named_children
+        if operator in ("&&", "||"):
+            return _inert_condition(left, callable_, inert, repo_dir) and _inert_condition(right, callable_, inert, repo_dir)
+        if operator in ("==", "!="):
+            if _plain(right) == "null" and right.type == "identifier":
+                value = left
+            elif _plain(left) == "null" and left.type == "identifier":
+                value = right
+            else:
+                return False
+            if value.type != "identifier":
+                return False
+            name = _plain(value)
+            return name in inert or name in _parameter_types(callable_) or name in _locals_of(callable_)
+        return False
+    if node.type == "navigation_expression":
+        parts = node.named_children
+        return (
+            len(parts) == 2
+            and parts[0].type == "identifier"
+            and _plain(parts[0]) == "BuildConfig"
+            and parts[1].type == "identifier"
+            and re.fullmatch(r"[A-Z][A-Z0-9_]*", _plain(parts[1])) is not None
+            and "".join(c.type for c in node.children if not c.is_named) == "."
+            and _generated_build_config(node, callable_, repo_dir)
+        )
+    return False
+
+
+def _inert_name(name: str, callable_: _Callable, inert: frozenset[str], repo_dir: str | None = None) -> bool:
+    """A local this accepted, or a parameter of a plain library type (``String``, a
+    primitive) that the repository does not also declare (a repository ``String`` of the
+    caller's package would be what the parameter is)."""
     if name in inert:
         return True
     kind = _parameter_types(callable_).get(name)
-    return kind is not None and kind.rstrip("?") in _JVM_PLAIN_TYPES
+    return kind is not None and kind.rstrip("?") in _JVM_PLAIN_TYPES and repo_dir is not None and not _repository_type(repo_dir, kind.rstrip("?"))
 
 
-def _string_holes(node: Node) -> list[str]:
+def _repository_type(repo_dir: str, name: str) -> bool:
+    """Whether the repository may declare a type (class, object, interface, typealias, Java
+    type, nested or not) of this simple name. Memoised per transform."""
+    memo = source_index.transform_memo("jvm_entry_accessors.repository_type")
+    key = (source_index.checkout_root(repo_dir), name)
+    if memo is not None and key in memo:
+        return memo[key]
+    from flag_cleanup import cross_file_java, cross_file_kotlin
+
+    kotlin = cross_file_kotlin._kotlin_index(repo_dir)
+    java = cross_file_java._type_index(repo_dir)
+    found = (
+        _declared_type(repo_dir, name)
+        or name in kotlin.aliases
+        or kotlin.may_declare_type(name)
+        or java.spelled_where_unparsed(name)
+    )
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _string_holes(node: Node, accepted=None) -> list[str]:
     """The names a Kotlin string template reads (``$x``, ``${x}``); ``["<code>"]`` for a hole
-    that is not a bare name (``${f()}``, ``${a.b}``), which no caller accepts."""
+    that is not a bare name (``${f()}``, ``${a.b}``), which no caller accepts. A hole whose
+    one expression ``accepted`` returns true for is left out."""
     holes: list[str] = []
     for child in node.named_children:
         if child.type == "interpolation":
             inner = [c for c in child.named_children]
+            if accepted is not None and len(inner) == 1 and accepted(inner[0]):
+                continue
             holes.append(_plain(inner[0]) if len(inner) == 1 and inner[0].type == "identifier" else "<code>")
     text = "".join(_text(c) for c in node.named_children if c.type == "string_content")
     holes.extend(re.findall(r"(?<!\\)\$([A-Za-z_]\w*)", text))
@@ -3064,7 +3288,9 @@ def _body_refusal(callable_: _Callable, repo_dir: str, *, returns_read: bool = T
     - a local ``val`` (Kotlin) or a local variable (Java) bound to an inert value, which
       later statements may read; or, once, bound to the read the final ``return`` hands back;
     - a call, as a statement, that can only run the repository's own pure functions
-      (:func:`_pure_call`).
+      (:func:`_pure_call`), or a private function-typed property proven a sink
+      (:func:`_function_property_refusal`);
+    - a Kotlin ``if`` whose condition runs no code and whose branches hold only these.
 
     Any other statement (an assignment, an ``if``, a loop, a ``try``, a call bound or
     tested), a second ``return`` anywhere, or a lambda refuses."""
@@ -3075,8 +3301,13 @@ def _body_refusal(callable_: _Callable, repo_dir: str, *, returns_read: bool = T
     if not statements:
         if not returns_read and callable_.body is not None:
             expression = [c for c in callable_.body.named_children if c.type not in _JVM_COMMENTS]
-            if expression and not _inert_value(expression[0], callable_, frozenset()) and not _pure_expression_call(expression[0], callable_, repo_dir, depth, stack):
-                return "returns a value this cannot prove inert"
+            if expression and not _inert_value(expression[0], callable_, frozenset(), repo_dir):
+                value = _parenthesised(expression[0])
+                if value.type not in ("call_expression", "method_invocation"):
+                    return "returns a value this cannot prove inert"
+                why = _pure_call(value, callable_, repo_dir, depth, stack, frozenset())
+                if why is not None:
+                    return f"returns `{_text(value)[:60]}`, which {why}"
         return None  # an expression body: the read itself (judged by the key proof)
     final = statements[-1]
     is_return = final.type in ("return_expression", "return_statement")
@@ -3094,7 +3325,7 @@ def _body_refusal(callable_: _Callable, repo_dir: str, *, returns_read: bool = T
             value = next((c for c in statement.named_children if c.type not in ("variable_declaration", "modifiers")), None)
             if ident is None or value is None or "val" not in {c.type for c in statement.children} or "by" in {c.type for c in statement.children}:
                 return "declares a local this cannot read"
-            if _inert_value(value, callable_, frozenset(inert)):
+            if _inert_value(value, callable_, frozenset(inert), repo_dir):
                 inert.add(_plain(ident))
                 continue
             if _sdk_chain(value, callable_, repo_dir)[0] is not None:
@@ -3108,30 +3339,22 @@ def _body_refusal(callable_: _Callable, repo_dir: str, *, returns_read: bool = T
             for declarator in declarators:
                 ident = declarator.child_by_field_name("name")
                 value = declarator.child_by_field_name("value")
-                if ident is not None and value is not None and _inert_value(value, callable_, frozenset(inert)):
+                if ident is not None and value is not None and _inert_value(value, callable_, frozenset(inert), repo_dir):
                     inert.add(_text(ident))
                     continue
                 if ident is not None and value is not None and _sdk_chain(value, callable_, repo_dir)[0] is not None:
                     continue  # the SDK's own singleton client (`OpenFeatureAPI.getInstance().getClient()`)
                 return f"binds `{_text(ident) if ident is not None else '?'}` to a value that may run code"
             continue
-        call = statement
-        if language == "java":
-            call = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else statement
-        if call.type in ("call_expression", "method_invocation"):
-            if _jvm_sink(call, callable_, repo_dir, frozenset(inert | read_vals)):
-                continue
-            why = _pure_call(call, callable_, repo_dir, depth, stack, frozenset(inert | read_vals))
-            if why is None:
-                continue
-            return f"runs `{_text(call)[:60]}` beside the read, which {why}"
-        return f"runs a statement beside the read that may change what it returns (`{_text(statement).splitlines()[0][:60]}`)"
+        why = _side_statement_refusal(statement, callable_, repo_dir, frozenset(inert | read_vals), depth, stack)
+        if why is not None:
+            return why
     for node in _walk_nodes(callable_.body):
         if node.type in ("return_expression", "return_statement") and node.id != final.id:
             return "returns from more than one place"
         if node.type in ("lambda_literal", "anonymous_function", "object_literal", "lambda_expression"):
             return "holds a lambda or an object"
-    if not returns_read and returned is not None and not _inert_value(returned, callable_, frozenset(inert)):
+    if not returns_read and returned is not None and not _inert_value(returned, callable_, frozenset(inert), repo_dir):
         return "returns a value this cannot prove inert"
     return None
 
@@ -3150,24 +3373,57 @@ def _pure_call(call: Node, callable_: _Callable, repo_dir: str, depth: int, stac
     """Why a call is not one that can only run the repository's own pure functions, or None.
 
     Repository-only: unqualified or on ``this``, declared (under every declaration of the
-    name in the repository) in the caller's own class, or at the top level of its package;
+    name in the repository) in the caller's own class, or at the top level of its package
+    or of the package an explicit import of the name names (:func:`_repository_import`);
     the caller's class has no supertype the repository does not declare, and the file
-    imports nothing of that name and nothing with ``*``. Pure: every such declaration's
+    imports nothing else of that name and nothing with ``*``. A call on a repository
+    ``object`` is judged by :func:`_object_call_refusal`. Pure: every such declaration's
     body passes :func:`_body_refusal` as a helper, to a depth of four; its arguments inert."""
     language = callable_.language
     name = _call_name(call, language)
     receiver = _receiver_node(call, language)
     if not name:
         return "calls something this cannot name"
+    if language == "kt" and receiver is not None and receiver.type == "identifier":
+        return _object_call_refusal(call, receiver, callable_, repo_dir, depth, stack, inert)
     if receiver is not None and _parenthesised(receiver).type not in ("this_expression", "this"):
         return f"calls `{name}` on `{_text(receiver)}`, which is no known logging call"
     if language == "kt" and any(c.type == "annotated_lambda" for c in call.named_children):
         return f"hands `{name}` a lambda"
-    if not all(_inert_value(a, callable_, inert) for a in _arguments(call, language)):
+    if not all(_inert_value(a, callable_, inert, repo_dir) for a in _arguments(call, language)):
         return f"hands `{name}` an argument that may run code"
     if depth >= _JVM_PURE_DEPTH:
         return f"calls `{name}` through more functions than this follows"
+    if language == "kt":
+        # Every repository declaration the name may resolve to here, of any kind, is a
+        # candidate unless a closed argument excludes it (:func:`_name_refusal`); every
+        # candidate must be a function, and every one is judged.
+        functions, why = _name_refusal(name, call, callable_, repo_dir)
+        if why is not None:
+            return f"calls `{name}`, which {why.removeprefix(f'names `{name}`, which ')}" if why.startswith(f"names `{name}`, which ") else why
+        if not functions:
+            return f"calls `{name}`, which is no known logging call and no function of the repository the call can see"
+        declared = _scan(repo_dir, frozenset({name}), None, tolerant=True)
+        if declared.unparsed:
+            return f"calls `{name}`, which a file that does not parse may declare"
+        by_where = {c.where: c for c in declared.callables if c.named(name)}
+        for decl in functions:
+            callee = by_where.get((decl.path, decl.at))
+            if callee is None:
+                return f"calls `{name}`, whose declaration at {os.path.relpath(decl.path)} this cannot read"
+            if callee.where in stack:
+                return f"calls `{name}`, which calls itself"
+            if callee.body is None:
+                return f"calls `{name}`, whose body cannot be read"
+            why = _target_refusal(callee, repo_dir, callable_)
+            if why is not None:
+                return f"calls `{name}`, which {why}"
+            why = _body_refusal(callee, repo_dir, returns_read=False, depth=depth + 1, stack=stack + (callee.where,))
+            if why is not None:
+                return f"calls `{name}`, which {why}"
+        return None
     root = _file_root(call)
+    imported = None
     if _imports_name_or_star(root, language, name):
         return f"calls `{name}`, which an import of the file may name"
     if callable_.enclosing and not _repository_supertypes_only(callable_, repo_dir):
@@ -3185,7 +3441,7 @@ def _pure_call(call: Node, callable_: _Callable, repo_dir: str, depth: int, stac
         callees = owned if all(_is_private(c) for c in owned) else owned + [c for c in callees if c.enclosing and c not in owned]
     for callee in callees:
         own = callee.enclosing == callable_.enclosing and callee.where[0] == callable_.where[0]
-        package = callee.top_level and callee.package == callable_.package
+        package = callee.top_level and callee.package in (callable_.package, imported)
         if callee.enclosing and not own:
             # Another class's member of that name (an override, a same-named method) may be
             # what runs: it must be pure too.
@@ -3196,6 +3452,9 @@ def _pure_call(call: Node, callable_: _Callable, repo_dir: str, depth: int, stac
             return f"calls `{name}`, which calls itself"
         if callee.body is None:
             return f"calls `{name}`, whose body cannot be read"
+        why = _target_refusal(callee, repo_dir, callable_)
+        if why is not None:
+            return f"calls `{name}`, which {why}"
         why = _body_refusal(callee, repo_dir, returns_read=False, depth=depth + 1, stack=stack + (callee.where,))
         if why is not None:
             return f"calls `{name}`, which {why}"
@@ -3249,10 +3508,1507 @@ def _repository_supertypes_only(callable_: _Callable, repo_dir: str) -> bool:
 
 
 def _allowed_statement_call(call: Node, callable_: _Callable, repo_dir: str) -> bool:
-    """A call whose value nothing reads that the body rule accepts: a known logging call or a
-    repository-only pure call, reading only literals, plain parameters and locals."""
+    """A call whose value nothing reads that the body rule accepts: a known logging call, a
+    private function-typed property proven a sink, or a repository-only pure call, reading
+    only literals, plain parameters and locals."""
+    return _statement_call_why(call, callable_, repo_dir) is None
+
+
+def _statement_call_why(call: Node, callable_: _Callable, repo_dir: str) -> str | None:
+    """Why :func:`_allowed_statement_call` does not accept ``call``, or None."""
     inert = frozenset(_locals_of(callable_))
-    return _jvm_sink(call, callable_, repo_dir, inert) or _pure_call(call, callable_, repo_dir, 0, (), inert) is None
+    if _jvm_sink(call, callable_, repo_dir, inert):
+        return None
+    if callable_.language == "kt" and _invoked_property(call) is not None:
+        return _function_property_refusal(call, callable_, repo_dir, inert, 0, ())
+    return _pure_call(call, callable_, repo_dir, 0, (), inert)
+
+
+def _interpolation_why(body: Node, parameter: str, callable_: _Callable, repo_dir: str) -> str:
+    """For a refusal of a Kotlin template holding the key: when the template is a whole
+    argument of a statement call this could not prove harmless, ``" handed to `f`, which
+    <why>"``; else ``""``."""
+    pattern = re.compile(rf"\${re.escape(parameter)}\b")
+    for node in _walk_nodes(body):
+        if node.type not in ("string_literal", "multiline_string_literal") or not pattern.search(_text(node)):
+            continue
+        argument = node.parent
+        arguments = argument.parent if argument is not None and argument.type == "value_argument" else None
+        call = arguments.parent if arguments is not None and arguments.type == "value_arguments" else None
+        if call is None or call.type != "call_expression" or _result(call, callable_) != "discarded":
+            return ""
+        why = _statement_call_why(call, callable_, repo_dir)
+        return f" handed to `{_call_name(call, 'kt') or _text(call)[:30]}`, which {why}" if why else ""
+    return ""
+
+
+# --- what a followed Kotlin name can resolve to -------------------------------------------
+
+
+def _annotated(node: Node) -> bool:
+    """Whether a Kotlin declaration carries an annotation (``@JvmName``, ``@JvmStatic``, …),
+    which may rename it for Java callers or change how it is called."""
+    modifiers = next((c for c in node.named_children if c.type == "modifiers"), None)
+    return modifiers is not None and any(c.type == "annotation" for c in modifiers.named_children)
+
+
+def _open_file(node: Node) -> bool:
+    """Whether a file on a followed chain is one this does not read: any spelling of
+    ``context(`` (context receivers, which this grammar does not parse; a comment or string
+    spelling it over-refuses), any parse error, a star import or an import alias (either
+    may bring in a declaration of any name). Memoised by text."""
+    from flag_cleanup import cross_file_kotlin
+
+    root = _file_root(node)
+    text = _text(root)
+    memo = source_index.transform_memo("jvm_entry_accessors.open_file")
+    key = hash(text)
+    if memo is not None and key in memo:
+        return memo[key]
+    found = (
+        re.search(r"\bcontext\s*\(", text) is not None
+        or any(n.type == "ERROR" for n in _walk_nodes(root))
+        or any(imp.star or imp.local != imp.target.rsplit(".", 1)[-1] for imp in cross_file_kotlin._imports(root))
+    )
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _defaults_refusal(callee: _Callable, repo_dir: str) -> str | None:
+    """Why a Kotlin callee's default arguments may run code when a call leaves them out."""
+    if callee.language != "kt":
+        return None
+    parameters = next((c for c in callee.node.named_children if c.type == "function_value_parameters"), None)
+    children = list(parameters.children) if parameters is not None else []
+    for index, child in enumerate(children):
+        if child.type == "=" and index + 1 < len(children):
+            value = children[index + 1]
+            if not _inert_value(value, callee, frozenset(), repo_dir):
+                return f"has a default argument that may run code (`{_text(value)[:40]}`)"
+    return None
+
+
+#: Initialisers that run no code of the repository: an empty standard collection.
+_EMPTY_FACTORIES = frozenset(
+    {"mutableMapOf", "hashMapOf", "linkedMapOf", "mutableListOf", "arrayListOf", "mutableSetOf", "hashSetOf",
+     "linkedSetOf", "emptyMap", "emptyList", "emptySet", "mapOf", "listOf", "setOf"}
+)
+
+
+def _inert_initializer(value: Node) -> bool:
+    value = _parenthesised(value)
+    if _plain_literal(value) or value.type == "number_literal" or value.type == "lambda_literal":
+        return True
+    if value.type in _STRING_LITERALS:
+        return not any(c.type == "interpolation" for c in value.named_children) and "$" not in _text(value)
+    if value.type == "call_expression" and value.named_children and value.named_children[0].type == "identifier":
+        arguments = next((c for c in value.named_children if c.type == "value_arguments"), None)
+        return (
+            _plain(value.named_children[0]) in _EMPTY_FACTORIES
+            and (arguments is None or not arguments.named_children)
+            and not any(c.type == "annotated_lambda" for c in value.named_children)
+        )
+    return False
+
+
+def _static_init_refusal(owner: Node) -> str | None:
+    """Why first touching a Kotlin ``object`` (its body) or a file's facade (its top level) may
+    run code: an ``init`` block, a companion, a delegated property, an initialiser that is not
+    a literal, a lambda or an empty standard collection, or a file annotation."""
+    if owner.type == "source_file":
+        members = list(owner.named_children)
+        if any(c.type == "file_annotation" for c in members):
+            return "is in a file with a file annotation"
+    else:
+        body = next((c for c in owner.named_children if c.type == "class_body"), None)
+        members = list(body.named_children) if body is not None else []
+    for member in members:
+        if member.type in ("anonymous_initializer", "companion_object"):
+            return "runs an initialiser when first used"
+        if member.type != "property_declaration":
+            continue
+        if any(c.type == "property_delegate" for c in member.named_children):
+            return "holds a delegated property, which runs code when first used"
+        value = next((c for c in member.named_children if c.type not in ("variable_declaration", "modifiers", "getter", "setter", "type_constraints")), None)
+        if value is not None and not _inert_initializer(value):
+            return f"initialises a property with code that runs when first used (`{_text(value)[:40]}`)"
+    return None
+
+
+def _target_refusal(target: _Callable, repo_dir: str, caller: _Callable) -> str | None:
+    """Why a followed Kotlin declaration cannot be judged by its body alone: an annotation, a
+    default argument that runs code, context receivers in its file, or an initialiser its first
+    use runs (its object's, or its file facade's when it is top-level)."""
+    if target.language != "kt":
+        return None
+    if _open_file(target.node):
+        return "is in a file this does not read (context receivers, a parse error, a star import or an import alias)"
+    if _annotated(target.node):
+        return "carries an annotation"
+    why = _defaults_refusal(target, repo_dir)
+    if why is not None:
+        return why
+    if target.top_level:
+        return _static_init_refusal(_file_root(target.node))
+    holder = target.node.parent
+    while holder is not None and holder.type not in ("class_declaration", "object_declaration", "companion_object", "object_literal"):
+        holder = holder.parent
+    if holder is not None and holder.type in ("object_declaration", "companion_object"):
+        inside = caller.where[0] == target.where[0] and holder.start_byte <= caller.where[1] < holder.end_byte
+        if not inside:  # not already running inside that object
+            return _static_init_refusal(holder)
+    return None
+
+
+# --- resolution: what a followed Kotlin name can be ----------------------------------------
+#
+# A followed name is accepted only when EVERY repository declaration of that name, of any
+# kind, is either judged (a function whose body passes) or excluded by one of three closed
+# arguments (:func:`_candidates`), and the call site's implicit receivers are all known
+# (:func:`_kotlin_receivers`). Nothing is enumerated as "what could shadow": a declaration
+# not positively excluded is a candidate, and a candidate that is not a function refuses.
+
+
+@dataclass(frozen=True)
+class _Decl:
+    """One repository declaration of a name, of any kind."""
+
+    path: str
+    package: str
+    #: "function", "value" (property, parameter, local, enum entry) or "type" (class,
+    #: object, companion, interface, typealias, Java type).
+    kind: str
+    #: Innermost class-like owner's simple name (a companion counts as its class, an
+    #: anonymous object as ``_UNKNOWN``), or None when top-level or local.
+    owner: str | None
+    top_level: bool
+    #: (start, end) bytes of the function, lambda or block a local is visible in.
+    scope: tuple[int, int] | None
+    #: A function or property declared with a receiver type.
+    receiver: bool
+    #: A Kotlin ``const val``.
+    const: bool
+    java: bool
+    #: Start byte of the declaring node (a property's ``property_declaration``).
+    at: int
+    #: A member another declaration may override or implement: ``open``, ``abstract`` or
+    #: ``override``, or declared in an interface.
+    virtual: bool = False
+
+
+_KT_DECLARING = frozenset(
+    {"function_declaration", "variable_declaration", "parameter", "class_parameter", "catch_block", "setter",
+     "class_declaration", "object_declaration", "companion_object", "type_alias", "enum_entry"}
+)
+_KT_TYPES = frozenset({"class_declaration", "object_declaration", "companion_object", "type_alias", "enum_entry"})
+_KT_LOCAL_SCOPES = frozenset(
+    {"function_body", "lambda_literal", "anonymous_function", "function_value_parameters", "lambda_parameters",
+     "catch_block", "for_statement", "setter", "getter", "block"}
+)
+_JAVA_DECLARING = {
+    "method_declaration": "function",
+    "constructor_declaration": "type",
+    "class_declaration": "type",
+    "interface_declaration": "type",
+    "enum_declaration": "type",
+    "record_declaration": "type",
+    "annotation_type_declaration": "type",
+    "variable_declarator": "value",
+    "formal_parameter": "value",
+    "spread_parameter": "value",
+    "enum_constant": "value",
+    "catch_formal_parameter": "value",
+    "inferred_parameters": "value",
+}
+
+
+def _all_declarations(repo_dir: str, name: str) -> tuple[tuple[_Decl, ...], bool]:
+    """Every Kotlin and Java declaration of ``name`` in the repository, of any kind, and
+    whether some file spelling it could not be read or spells it inside a parse error (then
+    anything may be declared there). Memoised per transform."""
+    memo = source_index.transform_memo("jvm_entry_accessors.all_declarations")
+    key = (source_index.checkout_root(repo_dir), name)
+    if memo is not None and key in memo:
+        return memo[key]
+    from flag_cleanup import cross_file_java, cross_file_kotlin
+
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    found: list[_Decl] = []
+    unknown = False
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unknown = True
+            continue
+        if not word.search(text):
+            continue
+        java = source.path.suffix == ".java"
+        root = syntax._parse(text, "java") if java else cross_file_kotlin._parse(text)
+        package = cross_file_java._package(root) if java else cross_file_kotlin._package(root)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type in ("import", "package_header", "import_list", "import_declaration", "package_declaration"):
+                continue
+            stack.extend(node.children)
+            if node.type == "ERROR" and _may_declare(_text(node), name):
+                unknown = True
+            if node.type not in ("identifier", "type_identifier") or _plain(node) != name or node.parent is None:
+                continue
+            decl = (_java_decl if java else _kotlin_decl)(node, str(source.path), package)
+            if decl is not None:
+                found.append(decl)
+    result = (tuple(found), unknown)
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
+def _may_declare(text: str, name: str) -> bool:
+    """Whether unparsed ``text`` may declare ``name``: it spells the name somewhere other
+    than as a qualifier (``Timber.d(…)``, ``Timber?.x``, ``Timber::class``). A declared name
+    is never followed by ``.`` or ``::`` in either language: a class, object, interface,
+    alias, function, property, parameter, enum entry or label name is followed by its
+    parameters, type, body, a comma or nothing; an extension ``fun Timber.f()`` declares
+    ``f``. A backquoted spelling counts as a possible declaration."""
+    for match in re.finditer(rf"(?<![\w`]){re.escape(name)}(?![\w`])", text):
+        if not re.match(r"\s*(?:\?\.|\.|::)", text[match.end():]):
+            return True
+    return bool(re.search(rf"`{re.escape(name)}`", text))
+
+
+def _owner_name(node: Node) -> str:
+    if node.type == "companion_object":
+        outer = node.parent
+        while outer is not None and outer.type not in ("class_declaration", "object_declaration"):
+            outer = outer.parent
+        node = outer if outer is not None else node
+    if node.type == "object_literal":
+        return _UNKNOWN
+    ident = next((c for c in node.named_children if c.type in ("identifier", "type_identifier")), None)
+    return _plain(ident) if ident is not None else _UNKNOWN
+
+
+def _kotlin_decl(node: Node, path: str, package: str) -> _Decl | None:
+    parent = node.parent
+    if parent.type not in _KT_DECLARING:
+        return None
+    if parent.type == "function_declaration" and parent.child_by_field_name("name") is not None and parent.child_by_field_name("name").id != node.id:
+        return None
+    if parent.type != "function_declaration" and next((c for c in parent.named_children if c.type in ("identifier", "type_identifier")), None) != node:
+        return None
+    kind = "function" if parent.type == "function_declaration" else "type" if parent.type in _KT_TYPES else "value"
+    holder = parent.parent if parent.type == "variable_declaration" else parent
+    receiver = False
+    const = False
+    if parent.type == "function_declaration":
+        receiver = _kotlin_extension(parent)
+    elif holder is not None and holder.type == "property_declaration":
+        before = [c for c in holder.children if c.start_byte < parent.start_byte]
+        receiver = any(c.type == "." or c.type in ("user_type", "nullable_type", "parenthesized_type", "function_type") for c in before)
+        modifiers = next((c for c in holder.named_children if c.type == "modifiers"), None)
+        const = modifiers is not None and "const" in _text(modifiers).split() and "val" in {c.type for c in holder.children}
+    at = holder.start_byte if holder is not None else parent.start_byte
+    virtual = _virtual_member(holder if holder is not None and holder.type == "property_declaration" else parent)
+    outer = parent if parent.type in ("catch_block", "setter") else parent.parent
+    while outer is not None:
+        if outer.type in _KT_LOCAL_SCOPES:
+            scope = outer
+            while scope.parent is not None and scope.type not in ("function_declaration", "lambda_literal", "anonymous_function", "catch_block", "for_statement", "setter", "getter"):
+                scope = scope.parent
+            return _Decl(path, package, kind, None, False, (scope.start_byte, scope.end_byte), receiver, const, False, at, virtual)
+        if outer.type in ("class_body", "enum_class_body"):
+            return _Decl(path, package, kind, _owner_name(outer.parent), False, None, receiver, const, False, at, virtual)
+        if outer.type in ("class_declaration", "object_declaration") and parent.type == "class_parameter":
+            return _Decl(path, package, kind, _owner_name(outer), False, None, receiver, const, False, at, virtual)
+        if outer.type == "source_file":
+            return _Decl(path, package, kind, None, True, None, receiver, const, False, at, virtual)
+        outer = outer.parent
+    return _Decl(path, package, kind, None, True, None, receiver, const, False, at, virtual)
+
+
+def _virtual_member(node: Node) -> bool:
+    """Whether a Kotlin declaration may be overridden or implemented elsewhere: ``open``,
+    ``abstract`` or ``override``, or a member of an interface."""
+    modifiers = next((c for c in node.named_children if c.type == "modifiers"), None)
+    if modifiers is not None and {"open", "abstract", "override"} & set(_text(modifiers).split()):
+        return True
+    outer = node.parent
+    while outer is not None and outer.type not in ("class_declaration", "object_declaration", "companion_object", "source_file", "function_body", "lambda_literal"):
+        outer = outer.parent
+    return outer is not None and outer.type == "class_declaration" and _is_interface(outer)
+
+
+def _is_interface(node: Node) -> bool:
+    return any(c.type == "interface" for c in node.children)
+
+
+def _final_class(node: Node) -> bool:
+    """Whether a Kotlin class can have no subclass and no entry body this does not see: no
+    ``open``, ``abstract`` or ``sealed``, not an interface, and, for an enum class, no entry
+    with a body. Objects and companion objects are final."""
+    if node.type != "class_declaration":
+        return True
+    if _is_interface(node):
+        return False
+    modifiers = next((c for c in node.named_children if c.type == "modifiers"), None)
+    if modifiers is not None and {"open", "abstract", "sealed"} & set(_text(modifiers).split()):
+        return False
+    body = next((c for c in node.named_children if c.type == "enum_class_body"), None)
+    return body is None or not any(e.type == "enum_entry" and any(c.type == "class_body" for c in e.named_children) for e in body.named_children)
+
+
+def _opened_class(node: Node, repo_dir: str) -> bool:
+    """Whether a Kotlin class without ``open`` may still have a subclass: it carries an
+    annotation (a compiler plugin such as all-open or kotlin-spring opens annotated classes
+    and their members), or any repository class names it as a supertype
+    (:func:`_repository_implements`, a text superset that covers every way a class was
+    opened without modelling any of them)."""
+    return _annotated(node) or _repository_implements(repo_dir, _owner_name(node))
+
+
+def _java_decl(node: Node, path: str, package: str) -> _Decl | None:
+    parent = node.parent
+    kind = _JAVA_DECLARING.get(parent.type)
+    if kind is None:
+        return None
+    named = parent.child_by_field_name("name")
+    if named is not None and named.id != node.id:
+        return None
+    outer = parent.parent
+    while outer is not None:
+        if outer.type in ("block", "lambda_expression", "formal_parameters", "catch_clause", "constructor_body", "for_statement", "enhanced_for_statement"):
+            return _Decl(path, package, kind, None, False, (outer.start_byte, outer.end_byte), False, False, True, parent.start_byte)
+        if outer.type in ("class_body", "interface_body", "enum_body", "enum_body_declarations", "record_declaration_body"):
+            owner = outer.parent
+            while owner is not None and owner.type not in ("class_declaration", "interface_declaration", "enum_declaration", "record_declaration", "object_creation_expression"):
+                owner = owner.parent
+            name = _plain(owner.child_by_field_name("name")) if owner is not None and owner.child_by_field_name("name") is not None else _UNKNOWN
+            return _Decl(path, package, kind, name, False, None, False, False, True, parent.start_byte)
+        if outer.type == "program":
+            return _Decl(path, package, kind, None, True, None, False, False, True, parent.start_byte)
+        outer = outer.parent
+    return _Decl(path, package, kind, None, True, None, False, False, True, parent.start_byte)
+
+
+def _kotlin_receivers(node: Node, repo_dir: str, vouched: Node | None = None, supertypes: bool = False) -> frozenset[str] | None:
+    """Every class whose members an unqualified name at ``node`` may resolve to (by simple
+    name), or None when the scope is open.
+
+    With ``supertypes``, an enclosing class or object may also declare supertypes when every
+    type above it resolves, file by file, to the repository's own Kotlin type
+    (:func:`_resolved_supertypes`; a Java type's getters are Kotlin properties no declaration
+    spells): those types join the receivers, so a member, nested type or companion member
+    any of them declares is a candidate too.
+
+    Closed only when every enclosing class, object, companion object and enum entry
+    declares NO supertype at all (a repository's or a library's alike: no supertype is
+    resolved), an extension function's receiver is ``Any``, there is no anonymous object
+    and no lambda but ``vouched`` (whose receiver is known to be none), and the file is
+    one this reads (:func:`_open_file`). The receivers are then exactly the enclosing
+    classes, objects, enum entries and each enclosing class's companion, whose members the
+    repository scan sees, plus ``Any``, which declares no name this follows."""
+    if _open_file(node):
+        return None
+    names: set[str] = set()
+    current = node.parent
+    while current is not None:
+        kind = current.type
+        if kind in ("lambda_literal", "anonymous_function"):
+            if vouched is None or current.id != vouched.id:
+                return None
+        elif kind == "object_literal":
+            return None
+        elif kind in ("class_declaration", "object_declaration", "companion_object", "enum_entry"):
+            if any(c.type == "delegation_specifiers" for c in current.named_children):
+                if not supertypes or kind not in ("class_declaration", "object_declaration"):
+                    return None
+                above = _resolved_supertypes(current, repo_dir)
+                if above is None:
+                    return None
+                names.update(above)
+            if not _final_class(current) or (kind == "class_declaration" and _opened_class(current, repo_dir)):
+                return None  # `this` may be a subclass or an entry whose overrides this does not see
+            if kind == "enum_entry":
+                ident = next((c for c in current.named_children if c.type == "identifier"), None)
+                names.add(_plain(ident) if ident is not None else _UNKNOWN)
+            else:
+                names.add(_owner_name(current))
+            body = next((c for c in current.named_children if c.type in ("class_body", "enum_class_body")), None)
+            for member in body.named_children if body is not None else ():
+                if member.type == "companion_object" and any(c.type == "delegation_specifiers" for c in member.named_children):
+                    return None
+        elif kind == "function_declaration" and _kotlin_extension(current):
+            receiver = next((_kotlin_type_name(c) for c in current.children if c.type in ("user_type", "nullable_type")), _UNKNOWN)
+            if receiver != "Any":
+                return None
+        current = current.parent
+    return frozenset(names)
+
+
+def _written_supertypes(node: Node) -> list[str] | None:
+    """Each supertype of a Kotlin class or object as written (``Store``, ``com.lib.Store``),
+    or None when one is not a plain dotted type name."""
+    found: list[str] = []
+    for specifiers in (c for c in node.named_children if c.type == "delegation_specifiers"):
+        for specifier in (c for c in specifiers.named_children if c.type == "delegation_specifier"):
+            head = specifier.named_children[0] if specifier.named_children else None
+            if head is not None and head.type in ("constructor_invocation", "explicit_delegation"):
+                head = head.named_children[0] if head.named_children else None
+            if head is None or head.type != "user_type":
+                return None
+            parts = [c for c in head.named_children if c.type != "type_arguments"]
+            if not parts or any(c.type != "identifier" for c in parts):
+                return None
+            found.append(".".join(_plain(c) for c in parts))
+    return found
+
+
+def _resolved_supertypes(node: Node, repo_dir: str) -> frozenset[str] | None:
+    """Every type above a Kotlin class or object, by simple name, when each one resolves, in
+    the file that writes it, to the repository's one Kotlin class or interface of that name:
+    an explicit import must name the package the repository declares it in, and a supertype
+    written bare without one must be declared in that file's own package (``_open_file``
+    already refused star imports). A typealias, a nested or Java type, a type the repository
+    declares twice, and a class in the chain whose companion object declares supertypes of
+    its own leave it unresolved (None): a library type spelled like one of the repository's
+    would otherwise bring members this never sees."""
+    from flag_cleanup import cross_file_kotlin
+
+    seen: set[str] = set()
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        written = _written_supertypes(current)
+        if written is None:
+            return None
+        root = current
+        while root.parent is not None:
+            root = root.parent
+        imports = {imp.local: imp.target for imp in cross_file_kotlin._imports(root)}
+        package = cross_file_kotlin._package(root)
+        for spelled in written:
+            simple = spelled.rsplit(".", 1)[-1]
+            if "." in spelled:
+                home = spelled.rsplit(".", 1)[0]
+            elif spelled in imports:
+                target = imports[spelled]
+                if target.rsplit(".", 1)[-1] != spelled:
+                    return None  # a renaming import
+                home = target.rsplit(".", 1)[0]
+            else:
+                home = package
+            declared = _kotlin_type_node(repo_dir, simple, home)
+            if declared is None:
+                return None
+            body = next((c for c in declared.named_children if c.type == "class_body"), None)
+            if any(
+                m.type == "companion_object" and any(c.type == "delegation_specifiers" for c in m.named_children)
+                for m in (body.named_children if body is not None else ())
+            ):
+                return None
+            if simple not in seen:
+                seen.add(simple)
+                pending.append(declared)
+    return frozenset(seen)
+
+
+def _declared_supertypes(node: Node) -> list[str]:
+    from flag_cleanup import cross_file_kotlin
+
+    if not any(c.type == "delegation_specifiers" for c in node.named_children):
+        return []
+    found = list(cross_file_kotlin._supertypes(node))
+    return found if found else [_UNKNOWN]
+
+
+def _closed_scope(node: Node, repo_dir: str, callable_: "_Callable | None" = None) -> bool:
+    """Whether every implicit receiver at ``node`` is known (:func:`_kotlin_receivers`)."""
+    return _kotlin_receivers(node, repo_dir, _vouched(callable_)) is not None
+
+
+def _vouched(callable_: "_Callable | None") -> Node | None:
+    """The lambda a pseudo-callable stands for (:func:`_lambda_refusal`), whose own receiver
+    is known to be none."""
+    return callable_.node if callable_ is not None and callable_.node.type == "lambda_literal" else None
+
+
+def _candidates(
+    name: str,
+    site: Node,
+    path: str,
+    receivers: frozenset[str],
+    visible: frozenset[str],
+    decls: tuple[_Decl, ...],
+    owner: str | None = None,
+) -> tuple[list[_Decl], list[_Decl]]:
+    """(the declarations a use of ``name`` at ``site`` may resolve to, the ones excluded).
+
+    Three closed arguments exclude a declaration, and nothing else does:
+    - a LOCAL (or parameter) of a function, lambda or block that does not enclose the site;
+    - a MEMBER of a class that is not an implicit receiver at the site (``receivers``), or,
+      for a call qualified by an ``object`` (``owner``), a member of any other type;
+    - a TOP-LEVEL declaration of a package the site does not see (``visible``: its own and
+      those an explicit import of the name names), Java types included.
+    A qualified call also excludes every non-extension declaration that is not a member of
+    ``owner``: ``R.f`` resolves only to R's members and to extensions."""
+    taken: list[_Decl] = []
+    left: list[_Decl] = []
+    for decl in decls:
+        if decl.scope is not None:
+            keep = owner is None and decl.path == path and decl.scope[0] <= site.start_byte < decl.scope[1]
+        elif owner is not None:
+            keep = decl.owner == owner or decl.receiver
+        elif decl.owner is not None:
+            keep = decl.owner in receivers or decl.owner == _UNKNOWN
+        else:
+            keep = decl.package in visible
+        (taken if keep else left).append(decl)
+    return taken, left
+
+
+#: Members of every Kotlin class, which any class may override.
+_ANY_MEMBERS = frozenset({"toString", "hashCode", "equals"})
+
+
+def _visible_packages(root: Node, name: str) -> tuple[frozenset[str], frozenset[str]] | None:
+    """(the packages whose top-level ``name`` a site in this file may see: its own and those
+    an explicit import of ``name`` names; those imported packages alone), or None with a
+    star import or an import renaming something to ``name`` (anything may then come in)."""
+    from flag_cleanup import cross_file_kotlin
+
+    imported: set[str] = set()
+    for imp in cross_file_kotlin._imports(root):
+        if imp.star:
+            return None
+        if imp.local == name:
+            if imp.target.rsplit(".", 1)[-1] != name:
+                return None
+            imported.add(imp.target.rsplit(".", 1)[0] if "." in imp.target else "")
+    return frozenset({cross_file_kotlin._package(root)} | imported), frozenset(imported)
+
+
+def _name_refusal(name: str, site: Node, callable_: _Callable, repo_dir: str, *, allow: str = "function") -> tuple[list[_Decl], str | None]:
+    """(the functions an unqualified ``name`` at ``site`` may resolve to, why it cannot be
+    followed). ``allow``: "function" (a call: functions are returned to be judged, any other
+    candidate refuses), "const" (a value read: every candidate must be a ``const val``) or
+    "none" (a library name: any candidate refuses)."""
+    receivers = _kotlin_receivers(site, repo_dir, _vouched(callable_))
+    if receivers is None:
+        return [], f"names `{name}` where the scope is open (a supertype, a class that is not final, a lambda, an extension receiver, or a file this does not read), so an implicit receiver this cannot see may declare it"
+    seen = _visible_packages(_file_root(site), name)
+    if seen is None:
+        return [], f"names `{name}` in a file whose imports may bring another `{name}`"
+    visible, imported = seen
+    decls, unknown = _all_declarations(repo_dir, name)
+    if unknown:
+        return [], f"names `{name}`, which a file that does not parse or cannot be read may declare"
+    if name in _ANY_MEMBERS:
+        return [], f"names `{name}`, a member of every class that a subclass may override"
+    taken, _left = _candidates(name, site, callable_.where[0], receivers, visible, decls)
+    for package in imported:
+        # An explicit import wins over the file's own package; one of a library is unseen.
+        if not any(d.top_level and d.package == package and not d.java for d in taken):
+            return [], f"names `{name}`, which an import of the file brings from outside the repository"
+    functions: list[_Decl] = []
+    for decl in taken:
+        if allow == "function" and decl.kind == "function" and not decl.java:
+            if decl.virtual:
+                return [], f"names `{name}`, which may resolve to an open, abstract or overriding member at {os.path.relpath(decl.path)}, whose override this does not see"
+            functions.append(decl)
+        elif allow == "const" and decl.kind == "value" and decl.const:
+            continue
+        elif allow == "const" and decl.kind == "function":
+            continue  # a value read never runs a function of the name
+        else:
+            what = {"function": "a function", "value": "a value", "type": "a class, object or type"}[decl.kind]
+            return [], f"names `{name}`, which may resolve to {what} declared at {os.path.relpath(decl.path)}"
+    return functions, None
+
+
+def _library_name_ok(name: str, site: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """Whether a Kotlin name the code means as a LIBRARY's can only be that one.
+
+    Each library name has its expected import (:data:`_LIBRARY_IMPORTS`): ``Log`` and
+    ``Timber`` their exact class import; ``println``, ``javaClass``, ``java`` and ``System``
+    none at all (the default imports); ``BuildConfig`` an import whose prefix names no
+    repository type, or none (the file's own package's generated class). The scope must be
+    closed (:func:`_kotlin_receivers`, which also refuses star imports and aliases), and no
+    repository declaration of the name may be a candidate there (:func:`_candidates`, with
+    the imported package, or the file's own, as the one it sees)."""
+    from flag_cleanup import cross_file_kotlin
+
+    receivers = _kotlin_receivers(site, repo_dir, _vouched(callable_), supertypes=True)
+    if receivers is None:
+        return False
+    root = _file_root(site)
+    imports = [imp for imp in cross_file_kotlin._imports(root) if imp.local == name]
+    expected = _LIBRARY_IMPORTS.get(name)
+    if expected == "":
+        if imports:
+            return False
+        visible = frozenset({cross_file_kotlin._package(root)})
+    elif name == "BuildConfig":
+        if len(imports) > 1:
+            return False
+        if imports:
+            prefix = imports[0].target.rsplit(".", 1)[0] if "." in imports[0].target else ""
+            last = prefix.rsplit(".", 1)[-1]
+            decls, unknown = _all_declarations(repo_dir, last) if last else ((), False)
+            if unknown or any(d.kind == "type" for d in decls) or last[:1].isupper():
+                return False  # `pkg.Settings.BuildConfig`: a member of a type, not a package's class
+            visible = frozenset({prefix})
+        else:
+            visible = frozenset({cross_file_kotlin._package(root)})
+    elif expected is not None:
+        if [imp.target for imp in imports] != [expected]:
+            return False
+        visible = frozenset({expected.rsplit(".", 1)[0]})
+    else:
+        return False
+    decls, unknown = _all_declarations(repo_dir, name)
+    if unknown:
+        return False
+    taken, _left = _candidates(name, site, callable_.where[0], receivers, visible, decls)
+    return not taken
+
+
+#: The import each library name the rules rely on must have: a class, or "" for none at all.
+_LIBRARY_IMPORTS = {
+    "Log": "android.util.Log",
+    "Timber": "timber.log.Timber",
+    "println": "",
+    "print": "",
+    "javaClass": "",
+    "java": "",
+    "System": "",
+    "BuildConfig": None,
+}
+
+
+def _java_library_name_ok(name: str, site: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """The Java form of :func:`_library_name_ok`: no enclosing class with any supertype, no
+    anonymous class, no on-demand import in the file, the name's expected import (``Log``:
+    exactly ``android.util.Log``; ``System``: none), and no repository declaration of the
+    name a candidate there."""
+    from flag_cleanup import cross_file_java
+
+    current = site.parent
+    names: set[str] = set()
+    while current is not None:
+        if current.type == "object_creation_expression" and any(c.type == "class_body" for c in current.named_children):
+            return False
+        if current.type in ("class_declaration", "enum_declaration", "record_declaration", "interface_declaration"):
+            if any(c.type in ("superclass", "super_interfaces", "extends_interfaces") for c in current.named_children):
+                return False
+            named = current.child_by_field_name("name")
+            if named is not None:
+                names.add(_text(named))
+        current = current.parent
+    root = _file_root(site)
+    if any(any(c.type == "asterisk" for c in imp.named_children) for imp in root.named_children if imp.type == "import_declaration"):
+        return False
+    imported = _explicitly_imported_package(root, name)
+    expected = {"Log": "android.util.Log", "Timber": "timber.log.Timber", "System": ""}.get(name)
+    if expected is None:
+        return False
+    if expected == "":
+        if imported is not None:
+            return False
+        visible = frozenset({cross_file_java._package(root)})
+    else:
+        if imported is None or f"{imported}.{name}" != expected:
+            return False
+        visible = frozenset({imported})
+    decls, unknown = _all_declarations(repo_dir, name)
+    if unknown:
+        return False
+    taken, _left = _candidates(name, site, callable_.where[0], frozenset(names), visible, decls)
+    return not taken
+
+
+def _explicitly_imported_package(root: Node, name: str) -> str | None:
+    """The package a Java single-type import of ``name`` names, or None."""
+    for imp in (c for c in root.named_children if c.type == "import_declaration"):
+        named = [c for c in imp.named_children if c.type in ("scoped_identifier", "identifier")]
+        if named and not any(c.type == "asterisk" for c in imp.named_children) and _text(named[0]).rsplit(".", 1)[-1] == name:
+            if not any(_text(c) == "static" for c in imp.children):
+                return _text(named[0]).rsplit(".", 1)[0]
+    return None
+
+
+def _side_statements_refusal(
+    statements: list[Node], callable_: _Callable, repo_dir: str, inert: frozenset[str], depth: int, stack: tuple
+) -> str | None:
+    """Why a run of statements whose values nothing reads may change what a read returns, or
+    None. Each is a Kotlin local ``val`` bound to an inert value (later statements may read
+    it), or a statement :func:`_side_statement_refusal` accepts."""
+    known = set(inert)
+    for statement in statements:
+        if statement.type in _JVM_COMMENTS:
+            continue
+        if statement.type == "property_declaration" and callable_.language == "kt":
+            names = [c for c in statement.named_children if c.type == "variable_declaration"]
+            ident = next((c for c in names[0].named_children if c.type == "identifier"), None) if len(names) == 1 else None
+            value = next((c for c in statement.named_children if c.type not in ("variable_declaration", "modifiers")), None)
+            kinds = {c.type for c in statement.children}
+            if ident is None or value is None or "val" not in kinds or "by" in kinds:
+                return "declares a local this cannot read"
+            if not _inert_value(value, callable_, frozenset(known), repo_dir):
+                return f"binds `{_plain(ident)}` to a value that may run code"
+            known.add(_plain(ident))
+            continue
+        why = _side_statement_refusal(statement, callable_, repo_dir, frozenset(known), depth, stack)
+        if why is not None:
+            return why
+    return None
+
+
+def _side_statement_refusal(
+    statement: Node, callable_: _Callable, repo_dir: str, inert: frozenset[str], depth: int, stack: tuple
+) -> str | None:
+    """Why one statement whose value nothing reads may change state, or None.
+
+    Accepted: a known logging call (:func:`_jvm_sink`); a call of a private function-typed
+    property every value of which is proven a sink (:func:`_function_property_refusal`); a
+    call that can only run the repository's own pure functions (:func:`_pure_call`); and,
+    in Kotlin, an ``if`` whose condition runs no code (:func:`_inert_condition`) and whose
+    branches hold only such statements."""
+    language = callable_.language
+    call = statement
+    if language == "java":
+        call = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else statement
+    if call.type in ("call_expression", "method_invocation"):
+        if _jvm_sink(call, callable_, repo_dir, inert):
+            return None
+        why: str | None
+        if language == "kt" and _invoked_property(call) is not None:
+            why = _function_property_refusal(call, callable_, repo_dir, inert, depth, stack)
+        else:
+            why = _pure_call(call, callable_, repo_dir, depth, stack, inert)
+        return None if why is None else f"runs `{_text(call)[:60]}` beside the read, which {why}"
+    if language == "kt" and statement.type == "if_expression":
+        parts = statement.named_children
+        if not parts or not _inert_condition(parts[0], callable_, inert, repo_dir):
+            return f"tests a condition that may run code (`{_text(statement).splitlines()[0][:60]}`)"
+        for branch in parts[1:]:
+            if branch.type == "control_structure_body" and len(branch.named_children) == 1:
+                branch = branch.named_children[0]
+            if branch.type == "block":
+                inner = [c for c in branch.named_children if c.type not in _JVM_COMMENTS]
+                if len(inner) == 1 and inner[0].type == "statements":
+                    inner = list(inner[0].named_children)
+            else:
+                inner = [branch]
+            why = _side_statements_refusal(inner, callable_, repo_dir, inert, depth, stack)
+            if why is not None:
+                return why
+        return None
+    return f"runs a statement beside the read that may change what it returns (`{_text(statement).splitlines()[0][:60]}`)"
+
+
+def _invoked_property(call: Node) -> Node | None:
+    """The name ``p`` of a Kotlin ``p?.invoke(…)``, ``p.invoke(…)`` or ``this.p?.invoke(…)``, or None."""
+    callee = call.named_children[0] if call.named_children else None
+    if callee is None or callee.type != "navigation_expression" or len(callee.named_children) != 2:
+        return None
+    target, member = callee.named_children
+    if member.type != "identifier" or _plain(member) != "invoke":
+        return None
+    if target.type == "navigation_expression" and len(target.named_children) == 2 and target.named_children[0].type in ("this_expression", "this"):
+        if "".join(c.type for c in target.children if not c.is_named) != ".":
+            return None
+        target = target.named_children[1]
+    return target if target.type == "identifier" else None
+
+
+#: What a Kotlin property may not be for its values to be the ones this reads.
+_OPEN_PROPERTY = frozenset({"lateinit", "open", "override", "abstract", "expect", "actual", "external"})
+
+
+def _function_property_refusal(
+    call: Node, callable_: _Callable, repo_dir: str, inert: frozenset[str], depth: int, stack: tuple
+) -> str | None:
+    """Why ``p?.invoke(…)`` on a function-typed property may change state, or None.
+
+    ``p`` must resolve to a ``private`` property of the caller's class, object or file,
+    declared with a function type, with no getter, setter, delegate or ``lateinit``, and
+    every mention of it in its file must be a call of it, its declaration, or a plain
+    ``p = value`` (:func:`_property_values`). Every value it can hold must be ``null``, a
+    lambda, or a parameter of one function of the same scope that every caller in the
+    repository hands a lambda (:func:`_forwarded_lambdas`); every such lambda is judged
+    with its parameters inert exactly where this call's arguments are
+    (:func:`_lambda_refusal`). Anything else (a function reference, a variable, a Java
+    caller, a reference to the property) refuses."""
+    name_node = _invoked_property(call)
+    if name_node is None:
+        return "calls a function value this cannot name"
+    name = _plain(name_node)
+    if any(c.type == "annotated_lambda" for c in call.named_children):
+        return f"hands the function value `{name}` a lambda"
+    arguments = next((c for c in call.named_children if c.type == "value_arguments"), None)
+    for argument in arguments.named_children if arguments is not None else ():
+        if argument.type == "value_argument" and (len(argument.named_children) != 1 or _text(argument).lstrip().startswith("*")):
+            return f"hands the function value `{name}` a named or spread argument"
+    bound = tuple(_inert_value(a, callable_, inert, repo_dir) for a in _arguments(call, "kt"))
+    found = _kotlin_binding(name, call)
+    declaration = found.declaration if found is not None else None
+    if declaration is None or declaration.type != "property_declaration" or declaration.parent is None:
+        return f"calls the function value `{name}`, which this cannot resolve to a property of its own scope"
+    if declaration.parent.type not in ("class_body", "source_file"):
+        return f"calls the function value `{name}`, a local this does not follow"
+    modifiers = next((c for c in declaration.named_children if c.type == "modifiers"), None)
+    words = set(_text(modifiers).split()) if modifiers is not None else set()
+    if "private" not in words or words & _OPEN_PROPERTY:
+        return f"calls the function value `{name}`, which is not a private property only its own file can assign"
+    if any(c.type in ("getter", "setter", "property_delegate") for c in declaration.named_children):
+        return f"calls the function value `{name}`, whose accessors or delegate this does not follow"
+    if _annotated(declaration) or _open_file(declaration):
+        return f"calls the function value `{name}`, whose declaration carries an annotation or sits beside context receivers"
+    receivers = _kotlin_receivers(call, repo_dir, _vouched(callable_))
+    seen = _visible_packages(_file_root(call), name)
+    decls, unknown = _all_declarations(repo_dir, name)
+    if receivers is None or seen is None or unknown:
+        return f"calls the function value `{name}` where another declaration of that name may be what runs"
+    taken, _left = _candidates(name, call, callable_.where[0], receivers, seen[0], decls)
+    for decl in taken:
+        if (decl.path, decl.at) != (callable_.where[0], declaration.start_byte):
+            return f"calls the function value `{name}`, which may resolve to another declaration at {os.path.relpath(decl.path)}"
+    spelled = _string_spelling(repo_dir, name)
+    if spelled is not None:
+        return f"calls the function value `{name}`, whose name {os.path.relpath(spelled)} spells in a string (reflection may set it)"
+    variable = next((c for c in declaration.named_children if c.type == "variable_declaration"), None)
+    typed = [c for c in variable.named_children if c.type != "identifier"] if variable is not None else []
+    if not typed or not _plain_function_type(typed[0]):
+        return f"calls `{name}`, which is not declared with a function type that has no receiver"
+    if depth >= _JVM_PURE_DEPTH:
+        return f"calls the function value `{name}` through more functions than this follows"
+    path = callable_.where[0]
+    key = (path, declaration.start_byte)
+    if key in stack:
+        return f"calls the function value `{name}`, which calls itself"
+    values = _property_values(declaration, name)
+    if isinstance(values, str):
+        return f"calls the function value `{name}`, which {values}"
+    for value in values:
+        value = _parenthesised(value)
+        while value.type == "parenthesized_expression" and len(value.named_children) == 1:
+            value = value.named_children[0]
+        if value.type == "identifier" and _plain(value) == "null":
+            continue
+        if value.type == "lambda_literal":
+            why = _lambda_refusal(value, bound, path, repo_dir, depth + 1, stack + (key,))
+        elif value.type == "identifier":
+            lambdas = _forwarded_lambdas(value, declaration, repo_dir)
+            if isinstance(lambdas, str):
+                return f"calls the function value `{name}`, which {lambdas}"
+            why = None
+            for lam, where in lambdas:
+                why = _lambda_refusal(lam, bound, where, repo_dir, depth + 1, stack + (key,))
+                if why is not None:
+                    break
+        else:
+            return f"calls the function value `{name}`, which is assigned `{_text(value)[:40]}`, no lambda this can read"
+        if why is not None:
+            return f"calls the function value `{name}`, which may hold a lambda that {why}"
+    return None
+
+
+def _string_spelling(repo_dir: str, name: str) -> str | None:
+    """A Kotlin or Java file of the repository holding the string literal ``"name"``, or None."""
+    literal = re.compile(rf'"{re.escape(name)}"')
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return str(source.path)
+        if literal.search(text):
+            return str(source.path)
+    return None
+
+
+def _plain_function_type(kind: Node) -> bool:
+    """Whether a Kotlin type is a function type with no receiver (``(A, B) -> R``, nullable
+    or parenthesised): a lambda of a type with one (``T.(A) -> R``) has an implicit
+    ``this`` whose members its unqualified calls may run."""
+    while kind.type in ("nullable_type", "parenthesized_type") and kind.named_children:
+        kind = kind.named_children[0]
+    return kind.type == "function_type" and bool(kind.named_children) and kind.named_children[0].type == "function_type_parameters"
+
+
+def _property_values(declaration: Node, name: str) -> list[Node] | str:
+    """Every value a private property can be given: its initializer and each ``name = value``
+    in its file, or why some mention of it is not one this can follow (a reference to it,
+    a compound assignment, a read into anything but a call)."""
+    values: list[Node] = []
+    initializer = None
+    variable = next((c for c in declaration.named_children if c.type == "variable_declaration"), None)
+    own = next((c for c in variable.named_children if c.type == "identifier"), None) if variable is not None else None
+    for child in declaration.named_children:
+        if child.type not in ("variable_declaration", "modifiers"):
+            initializer = child
+    if initializer is not None:
+        values.append(initializer)
+    stack = [_file_root(declaration)]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import", "package_header", "import_list"):
+            continue
+        stack.extend(node.named_children)
+        if node.type == "ERROR" and re.search(rf"\b{re.escape(name)}\b", _text(node)):
+            return "a part of its file that does not parse names"
+        if node.type != "identifier" or _plain(node) != name or (own is not None and node.id == own.id):
+            continue
+        target = node
+        parent = node.parent
+        if (
+            parent is not None
+            and parent.type == "navigation_expression"
+            and len(parent.named_children) == 2
+            and parent.named_children[0].type in ("this_expression", "this")
+            and parent.named_children[1].id == node.id
+        ):
+            target = parent
+            parent = parent.parent
+        if parent is None:
+            return "is named where this cannot follow"
+        outer = parent.parent
+        if (
+            parent.type == "navigation_expression"
+            and len(parent.named_children) == 2
+            and parent.named_children[0].id == target.id
+            and parent.named_children[1].type == "identifier"
+            and _plain(parent.named_children[1]) == "invoke"
+            and outer is not None
+            and outer.type == "call_expression"
+            and outer.named_children[0].id == parent.id
+        ):
+            continue  # a call: what it runs is the question, not a write
+        if parent.type == "assignment" and len(parent.named_children) == 2 and parent.named_children[0].id == target.id and _operator(parent) == "=":
+            values.append(parent.named_children[1])
+            continue
+        return f"is used at line {node.start_point[0] + 1} in a way this cannot follow"
+    return values
+
+
+def _forwarded_lambdas(value: Node, declaration: Node, repo_dir: str) -> list[tuple[Node, str]] | str:
+    """The lambdas a property assigned a function's parameter can hold: that parameter's
+    argument at every call of the function in the repository, each a lambda; or why not.
+
+    The function must declare the parameter (no default, not shadowed by a local) and
+    sit beside the property, unopen; the assignment must be in its own body, outside any
+    lambda or local function. Every Kotlin mention of its name in the repository must be
+    its declaration or a call handing a lambda at that position (positionally or as the
+    trailing lambda); a Java mention, another declaration of the name, a reference to it
+    (``::f``) or a file that does not parse refuses."""
+    parameter = _plain(value)
+    function = value.parent
+    while function is not None and function.type != "function_declaration":
+        if function.type in ("lambda_literal", "anonymous_function", "object_literal", "class_declaration", "object_declaration"):
+            return f"is assigned `{parameter}` inside code this cannot follow"
+        function = function.parent
+    if function is None or function.parent is None or function.parent.id != declaration.parent.id:
+        return f"is assigned `{parameter}`, no parameter of a function beside it"
+    modifiers = next((c for c in function.named_children if c.type == "modifiers"), None)
+    if modifiers is not None and set(_text(modifiers).split()) & _OPEN_PROPERTY:
+        return "is assigned in a function another declaration may override"
+    if _annotated(function):
+        return "is assigned in a function with an annotation, which may rename it for its callers"
+    name_node = function.child_by_field_name("name")
+    if name_node is None:
+        return "is assigned in a function this cannot name"
+    function_name = _plain(name_node)
+    parameters_node = next((c for c in function.named_children if c.type == "function_value_parameters"), None)
+    children = list(parameters_node.children) if parameters_node is not None else []
+    parameters = [c for c in children if c.type == "parameter"]
+    position = None
+    for index, p in enumerate(parameters):
+        ident = next((c for c in p.named_children if c.type == "identifier"), None)
+        if ident is not None and _plain(ident) == parameter:
+            typed = [c for c in p.named_children if c.type != "identifier"]
+            if not typed or not _plain_function_type(typed[0]):
+                return f"is assigned `{parameter}`, a parameter whose type is not a function type with no receiver"
+            position = index
+            after = children[children.index(p) + 1] if children.index(p) + 1 < len(children) else None
+            if after is not None and after.type == "=":
+                return f"is assigned `{parameter}`, a parameter with a default"
+    if position is None or any(c.type == "parameter_modifiers" for c in children):
+        return f"is assigned `{parameter}`, no plain parameter of `{function_name}`"
+    body = next((c for c in function.named_children if c.type == "function_body"), None)
+    for node in _walk_nodes(body) if body is not None else ():
+        if node.type == "variable_declaration" and any(c.type == "identifier" and _plain(c) == parameter for c in node.named_children):
+            return f"is assigned `{parameter}`, which a local of `{function_name}` shadows"
+    return _calls_handing_lambdas(repo_dir, function_name, (_file_root(function), function.start_byte), position, len(parameters))
+
+
+def _calls_handing_lambdas(repo_dir: str, name: str, own: tuple[Node, int], position: int, count: int) -> list[tuple[Node, str]] | str:
+    from flag_cleanup import cross_file_kotlin
+
+    own_text = _text(own[0])
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    lambdas: list[tuple[Node, str]] = []
+    declarations = 0
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return f"is assigned from `{name}`, whose callers include a file this cannot read"
+        if not word.search(text):
+            continue
+        where = str(source.path)
+        if source.path.suffix == ".java":
+            return f"is assigned from `{name}`, which {os.path.relpath(where)} names (a Java caller this does not read)"
+        root = cross_file_kotlin._parse(text)
+        if root.has_error:
+            return f"is assigned from `{name}`, which {os.path.relpath(where)} may call but does not parse"
+        for imp in cross_file_kotlin._imports(root):
+            if imp.target.rsplit(".", 1)[-1] == name and imp.local != name:
+                return f"is assigned from `{name}`, which {os.path.relpath(where)} imports under another name"
+        if _open_file(root):
+            return f"is assigned from `{name}`, which {os.path.relpath(where)} may call from a scope with context receivers"
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type in ("import", "package_header", "import_list"):
+                continue
+            stack.extend(node.named_children)
+            if node.type != "identifier" or _plain(node) != name:
+                continue
+            parent = node.parent
+            if parent is not None and parent.type == "function_declaration" and parent.child_by_field_name("name") is not None and parent.child_by_field_name("name").id == node.id:
+                if text == own_text and parent.start_byte == own[1]:
+                    declarations += 1
+                    continue
+                return f"is assigned from `{name}`, which {os.path.relpath(where)} declares again"
+            call = None
+            if parent is not None and parent.type == "call_expression" and parent.named_children[0].id == node.id:
+                call = parent
+            elif (
+                parent is not None
+                and parent.type == "navigation_expression"
+                and parent.named_children[-1].id == node.id
+                and parent.parent is not None
+                and parent.parent.type == "call_expression"
+                and parent.parent.named_children[0].id == parent.id
+            ):
+                call = parent.parent
+            if call is None:
+                return f"is assigned from `{name}`, which {os.path.relpath(where)}:{node.start_point[0] + 1} names other than in a call"
+            arguments = next((c for c in call.named_children if c.type == "value_arguments"), None)
+            positional = [c for c in (arguments.named_children if arguments is not None else ()) if c.type == "value_argument"]
+            if any(len(a.named_children) != 1 or _text(a).lstrip().startswith("*") for a in positional):
+                return f"is assigned from `{name}`, which a call hands a named or spread argument"
+            trailing = next((c for c in call.named_children if c.type == "annotated_lambda"), None)
+            if position < len(positional):
+                argument = positional[position].named_children[0]
+            elif trailing is not None and position == len(positional) == count - 1:
+                argument = next((c for c in trailing.named_children if c.type == "lambda_literal"), None)
+            else:
+                argument = None
+            if argument is None or argument.type != "lambda_literal":
+                return f"is assigned from `{name}`, which {os.path.relpath(where)}:{call.start_point[0] + 1} hands something other than a lambda"
+            lambdas.append((argument, where))
+    if declarations != 1:
+        return f"is assigned from `{name}`, whose declaration this cannot find again"
+    return lambdas
+
+
+def _lambda_refusal(lam: Node, bound: tuple[bool, ...], path: str, repo_dir: str, depth: int, stack: tuple) -> str | None:
+    """Why a lambda invoked with arguments inert where ``bound`` says may change state, or
+    None. Its parameters (one per argument; ``it`` for one) are inert exactly where the
+    arguments are; its statements must pass :func:`_side_statements_refusal` with no
+    lambda, object, ``return``, ``throw`` or jump of their own."""
+    from flag_cleanup import cross_file_kotlin
+
+    key = (path, lam.start_byte)
+    if key in stack:
+        return "calls itself"
+    if depth > _JVM_PURE_DEPTH:
+        return "calls through more functions than this follows"
+    parameters = next((c for c in lam.named_children if c.type == "lambda_parameters"), None)
+    names: list[str] = []
+    if parameters is not None:
+        for p in parameters.named_children:
+            if p.type != "variable_declaration":
+                return "destructures a parameter"
+            ident = next((c for c in p.named_children if c.type == "identifier"), None)
+            if ident is None:
+                return "has a parameter this cannot name"
+            names.append(_plain(ident))
+    elif len(bound) == 1:
+        names = ["it"]
+    if len(names) != len(bound):
+        return "takes a different number of parameters than it is called with"
+    if _open_file(lam):
+        return "sits in a file with context receivers, whose members its calls may run"
+    outer = lam.parent
+    while outer is not None and outer.type not in ("class_body", "source_file"):
+        if outer.type in ("lambda_literal", "anonymous_function", "object_literal"):
+            # An enclosing lambda may have a receiver whose members its calls would run.
+            return "sits inside another lambda or object, whose receiver this cannot tell"
+        if outer.type == "function_declaration" and _kotlin_extension(outer):
+            kind = next((_kotlin_type_name(c) for c in outer.children if c.type in ("user_type", "nullable_type")), _UNKNOWN)
+            if kind != "Any":
+                return "sits in an extension function, whose receiver's members its calls may run"
+        outer = outer.parent
+    statements = [c for c in lam.named_children if c.type != "lambda_parameters" and c.type not in _JVM_COMMENTS]
+    if len(statements) == 1 and statements[0].type == "statements":
+        statements = [c for c in statements[0].named_children if c.type not in _JVM_COMMENTS]
+    for statement in statements:
+        for node in _walk_nodes(statement):
+            if node.type in ("lambda_literal", "anonymous_function", "object_literal", "return_expression", "jump_expression", "throw_expression"):
+                return f"holds code this does not follow (`{_text(node).splitlines()[0][:40]}`)"
+    root = _file_root(lam)
+    imports: dict[str, str] = {}
+    for imp in cross_file_kotlin._imports(root):
+        if not imp.star and imp.local is not None:
+            imports[imp.local] = imp.target
+    enclosing: list[str] = []
+    parent = lam.parent
+    while parent is not None:
+        if parent.type in ("class_declaration", "object_declaration"):
+            ident = next((c for c in parent.named_children if c.type == "identifier"), None)
+            enclosing.append(_plain(ident) if ident is not None else _UNKNOWN)
+        elif parent.type == "object_literal":
+            enclosing.append(_UNKNOWN)
+        parent = parent.parent
+    pseudo = _Callable(
+        "kt",
+        None,
+        None,
+        tuple((n, _UNKNOWN) for n in names),
+        lam,
+        tuple(enclosing),
+        True,
+        False,
+        cross_file_kotlin._package(root),
+        False,
+        lam,
+        imports,
+        (enclosing[0],) if enclosing else (),
+        key,
+    )
+    inert = frozenset(n for n, b in zip(names, bound) if b and n != "_")
+    return _side_statements_refusal(statements, pseudo, repo_dir, inert, depth, stack + (key,))
+
+
+#: The libxposed module base classes whose final ``log(priority, tag, msg[, tr])`` writes
+#: to the framework's log (``XposedInterfaceWrapper`` declares it ``final``).
+_LIBXPOSED_BASES = ("io.github.libxposed.api.XposedModule", "io.github.libxposed.api.XposedInterfaceWrapper")
+#: What may stand between an unqualified ``log(…)`` and the module class's body.
+_LIBXPOSED_PATH = frozenset(
+    {"block", "statements", "if_expression", "control_structure_body", "function_body", "annotated_lambda",
+     "value_argument", "value_arguments", "call_expression"}
+)
+
+
+def _libxposed_log(call: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """An unqualified ``log(…)`` (three or four arguments) in a class whose ONE supertype is
+    libxposed's module base, imported by name: its member ``log`` is the framework's final
+    logging method. Nothing in the class may declare anything named ``log`` (a member, a
+    local, a parameter, a value), and the call must sit in a member function's body, in
+    no lambda but the one being judged (``callable_``), whose receiver this knows."""
+    if callable_.language != "kt" or not 3 <= len(_arguments(call, "kt")) <= 4:
+        return False
+    node = call
+    while True:
+        parent = node.parent
+        if parent is None:
+            return False
+        if parent.type == "class_body":
+            break
+        if parent.type == "lambda_literal":
+            if parent.id != callable_.node.id:
+                return False
+        elif parent.type == "function_declaration":
+            if parent.parent is None or parent.parent.type != "class_body" or _kotlin_extension(parent):
+                return False
+        elif parent.type not in _LIBXPOSED_PATH:
+            return False
+        node = parent
+    owner = parent.parent
+    if owner is None or owner.type != "class_declaration":
+        return False
+    specifiers = [s for c in owner.named_children if c.type == "delegation_specifiers" for s in c.named_children]
+    if len(specifiers) != 1:
+        return False
+    spelled = re.sub(r"\s+", "", _text(specifiers[0]))
+    match = re.fullmatch(r"([\w.]+)\(\)", spelled)
+    if match is None:
+        return False
+    root = _file_root(call)
+    base = match.group(1)
+    if "." in base:
+        if base not in _LIBXPOSED_BASES:
+            return False
+    elif not any(
+        q.rsplit(".", 1)[-1] == base and _imported_as(root, "kt", base, q, repo_dir) for q in _LIBXPOSED_BASES
+    ):
+        return False
+    # The module class's one library supertype is the framework's, accepted; everything
+    # else about the scope must be known: the class is not `inner`, its companion has no
+    # supertype, and every class around it is closed (:func:`_kotlin_receivers`). Then no
+    # repository declaration named `log`, of any kind, may be one the call can resolve to
+    # (:func:`_candidates`), and the file may import none: where the framework's member does
+    # not take the arguments, such a one would run instead.
+    modifiers = next((c for c in owner.named_children if c.type == "modifiers"), None)
+    if modifiers is not None and {"inner", "open", "abstract", "sealed"} & set(_text(modifiers).split()):
+        return False
+    if _opened_class(owner, repo_dir):
+        return False
+    for base in _LIBXPOSED_BASES:
+        # A vendored copy of the framework's API is code this has not read.
+        simple = base.rsplit(".", 1)[-1]
+        found, unknown = _all_declarations(repo_dir, simple)
+        if unknown or any(d.kind == "type" for d in found) or _repository_type(repo_dir, simple):
+            return False
+    body = next((c for c in owner.named_children if c.type == "class_body"), None)
+    if any(m.type == "companion_object" and _declared_supertypes(m) for m in (body.named_children if body is not None else ())):
+        return False
+    outer = _kotlin_receivers(owner, repo_dir)
+    if outer is None or _open_file(call):
+        return False
+    seen = _visible_packages(root, "log")
+    if seen is None or seen[1]:
+        return False
+    decls, unknown = _all_declarations(repo_dir, "log")
+    if unknown:
+        return False
+    taken, _left = _candidates("log", call, callable_.where[0], outer | {_owner_name(owner)}, seen[0], decls)
+    return not taken
+
+
+def _object_call_refusal(
+    call: Node, receiver: Node, callable_: _Callable, repo_dir: str, depth: int, stack: tuple, inert: frozenset[str]
+) -> str | None:
+    """Why ``R.name(…)`` on a repository ``object R`` may run code that is not pure, or None.
+
+    ``R`` must be a bare name every repository spelling of which is the one top-level
+    ``object R`` or a use of it (:func:`_repository_objects`), bound in the calling file
+    (an explicit import of it, or its own package with no import of the name), read where
+    no enclosing scope can bring another ``R`` (:func:`_closed_scope`), in a file with no
+    star import and no import of ``name``. ``R`` has no supertype and declares a member
+    ``name``; every member of ``R`` of that name and every top-level extension of it in
+    the repository (which runs when no member applies) must be pure (:func:`_body_refusal`)."""
+    name = _call_name(call, "kt")
+    spelled = _plain(receiver)
+    if any(c.type == "annotated_lambda" for c in call.named_children):
+        return f"hands `{spelled}.{name}` a lambda"
+    if not all(_inert_value(a, callable_, inert, repo_dir) for a in _arguments(call, "kt")):
+        return f"hands `{spelled}.{name}` an argument that may run code"
+    if depth >= _JVM_PURE_DEPTH:
+        return f"calls `{spelled}.{name}` through more functions than this follows"
+    callee = call.named_children[0]
+    if "".join(c.type for c in callee.children if not c.is_named) not in (".", "?."):
+        return f"calls `{name}` on `{spelled}` in a way this cannot follow"
+    receivers = _kotlin_receivers(call, repo_dir, _vouched(callable_))
+    if receivers is None:
+        return f"calls `{spelled}.{name}` where an implicit receiver this cannot see may declare another `{spelled}`"
+    if _all_declarations(repo_dir, spelled)[1]:
+        return f"calls `{name}` on `{spelled}`, which a file that does not parse may declare"
+    root = _file_root(call)
+    packages = _repository_objects(repo_dir, spelled)
+    if packages is None:
+        return f"calls `{name}` on `{spelled}`, which is no one repository object"
+    from flag_cleanup import cross_file_kotlin
+
+    bound: set[str] | None = None
+    for imp in cross_file_kotlin._imports(root):
+        if imp.star:
+            return f"calls `{spelled}.{name}` in a file with a star import, which may bring another `{name}`"
+        if imp.local == name:
+            return f"calls `{spelled}.{name}`, which an import of the file may name"
+        if imp.local == spelled:
+            if imp.target.rsplit(".", 1)[-1] != spelled:
+                return f"calls `{name}` on `{spelled}`, an import alias"
+            bound = (bound or set()) | {imp.target.rsplit(".", 1)[0] if "." in imp.target else ""}
+    if bound is not None:
+        if not bound <= packages:
+            return f"calls `{name}` on `{spelled}`, which the file imports from elsewhere"
+    elif cross_file_kotlin._package(root) not in packages:
+        return f"calls `{name}` on `{spelled}`, which the file does not import"
+    declared = _scan(repo_dir, frozenset({name}), None, tolerant=True)
+    if declared.unparsed:
+        return f"calls `{spelled}.{name}`, which a file that does not parse may declare"
+    members = [c for c in declared.callables if c.named(name) and c.types[:1] == (spelled,) and not c.anonymous and c.language == "kt"]
+    if not members:
+        return f"calls `{spelled}.{name}`, which `{spelled}` does not declare"
+    if name in _STDLIB_SCOPE_NAMES:
+        return f"calls `{spelled}.{name}`, which the standard library also declares for every value"
+    count = len(_arguments(call, "kt"))
+    if not any(_takes_positional(m, count) for m in members):
+        return f"calls `{spelled}.{name}` with arguments no member of `{spelled}` takes, so an extension may run"
+    holder = members[0].node.parent
+    while holder is not None and holder.type != "object_declaration":
+        holder = holder.parent
+    if holder is None or any(c.type == "delegation_specifiers" for c in holder.named_children):
+        return f"calls `{spelled}.{name}` on an object with a supertype, which may declare it"
+    # `R.name` resolves only to R's members and to extensions of the name: every one of
+    # those, of any kind, is a candidate; a function is judged, anything else refuses.
+    decls, unknown = _all_declarations(repo_dir, name)
+    if unknown:
+        return f"calls `{spelled}.{name}`, which a file that does not parse may declare"
+    taken, _left = _candidates(name, call, callable_.where[0], receivers, frozenset(), decls, owner=spelled)
+    by_where = {c.where: c for c in declared.callables if c.named(name)}
+    targets: list[_Callable] = []
+    for decl in taken:
+        target = by_where.get((decl.path, decl.at)) if decl.kind == "function" and not decl.java and not decl.virtual else None
+        if target is None:
+            return f"calls `{spelled}.{name}`, which may resolve to a declaration at {os.path.relpath(decl.path)} that is no function this can judge"
+        targets.append(target)
+    for target in targets:
+        if target.where in stack:
+            return f"calls `{spelled}.{name}`, which calls itself"
+        if target.body is None:
+            return f"calls `{spelled}.{name}`, whose body cannot be read"
+        why = _target_refusal(target, repo_dir, callable_)
+        if why is not None:
+            return f"calls `{spelled}.{name}`, which {why}"
+        why = _body_refusal(target, repo_dir, returns_read=False, depth=depth + 1, stack=stack + (target.where,))
+        if why is not None:
+            return f"calls `{spelled}.{name}`, which {why}"
+    return None
+
+
+#: Standard-library extensions of every value, which a call on an object may run.
+_STDLIB_SCOPE_NAMES = frozenset(
+    {"let", "run", "also", "apply", "with", "takeIf", "takeUnless", "to", "toString", "hashCode", "equals", "use",
+     "javaClass", "repeat", "require", "check", "error", "TODO", "lazy", "synchronized", "runCatching"}
+)
+
+
+def _takes_positional(callee: _Callable, count: int) -> bool:
+    """Whether a Kotlin function can take ``count`` positional arguments: at least its
+    parameters without a default, at most all of them, and no ``vararg``."""
+    parameters = next((c for c in callee.node.named_children if c.type == "function_value_parameters"), None)
+    children = list(parameters.children) if parameters is not None else []
+    if any(c.type == "parameter_modifiers" for c in children):
+        return False
+    total = sum(1 for c in children if c.type == "parameter")
+    defaults = sum(1 for c in children if c.type == "=")
+    return total - defaults <= count <= total
+
+
+def _repository_import(root: Node, name: str, declared: "_Scan") -> str | None:
+    """The package an explicit, unaliased Kotlin ``import <package>.<name>`` of the file names,
+    when the repository declares a top-level function ``name`` there, the file has no star
+    import, and no other import binds ``name``; else None."""
+    from flag_cleanup import cross_file_kotlin
+
+    package = None
+    for imp in cross_file_kotlin._imports(root):
+        if imp.star:
+            return None
+        if imp.local == name:
+            if package is not None or imp.target.rsplit(".", 1)[-1] != name or "." not in imp.target:
+                return None
+            package = imp.target.rsplit(".", 1)[0]
+    if package is None:
+        return None
+    if not any(c.top_level and c.package == package and c.language == "kt" for c in declared.callables if c.named(name)):
+        return None
+    return package
+
+
+def _negated_receiver(receiver: Node) -> Node:
+    """The name under a ``!`` the grammar puts on a call's receiver: ``!Config.f(k)`` parses
+    as ``(!Config).f(k)`` (:func:`_kotlin_prefixed`), and means ``!(Config.f(k))``."""
+    if receiver.type == "unary_expression" and _operator(receiver) == "!" and len(receiver.named_children) == 1:
+        return receiver.named_children[0]
+    return receiver
+
+
+def _negated_use(node: Node) -> bool:
+    """Whether a Kotlin name is the receiver of a call under a ``!`` (:func:`_negated_receiver`)."""
+    parent = node.parent
+    outer = parent.parent if parent is not None else None
+    return (
+        parent is not None
+        and outer is not None
+        and parent.type == "unary_expression"
+        and _negated_receiver(parent).id == node.id
+        and outer.type == "navigation_expression"
+        and outer.named_children[0].id == parent.id
+    )
+
+
+def _repository_objects(repo_dir: str, name: str) -> frozenset[str] | None:
+    """The packages of the repository's top-level Kotlin ``object name`` declarations, or None
+    unless every repository spelling of ``name`` is one of them or a use of one.
+
+    A WHITELIST, like :func:`_declares_name`: a class, interface, typealias, Java type,
+    nested object, property, parameter, local or lambda parameter spelled ``name`` (any
+    one may be what ``name.f(…)`` resolves to: a value before a type, a member of an
+    implicit receiver before an import), a spelling under a parse error, or a file this
+    cannot read or parse whole answers None.
+    """
+    memo = source_index.transform_memo("jvm_entry_accessors.repository_objects")
+    memo_key = (source_index.checkout_root(repo_dir), name)
+    if memo is not None and memo_key in memo:
+        return memo[memo_key]
+    result = _scan_repository_objects(repo_dir, name)
+    if memo is not None:
+        memo[memo_key] = result
+    return result
+
+
+def _scan_repository_objects(repo_dir: str, name: str) -> frozenset[str] | None:
+    from flag_cleanup import cross_file_java, cross_file_kotlin
+
+    kotlin = cross_file_kotlin._kotlin_index(repo_dir)
+    java = cross_file_java._type_index(repo_dir)
+    infos = kotlin.by_name.get(name, ())
+    if (
+        not infos
+        or not all(info.top_level for info in infos)
+        or name in kotlin.aliases
+        or kotlin.may_declare_type(name)
+        or kotlin.may_declare_name(name)
+        or java.by_name.get(name)
+        or java.spelled_where_unparsed(name)
+    ):
+        return None
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    packages: set[str] = set()
+    objects = 0
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            text = Path(source.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not word.search(text):
+            continue
+        java_file = source.path.suffix == ".java"
+        language = "java" if java_file else "kt"
+        root = syntax._parse(text, "java") if java_file else cross_file_kotlin._parse(text)
+        if root.has_error:
+            return None
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type in ("import", "import_declaration", "package_header", "package_declaration"):
+                continue
+            stack.extend(node.children)
+            if node.type not in ("identifier", "type_identifier") or _plain(node) != name:
+                continue
+            parent = node.parent
+            if (
+                not java_file
+                and parent is not None
+                and parent.type == "object_declaration"
+                and parent.parent is not None
+                and parent.parent.type == "source_file"
+                and next((c for c in parent.named_children if c.type == "identifier"), None) == node
+            ):
+                objects += 1
+                packages.add(cross_file_kotlin._package(root))
+            elif not _spelled_as_use(node, language) and not (not java_file and _negated_use(node)):
+                return None
+    if objects != len(infos):
+        return None
+    return frozenset(packages)
 
 
 def _key_reads_in(call: Node, callable_: _Callable, parameter: str) -> bool:
@@ -3315,12 +5071,17 @@ def _return_type(callable_: _Callable) -> str | None:
     return None
 
 
-def _typed_sdk_read(call: Node, callable_: _Callable, repo_dir: str, name: str, position: int, extensions: bool = True) -> bool:
+def _typed_sdk_read(
+    call: Node, callable_: _Callable, repo_dir: str, name: str, position: int, extensions: bool = True, reads=None
+) -> bool:
     """Whether ``call`` is a known SDK's typed boolean read with the key at its key
     position, on a receiver declared (never inferred, never through an import alias) as
     the SDK's type: written bare and imported from the SDK, or written qualified with the
-    SDK's own package; a type the repository declares under that name is not the SDK's."""
+    SDK's own package; a type the repository declares under that name is not the SDK's.
+    ``reads`` (a type name -> ``Read`` list lookup) replaces the boolean-read table."""
     from flag_cleanup import sdk_signatures
+
+    lookup = reads if reads is not None else sdk_signatures.jvm_reads
 
     language = callable_.language
     receiver = _receiver_node(call, language)
@@ -3346,7 +5107,7 @@ def _typed_sdk_read(call: Node, callable_: _Callable, repo_dir: str, name: str, 
     qualifier = written.rsplit(".", 1)[0] if "." in written else None
     root = _file_root(call)
     arguments = _arguments(call, language)
-    for read in sdk_signatures.jvm_reads(found.kind):
+    for read in lookup(found.kind):
         if read.reads.get(name) != position:
             continue
         if extensions and read.sdk in sdk_signatures.EXTENSIBLE:
@@ -3542,12 +5303,22 @@ def _judge_key(
         return _finding(callable_, "takes the key as a parameter this cannot name")
     if _default_mentions(callable_, parameter):
         return _finding(callable_, "mentions the key in a default argument")
+    why = _defaults_refusal(callable_, proof.repo_dir)
+    if why is not None:
+        return _finding(callable_, why)  # run on every call that leaves it out
     if callable_.body is None:
         if callable_.sam and _lambda_implementable(proof.repo_dir, callable_):
             return _finding(callable_, "is a function a lambda can implement, whose body cannot be found")
         return None
+    with _same_key(callable_, frozenset({parameter})):
+        return _judge_key_body(proof, callable_, parameter, depth, stack)
+
+
+def _judge_key_body(
+    proof: _Proof, callable_: _Callable, parameter: str, depth: int, stack: tuple[tuple[str, int], ...]
+) -> KeyFinding | None:
     if callable_.language == "kt" and _interpolates(callable_.body, parameter, callable_, proof.repo_dir):
-        return _finding(callable_, "interpolates the key into a string")
+        return _finding(callable_, "interpolates the key into a string" + _interpolation_why(callable_.body, parameter, callable_, proof.repo_dir))
     uses = 0
     results = 0
     walk = [callable_.body]
@@ -3944,7 +5715,30 @@ def _sdk_sibling(proof: _Proof, callable_: _Callable, member: Node, node: Node) 
         at for at, argument in enumerate(arguments)
         if at != position and _entry_key_read(argument, parameter, proof, language)
     ]
-    return any(_typed_sdk_read(call, callable_, proof.repo_dir, name, at) for at in keyed)
+    if any(_typed_sdk_read(call, callable_, proof.repo_dir, name, at) for at in keyed):
+        return True
+    return language == "kt" and bool(keyed) and _store_default(proof, callable_, call, name, position, keyed, member)
+
+
+def _store_default(
+    proof: _Proof, callable_: _Callable, call: Node, name: str, position: int, keyed: list[int], member: Node
+) -> bool:
+    """Whether ``member`` is the entry's own stored property handed as the DEFAULT of a
+    documented library store read whose key position holds the entry's key
+    (``preferences.getBoolean(feature.key, feature.defaultValue)``): the signature types it,
+    it is what the store answers only when it holds nothing under the key, and reading it
+    runs no code."""
+    signature = _library_signature(call, callable_, proof.repo_dir, name)
+    if signature is None or signature.default != position or signature.key not in keyed:
+        return False
+    parts = member.named_children
+    return (
+        member.type == "navigation_expression"
+        and len(parts) == 2
+        and "".join(c.type for c in member.children if not c.is_named) == "."
+        and parts[1].type == "identifier"
+        and _entry_property(proof, _plain(parts[1]))
+    )
 
 
 def _key_read(
@@ -3956,6 +5750,678 @@ def _key_read(
     if found is not None:
         return _REFUSE
     return _KEY if place == "result" else _DISCARDED
+
+
+# --- the key a template may read, the entry's stored properties, and provider selectors ---
+#
+# Three shapes a provider chain is written in, each sound on its own (see the module
+# docstring of each helper): a log line whose template reads the same key from the SDK, the
+# entry's stored default handed to a store read, and a selector that picks one of several
+# providers, every one of which reads the key.
+
+#: ``(callable's where, spellings of its key, entry proof, entry parameter)`` for the
+#: callable being judged: what a template hole must hand an SDK read to be the SAME key
+#: (:func:`_log_read_hole`), and, in entry mode, which entry's stored properties a store
+#: read's default may be (:func:`_entry_default`).
+_SAME_KEY: ContextVar[tuple[tuple[str, int], frozenset[str], "_Proof | None", str] | None] = ContextVar("_SAME_KEY", default=None)
+
+
+class _same_key:
+    """Within a judgement of ``callable_``, the spellings of the key it is handed."""
+
+    def __init__(self, callable_: _Callable, texts: frozenset[str], proof: "_Proof | None" = None, parameter: str = "") -> None:
+        self._value = (callable_.where, texts, proof, parameter)
+        self._token = None
+
+    def __enter__(self) -> None:
+        self._token = _SAME_KEY.set(self._value)
+
+    def __exit__(self, *exc) -> None:
+        _SAME_KEY.reset(self._token)
+
+
+def _log_read_hole(hole: Node, callable_: _Callable, repo_dir: str | None) -> bool:
+    """Whether ``hole``, the one expression of a Kotlin ``${…}``, is a known SDK's read of an
+    already-fetched value (:data:`flag_cleanup.sdk_signatures.JVM_LOG_READS`) handed exactly
+    the key ``callable_`` is being judged for, on a receiver declared as the SDK's type and
+    imported from it: ``${remoteConfig.getString(feature.key)}``. Such a read changes nothing
+    a later read of the key answers, and prints a value whose ``toString`` is the library's."""
+    from flag_cleanup import sdk_signatures
+
+    same = _SAME_KEY.get()
+    if repo_dir is None or callable_.language != "kt" or same is None or same[0] != callable_.where:
+        return False
+    hole = _parenthesised(hole)
+    if hole.type != "call_expression" or len(hole.named_children) != 2 or hole.named_children[1].type != "value_arguments":
+        return False
+    callee = hole.named_children[0]
+    if callee.type != "navigation_expression" or "".join(c.type for c in callee.children if not c.is_named) != ".":
+        return False
+    arguments = hole.named_children[1].named_children
+    if len(arguments) != 1 or arguments[0].type != "value_argument" or len(arguments[0].named_children) != 1:
+        return False
+    if re.sub(r"\s+", "", _text(arguments[0].named_children[0])) not in same[1]:
+        return False
+    name = _call_name(hole, "kt")
+    if not name or not _typed_sdk_read(hole, callable_, repo_dir, name, 0, extensions=False, reads=sdk_signatures.jvm_log_reads):
+        return False
+    # A repository subclass of the SDK's type may override the read.
+    return not any(_repository_implements(repo_dir, r.type_name) for r in sdk_signatures.JVM_LOG_READS if name in r.reads)
+
+
+def _kotlin_type_node(repo_dir: str, name: str, package: str | None = None) -> Node | None:
+    """The one Kotlin type declaration of ``name`` in the repository (in ``package`` when
+    given), when the repository declares exactly one of any language and every file
+    spelling the name could be read, or None."""
+    from flag_cleanup import cross_file_kotlin
+
+    declarations, unknown = _all_declarations(repo_dir, name)
+    types = [d for d in declarations if d.kind == "type"]
+    if unknown or len(types) != 1 or types[0].java or (package is not None and (types[0].package != package or not types[0].top_level)):
+        return None
+    try:
+        text = Path(types[0].path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    node = cross_file_kotlin._parse(text).descendant_for_byte_range(types[0].at, types[0].at)
+    while node is not None and node.type != "class_declaration":
+        node = node.parent
+    return node if node is not None and node.start_byte == types[0].at else None
+
+
+def _names_repository_type(callable_: _Callable, simple: str, repo_dir: str) -> bool:
+    """Whether ``simple``, spelled in ``callable_``'s file, is the repository's one type of
+    that name: imported by name from its package, or in the caller's own package with no
+    import of the name (an explicit import or the own package outranks a star import)."""
+    declarations, unknown = _all_declarations(repo_dir, simple)
+    types = [d for d in declarations if d.kind == "type"]
+    if unknown or len(types) != 1 or not types[0].top_level:
+        return False
+    imported = callable_.imports.get(simple)
+    if imported is not None:
+        return imported == f"{types[0].package}.{simple}"
+    return types[0].package == callable_.package
+
+
+def _plain_property(declaration: Node) -> bool:
+    """Whether a Kotlin ``property_declaration`` is a ``val`` stored without a getter or delegate."""
+    kinds = {c.type for c in declaration.children}
+    return "val" in kinds and "getter" not in kinds and "setter" not in kinds and "property_delegate" not in kinds and "by" not in kinds
+
+
+def _entry_default(argument: Node, at: int, call: Node, callable_: _Callable, repo_dir: str) -> bool:
+    """Whether ``argument``, at ``at`` of a documented library store read, is that read's
+    default (:attr:`~flag_cleanup.sdk_signatures.LibraryMethod.default`) spelled as a property
+    the entry being judged stores: ``preferences.getBoolean(feature.key, feature.defaultValue)``.
+    The signature types it, and it is answered only when the store holds no value under the
+    key, so it cannot change which key is read."""
+    same = _SAME_KEY.get()
+    if same is None or same[0] != callable_.where or same[2] is None or callable_.language != "kt":
+        return False
+    proof, parameter = same[2], same[3]
+    signature = _library_signature(call, callable_, repo_dir, _call_name(call, "kt"))
+    if signature is None or signature.default != at:
+        return False
+    argument = _parenthesised(argument)
+    parts = argument.named_children
+    return (
+        argument.type == "navigation_expression"
+        and len(parts) == 2
+        and "".join(c.type for c in argument.children if not c.is_named) == "."
+        and parts[0].type == "identifier" and _plain(parts[0]) == parameter
+        and parts[1].type == "identifier"
+        and _entry_property(proof, _plain(parts[1]))
+    )
+
+
+def _entry_property(proof: _Proof, name: str) -> bool:
+    """Whether ``name`` is a property the entry's own enum stores: a ``val`` of its primary
+    constructor or of its body with no getter and no delegate, in an enum whose entries have
+    no bodies (one could override it). Reading it runs no code."""
+    if not proof.owner or name in proof.keys:
+        return False
+    memo = source_index.transform_memo("jvm_entry_accessors.entry_property")
+    key = (source_index.checkout_root(proof.repo_dir), proof.owner, proof.module, name)
+    if memo is not None and key in memo:
+        return memo[key]
+    found = False
+    node = _kotlin_type_node(proof.repo_dir, proof.owner, proof.module)
+    body = next((c for c in node.named_children if c.type == "enum_class_body"), None) if node is not None else None
+    if node is not None and body is not None and not any(
+        e.type == "enum_entry" and any(c.type == "class_body" for c in e.named_children) for e in body.named_children
+    ):
+        constructor = next((c for c in node.named_children if c.type == "primary_constructor"), None)
+        for parameter in _walk_nodes(constructor) if constructor is not None else ():
+            if parameter.type != "class_parameter":
+                continue
+            ident = next((c for c in parameter.named_children if c.type == "identifier"), None)
+            if ident is not None and _plain(ident) == name:
+                found = "val" in {c.type for c in parameter.children}
+        for member in body.named_children:
+            if member.type == "property_declaration" and _kotlin_property(member, name) is not None:
+                found = _plain_property(member)
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+#: Standard-library collection types and factories a selector's providers may be held in.
+_SELECTOR_COLLECTIONS = frozenset(
+    {"List", "MutableList", "ArrayList", "CopyOnWriteArrayList", "Collection", "MutableCollection", "Iterable",
+     "Set", "MutableSet", "HashSet", "LinkedHashSet", "CopyOnWriteArraySet"}
+)
+_SELECTOR_FACTORIES = frozenset({"listOf", "mutableListOf", "arrayListOf", "setOf", "mutableSetOf", "hashSetOf", "linkedSetOf"})
+#: The standard-library steps a selector chain is made of; a repository function of one of
+#: these names may be what a call runs, and refuses.
+_SELECTOR_STEPS = frozenset({"filter", "sortedBy", "sortedByDescending", "first", "firstOrNull"})
+
+
+def _selector(proof: _Proof, callable_: _Callable, parameter: str, depth: int, stack: tuple[tuple[str, int], ...]) -> bool | None:
+    """The verdict on a Kotlin provider selector, or None when the body is not one::
+
+        <providers>.filter { it.<m>(p) }
+            [.sortedBy(E::<prop>) | .sortedByDescending { it.<prop> } ...]
+            .firstOrNull()?.<n>(p) [?: p.<stored property> | ?: <boolean literal>]
+
+    (``.first().<n>(p)`` too), as the whole expression body or the one ``return``. It
+    passes when ``providers`` is a property of a standard collection of a repository
+    interface ``E`` that no lambda can implement; every repository implementation of ``E``'s
+    ``n`` passes this proof handed the entry (so whichever provider answers reads the key);
+    every implementation of ``m`` is a pure predicate (:func:`_predicate_refusal`); a sort key
+    is a property every declaration of which is stored, of a plain type; and the repository
+    declares no function of a step's name. Anything else in that shape refuses."""
+    expression = _sole_expression(callable_)
+    if expression is None:
+        return None
+    fallback = None
+    if expression.type == "binary_expression" and _operator(expression) == "?:" and len(expression.named_children) == 2:
+        expression, fallback = expression.named_children
+    steps = _chain_steps(expression)
+    if steps is None or steps[0][0] != "filter":
+        return None
+    # From here on the body IS a selector: any departure refuses.
+    collection = steps[0][3]
+    forward_name, forward_operator, forward_args, _r = steps[-1]
+    pick_name, pick_operator, pick_args, _r2 = steps[-2] if len(steps) >= 3 else ("", "", None, None)
+    # Only `firstOrNull()`: `first()` throws when no provider answers, and a fold would
+    # remove that failure.
+    if pick_name != "firstOrNull" or pick_args is None or pick_args.named_children:
+        return False
+    if forward_operator != "?." or not _sole_argument_is(forward_args, parameter):
+        return False
+    if fallback is None or not _selector_fallback(proof, fallback, parameter):
+        return False  # `Boolean?` is no read of the key
+    element = _selector_element(collection, callable_, proof.repo_dir)
+    if element is None or _selector_imports(callable_, collection, proof.repo_dir):
+        return False
+    declared = _scan(proof.repo_dir, frozenset(_SELECTOR_STEPS), None, tolerant=True)
+    if declared.unparsed or any(c.named(n) for c in declared.callables for n in _SELECTOR_STEPS):
+        return False
+    filter_args = steps[0][2]
+    predicate = _filter_predicate(filter_args, parameter)
+    if predicate is None:
+        return False
+    for name, operator, arguments, _receiver in steps[1:-2]:
+        if name not in ("sortedBy", "sortedByDescending") or operator != "." or not _sort_key(arguments, element, proof):
+            return False
+    for member, check in ((predicate, "predicate"), (forward_name, "forward")):
+        callees = _scan(proof.repo_dir, frozenset({member}), None)
+        if callees.unparsed:
+            return False
+        types, complete = _closure_of(proof, element)
+        if not complete or not _member_declared(proof, callees, types, member, 0):
+            return False
+        judged = False
+        for callee in _reached(proof, callees, _Target(element), member, 0):
+            if not callee.parameters:
+                continue
+            kind = callee.parameters[0][1]
+            if kind in proof.accepting:
+                if len(callee.parameters) != 1:
+                    return False  # another parameter's default may run code on every call
+                if check == "forward":
+                    if not _judge(proof, callees, callee, 0, depth + 1, stack + (callable_.where,)):
+                        return False
+                elif _predicate_refusal(proof, callee) is not None:
+                    return False
+                judged = True
+            elif kind in _CLOSED or (kind != _UNKNOWN and _declared_type(proof.repo_dir, kind)):
+                continue  # the entry cannot be passed to it
+            else:
+                return False
+        if not judged:
+            return False
+    return True
+
+
+#: Where an explicit import of a selector's collection type or factory may come from: the
+#: packages Kotlin's default imports take them from.
+_SELECTOR_PACKAGES = frozenset({"java.util", "java.util.concurrent", "kotlin.collections"})
+
+
+def _selector_imports(callable_: _Callable, collection: Node, repo_dir: str) -> bool:
+    """Whether the caller's file may bind a selector step, its collection type or its
+    factory to something other than the standard library's: an explicit or star import
+    outranks the default imports. Any star import refuses, as does an explicit import of a
+    step's name (``filter``, ``firstOrNull``, …), or of the collection's written type or
+    initialiser from a package other than ``java.util``, ``java.util.concurrent`` or
+    ``kotlin.collections``."""
+    from flag_cleanup import cross_file_kotlin
+
+    root = _file_root(callable_.node)
+    for imp in (c for c in root.named_children if c.type == "import"):
+        if _text(imp).rstrip().endswith("*"):
+            return True
+    names = set(_SELECTOR_STEPS)
+    if collection.type == "navigation_expression" and len(collection.named_children) == 2:
+        collection = collection.named_children[1]
+    found = _kotlin_binding(_plain(collection), collection, repo_dir) if collection.type == "identifier" else None
+    holder = found.declaration if found is not None else None
+    if holder is None:
+        return True
+    variable = next((c for c in holder.named_children if c.type == "variable_declaration"), None)
+    written = next((c for c in variable.named_children if c.type == "user_type"), None) if variable is not None else None
+    for node in (written, found.value):
+        head = node.named_children[0] if node is not None and node.named_children else None
+        if head is not None and head.type == "identifier":
+            names.add(_plain(head))
+    for imp in cross_file_kotlin._imports(root):
+        if imp.local not in names:
+            continue
+        if imp.local in _SELECTOR_STEPS or imp.target.rsplit(".", 1)[-1] != imp.local:
+            return True
+        if imp.target.rsplit(".", 1)[0] not in _SELECTOR_PACKAGES:
+            return True
+    return False
+
+
+def _sole_expression(callable_: _Callable) -> Node | None:
+    """The one expression a Kotlin body is: an expression body, or a block holding only a
+    ``return`` of it."""
+    body = callable_.body
+    if body is None or body.type != "function_body":
+        return None
+    parts = [c for c in body.named_children if c.type not in _JVM_COMMENTS]
+    if any(c.type == "=" for c in body.children):
+        return _parenthesised(parts[0]) if len(parts) == 1 else None
+    statements = _body_statements(callable_)
+    if statements is None or len(statements) != 1 or statements[0].type != "return_expression":
+        return None
+    values = statements[0].named_children
+    return _parenthesised(values[0]) if len(values) == 1 else None
+
+
+def _chain_steps(expression: Node) -> list[tuple[str, str, Node | None, Node]] | None:
+    """A chain of member calls ``r.a(…).b { … }?.c(…)``, first step first, as
+    ``(name, operator, value_arguments or annotated_lambda, receiver)``; None for anything
+    else (a call with both, an index, a property)."""
+    steps: list[tuple[str, str, Node | None, Node]] = []
+    node = expression
+    while node.type == "call_expression" and len(node.named_children) == 2:
+        callee, arguments = node.named_children
+        if callee.type != "navigation_expression" or len(callee.named_children) != 2 or arguments.type not in ("value_arguments", "annotated_lambda"):
+            return None
+        receiver, member = callee.named_children
+        if member.type != "identifier":
+            return None
+        steps.append((_plain(member), "".join(c.type for c in callee.children if not c.is_named), arguments, receiver))
+        node = receiver
+    if not steps:
+        return None
+    steps.reverse()
+    return steps
+
+
+def _sole_argument_is(arguments: Node | None, parameter: str) -> bool:
+    if arguments is None or arguments.type != "value_arguments":
+        return False
+    listed = arguments.named_children
+    return (
+        len(listed) == 1 and listed[0].type == "value_argument" and len(listed[0].named_children) == 1
+        and listed[0].named_children[0].type == "identifier" and _plain(listed[0].named_children[0]) == parameter
+    )
+
+
+def _selector_fallback(proof: _Proof, fallback: Node, parameter: str) -> bool:
+    """``?: true``/``?: false``, or ``?: p.<a property the entry stores>``."""
+    fallback = _parenthesised(fallback)
+    if fallback.type == "identifier":
+        return _plain(fallback) in ("true", "false")
+    parts = fallback.named_children
+    return (
+        fallback.type == "navigation_expression"
+        and len(parts) == 2
+        and "".join(c.type for c in fallback.children if not c.is_named) == "."
+        and parts[0].type == "identifier" and _plain(parts[0]) == parameter
+        and parts[1].type == "identifier" and _entry_property(proof, _plain(parts[1]))
+    )
+
+
+def _selector_element(collection: Node, callable_: _Callable, repo_dir: str) -> str | None:
+    """The element type of the collection a selector filters: a property (``this.`` or
+    bare) declared with, or initialised by, a standard collection type or factory of one
+    repository interface no lambda can implement."""
+    if collection.type == "navigation_expression" and len(collection.named_children) == 2 and collection.named_children[0].type == "this_expression":
+        collection = collection.named_children[1]
+    if collection.type != "identifier":
+        return None
+    found = _kotlin_binding(_plain(collection), collection, repo_dir)
+    holder = found.declaration if found is not None else None
+    if found is None or found.aliased or holder is None or holder.type != "property_declaration" or not _plain_property(holder):
+        return None
+    variable = next((c for c in holder.named_children if c.type == "variable_declaration"), None)
+    written = next((c for c in variable.named_children if c.type == "user_type"), None) if variable is not None else None
+    # Whatever the declared type, the list is what the initialiser builds: it must be a
+    # standard factory or collection class called with no arguments, which no repository
+    # declaration of that name can stand for (a repository `ArrayList` subclass's
+    # `iterator()` would run on every `filter`).
+    value = found.value
+    if value is None or value.type != "call_expression" or not value.named_children:
+        return None
+    maker = value.named_children[0]
+    arguments_node = next((c for c in value.named_children if c.type == "value_arguments"), None)
+    if (
+        maker.type != "identifier"
+        or _plain(maker) not in (_SELECTOR_COLLECTIONS | _SELECTOR_FACTORIES)
+        or arguments_node is None
+        or arguments_node.named_children
+        or any(c.type == "annotated_lambda" for c in value.named_children)
+        or _repository_type(repo_dir, _plain(maker))
+    ):
+        return None
+    declared = _scan(repo_dir, frozenset({_plain(maker)}), None, tolerant=True)
+    if declared.unparsed or any(c.named(_plain(maker)) for c in declared.callables):
+        return None
+    if written is None:
+        written = value  # `CopyOnWriteArrayList<E>()`, `mutableListOf<E>()`
+    head = written.named_children[0] if written.named_children else None
+    arguments = next((c for c in written.named_children if c.type == "type_arguments"), None)
+    if head is None or head.type != "identifier" or arguments is None:
+        return None
+    outer = _plain(head)
+    if outer not in (_SELECTOR_COLLECTIONS | _SELECTOR_FACTORIES) or _repository_type(repo_dir, outer):
+        return None
+    if written.type == "call_expression" and outer not in _SELECTOR_FACTORIES and not outer[:1].isupper():
+        return None
+    projections = [c for c in arguments.named_children if c.type == "type_projection"]
+    if len(projections) != 1:
+        return None
+    inner = projections[0].named_children
+    if len(inner) != 1 or inner[0].type != "user_type" or len(inner[0].named_children) != 1:
+        return None
+    element = _plain(inner[0].named_children[0])
+    node = _kotlin_type_node(repo_dir, element)
+    if node is None or not _is_interface(node) or _kotlin_is_sam(node) or not _names_repository_type(callable_, element, repo_dir):
+        return None
+    if _spells_class_literal(repo_dir, element):
+        return None
+    return element
+
+
+def _spells_class_literal(repo_dir: str, name: str) -> bool:
+    """Whether any Kotlin or Java file spells ``name::class`` or ``name.class``: a dynamic
+    proxy or reflection may build an implementation no declaration shows."""
+    pattern = re.compile(rf"(?<![\w.]){re.escape(name)}\s*(?:::\s*class|\.\s*class)\b")
+    for source in source_index.files(repo_dir, (".kt", ".kts", ".java"), with_ignored=True):
+        try:
+            if pattern.search(Path(source.path).read_text(encoding="utf-8", errors="replace")):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _filter_predicate(arguments: Node | None, parameter: str) -> str | None:
+    """``m`` of ``filter { it.m(p) }`` or ``filter { x -> x.m(p) }``, or None."""
+    if arguments is None or arguments.type != "annotated_lambda":
+        return None
+    literal = next((c for c in arguments.named_children if c.type == "lambda_literal"), None)
+    if literal is None:
+        return None
+    parts = [c for c in literal.named_children if c.type not in _JVM_COMMENTS]
+    receiver_name = "it"
+    if parts and parts[0].type == "lambda_parameters":
+        names = [c for c in parts[0].named_children if c.type == "variable_declaration"]
+        ident = next((c for c in names[0].named_children if c.type == "identifier"), None) if len(names) == 1 else None
+        if ident is None or len(parts[0].named_children) != 1 or len(names[0].named_children) != 1:
+            return None
+        receiver_name = _plain(ident)
+        parts = parts[1:]
+    if len(parts) == 1 and parts[0].type == "statements":
+        parts = list(parts[0].named_children)
+    if len(parts) != 1 or receiver_name == parameter:
+        return None
+    steps = _chain_steps(parts[0])
+    if steps is None or len(steps) != 1:
+        return None
+    name, operator, call_arguments, receiver = steps[0]
+    if operator != "." or receiver.type != "identifier" or _plain(receiver) != receiver_name or not _sole_argument_is(call_arguments, parameter):
+        return None
+    return name
+
+
+def _sort_key(arguments: Node | None, element: str, proof: _Proof) -> bool:
+    """``(E::prop)`` or ``{ it.prop }`` / ``{ x -> x.prop }``, ``prop`` a property every
+    declaration of which is stored and the element type's of a plain type."""
+    if arguments is None:
+        return False
+    prop = None
+    if arguments.type == "value_arguments":
+        listed = arguments.named_children
+        reference = listed[0].named_children[0] if len(listed) == 1 and listed[0].type == "value_argument" and len(listed[0].named_children) == 1 else None
+        if (
+            reference is not None and reference.type == "navigation_expression" and len(reference.named_children) == 2
+            and "".join(c.type for c in reference.children if not c.is_named) == "::"
+            and reference.named_children[0].type == "identifier" and _plain(reference.named_children[0]) == element
+            and reference.named_children[1].type == "identifier"
+        ):
+            prop = _plain(reference.named_children[1])
+    elif arguments.type == "annotated_lambda":
+        literal = next((c for c in arguments.named_children if c.type == "lambda_literal"), None)
+        parts = [c for c in literal.named_children if c.type not in _JVM_COMMENTS] if literal is not None else []
+        receiver_name = "it"
+        if parts and parts[0].type == "lambda_parameters":
+            names = [c for c in parts[0].named_children if c.type == "variable_declaration"]
+            ident = next((c for c in names[0].named_children if c.type == "identifier"), None) if len(names) == 1 else None
+            if ident is None:
+                return False
+            receiver_name = _plain(ident)
+            parts = parts[1:]
+        if len(parts) == 1 and parts[0].type == "statements":
+            parts = list(parts[0].named_children)
+        if (
+            len(parts) == 1 and parts[0].type == "navigation_expression" and len(parts[0].named_children) == 2
+            and "".join(c.type for c in parts[0].children if not c.is_named) == "."
+            and parts[0].named_children[0].type == "identifier" and _plain(parts[0].named_children[0]) == receiver_name
+            and parts[0].named_children[1].type == "identifier"
+        ):
+            prop = _plain(parts[0].named_children[1])
+    return prop is not None and _stored_everywhere(proof.repo_dir, element, prop)
+
+
+def _stored_everywhere(repo_dir: str, element: str, prop: str) -> bool:
+    """Whether reading ``prop`` off any ``element`` runs no code: the interface declares it
+    as a ``val`` of a plain final type (so an override has that type too), every Kotlin
+    property of the name in the repository is stored (no getter, no delegate; a constructor
+    property cannot have one), and no Java file declares a getter of it, the only way a Java
+    class implements a Kotlin property."""
+    node = _kotlin_type_node(repo_dir, element)
+    body = next((c for c in node.named_children if c.type == "class_body"), None) if node is not None else None
+    own = [m for m in (body.named_children if body is not None else ()) if m.type == "property_declaration" and _kotlin_property(m, prop) is not None]
+    if len(own) != 1 or not _plain_property(own[0]):
+        return False
+    variable = next((c for c in own[0].named_children if c.type == "variable_declaration"), None)
+    written = next((c for c in variable.named_children if c.type == "user_type"), None) if variable is not None else None
+    if written is None or _text(written) not in _JVM_PLAIN_TYPES or _repository_type(repo_dir, _text(written)):
+        return False
+    declarations, unknown = _all_declarations(repo_dir, prop)
+    if unknown:
+        return False
+    getter = re.compile(rf"\b(?:get|is){re.escape(prop[:1].upper() + prop[1:])}\s*\(")
+    for source in source_index.files(repo_dir, (".java",), with_ignored=True):
+        try:
+            if getter.search(Path(source.path).read_text(encoding="utf-8", errors="replace")):
+                return False
+        except OSError:
+            return False
+    for decl in declarations:
+        if decl.java or decl.kind != "value":
+            continue  # Java implements a Kotlin property only through the getter checked above
+        try:
+            text = Path(decl.path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        from flag_cleanup import cross_file_kotlin
+
+        at = cross_file_kotlin._parse(text).descendant_for_byte_range(decl.at, decl.at)
+        while at is not None and at.type not in ("property_declaration", "class_parameter", "parameter", "variable_declaration", "enum_entry"):
+            at = at.parent
+        if at is not None and at.type == "property_declaration" and at.start_byte == decl.at and not _plain_property(at):
+            return False
+    return True
+
+
+def _entry_reference(node: Node, proof: _Proof, callee: _Callable) -> bool:
+    """``Owner.NAME``: an entry of the proof's own enum, the owner spelled by its simple name,
+    naming the repository's enum in the file (:func:`_names_repository_type`) and bound to
+    no value at that site."""
+    node = _parenthesised(node)
+    parts = node.named_children
+    return (
+        bool(proof.owner)
+        and node.type == "navigation_expression"
+        and len(parts) == 2
+        and "".join(c.type for c in node.children if not c.is_named) == "."
+        and parts[0].type == "identifier" and _plain(parts[0]) == proof.owner
+        and parts[1].type == "identifier"
+        and _plain(parts[1]) in _enum_entries(proof)
+        and _kotlin_binding(proof.owner, node, proof.repo_dir) is None
+        and _names_repository_type(callee, proof.owner, proof.repo_dir)
+    )
+
+
+def _enum_entries(proof: _Proof) -> frozenset[str]:
+    """The entry names of the proof's own Kotlin enum (not a companion's property, whose
+    getter may run code)."""
+    node = _kotlin_type_node(proof.repo_dir, proof.owner, proof.module)
+    body = next((c for c in node.named_children if c.type == "enum_class_body"), None) if node is not None else None
+    names = set()
+    for entry in body.named_children if body is not None else ():
+        ident = next((c for c in entry.named_children if c.type == "identifier"), None) if entry.type == "enum_entry" else None
+        if ident is not None:
+            names.add(_plain(ident))
+    return frozenset(names)
+
+
+def _predicate_refusal(proof: _Proof, callee: _Callable) -> str | None:
+    """Why a selector's predicate, handed the entry first, may have an effect or depend on more
+    than which entry it is, or None. A body-less declaration passes unless a lambda can
+    implement it. A body is log lines (:func:`_jvm_sink`) and then one value, built only
+    from boolean literals, ``!``/``&&``/``||``, ``if``/``when`` over those, the entry
+    compared with an entry of its own enum (``p == Owner.X``, ``when (p) { Owner.X -> … }``:
+    an enum's ``equals`` is final), and a documented library read or lookup of a store
+    (``preferences.contains(p.key)``) handed the entry's key."""
+    parameter = callee.parameters[0][0]
+    if not parameter or _default_mentions(callee, parameter):
+        return "mentions the entry in a default argument"
+    if callee.language != "kt":
+        return "is not Kotlin"
+    if callee.body is None:
+        return "may be implemented by a lambda" if callee.sam else None
+    statements = _body_statements(callee)
+    if statements is None:
+        return "has a body this cannot read as statements"
+    if statements:
+        *sides, final = statements
+        if final.type != "return_expression" or len(final.named_children) != 1:
+            return "does not end in a return of one value"
+        value = final.named_children[0]
+        for side in sides:
+            if side.type not in ("call_expression",) or not _jvm_sink(side, callee, proof.repo_dir, frozenset()):
+                return f"runs `{_text(side)[:60]}`"
+            if any(n.type == "identifier" and _plain(n) == parameter for n in _walk_nodes(side)):
+                return "logs the entry"
+    else:
+        value = _sole_expression(callee)
+        if value is None:
+            return "has a body this cannot read"
+    with _same_key(callee, frozenset(f"{parameter}.{k}" for k in proof.keys), proof, parameter):
+        return None if _pure_predicate(value, callee, parameter, proof) else f"returns `{_text(value)[:60]}`"
+
+
+def _pure_predicate(node: Node, callee: _Callable, parameter: str, proof: _Proof) -> bool:
+    node = _parenthesised(node)
+    kind = node.type
+    if kind == "identifier":
+        return _plain(node) in ("true", "false")
+    if kind == "unary_expression":
+        return _operator(node) == "!" and len(node.named_children) == 1 and _pure_predicate(node.named_children[0], callee, parameter, proof)
+    if kind == "binary_expression" and len(node.named_children) == 2:
+        operator = _operator(node)
+        left, right = (_parenthesised(c) for c in node.named_children)
+        if operator in ("&&", "||"):
+            return _pure_predicate(left, callee, parameter, proof) and _pure_predicate(right, callee, parameter, proof)
+        if operator in ("==", "!=", "===", "!=="):
+            for one, other in ((left, right), (right, left)):
+                if one.type == "identifier" and _plain(one) == parameter and _entry_reference(other, proof, callee):
+                    return True
+        return False
+    if kind == "if_expression":
+        parts = node.named_children
+        if len(parts) != 3 or "else" not in {c.type for c in node.children}:
+            return False
+        branches = [_single_expression(b) for b in parts[1:]]
+        return _pure_predicate(parts[0], callee, parameter, proof) and all(
+            b is not None and _pure_predicate(b, callee, parameter, proof) for b in branches
+        )
+    if kind == "when_expression":
+        subject = next((c for c in node.named_children if c.type == "when_subject"), None)
+        if subject is not None:
+            inner = [c for c in subject.named_children if c.type not in _JVM_COMMENTS]
+            if len(inner) != 1 or inner[0].type != "identifier" or _plain(inner[0]) != parameter:
+                return False
+        entries = [c for c in node.named_children if c.type == "when_entry"]
+        if not entries or not any("else" in {c.type for c in e.children} for e in entries):
+            return False
+        for entry in entries:
+            parts = [c for c in entry.named_children if c.type not in _JVM_COMMENTS]
+            if not parts:
+                return False
+            *conditions, body = parts
+            for condition in conditions:
+                if condition.type == "when_condition" and len(condition.named_children) == 1:
+                    condition = condition.named_children[0]
+                if subject is not None and not _entry_reference(condition, proof, callee):
+                    return False
+                if subject is None and not _pure_predicate(condition, callee, parameter, proof):
+                    return False
+            branch = _single_expression(body) if body.type in ("control_structure_body", "block") else body
+            if branch is None or not _pure_predicate(branch, callee, parameter, proof):
+                return False
+        return True
+    if kind == "call_expression":
+        name = _call_name(node, "kt")
+        receiver = _receiver_node(node, "kt")
+        if not name or receiver is None or any(c.type == "annotated_lambda" for c in node.named_children):
+            return False
+        if any(n.type == "identifier" and _plain(n) == parameter for n in _walk_nodes(receiver)):
+            return False
+        signature = _library_signature(node, callee, proof.repo_dir, name)
+        if signature is None or signature.returns != "boolean":
+            return False
+        position = signature.key if signature.key is not None else signature.lookup
+        if position is None:
+            return False
+        texts = _SAME_KEY.get()[1]
+        for at, argument in enumerate(_arguments(node, "kt")):
+            spelled = re.sub(r"\s+", "", _text(argument))
+            if at == position:
+                if spelled not in texts:
+                    return False
+            elif not _inert_value(argument, callee, frozenset(), proof.repo_dir):
+                return False
+        return True
+    return False
 
 
 # --- the entry point ----------------------------------------------------------
@@ -4001,7 +6467,7 @@ def _takes_entry(
     accepting, complete = _enum_closure(repo_dir, owner, module)
     if not complete:
         return False
-    proof = _Proof(repo_dir, accepting, _key_names(keys))
+    proof = _Proof(repo_dir, accepting, _key_names(keys), owner=owner, module=module)
     judged = False
     for callable_ in scan.callables:
         if not callable_.named(accessor) or not callable_.parameters:

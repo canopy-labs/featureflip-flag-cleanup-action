@@ -308,6 +308,19 @@ inputs:
       changes nothing.
     required: false
     default: ''
+  trusted-loggers:
+    description: >-
+      Go only, for now. Comma-separated logging entry points you declare
+      harmless, each the import path of a package and the function that is its
+      logging entry point joined by a dot, such as
+      `github.com/acme/app/pkg/logger.L` for `logger.L().Warn(ctx, msg, …)`.
+      A call rooted at one, through an import of exactly that path, counts as
+      a logging call when a wrapper is judged; what it is handed is still
+      judged. On your word, not a proof: if such a call can change what a
+      flag read returns, the removal is wrong. Empty (the default) changes
+      nothing.
+    required: false
+    default: ''
   key-aliases:
     description: >-
       For code whose flag keys are spelled differently from the keys in
@@ -508,6 +521,7 @@ runs:
     FEATUREFLIP_SIDE_EFFECT_FREE_CALLS: ${{ inputs.side-effect-free-calls }}
     FEATUREFLIP_TEST_SETTERS: ${{ inputs.test-setters }}
     FEATUREFLIP_TRUSTED_ACCESSORS: ${{ inputs.trusted-accessors }}
+    FEATUREFLIP_TRUSTED_LOGGERS: ${{ inputs.trusted-loggers }}
     FEATUREFLIP_KEY_ALIASES: ${{ inputs.key-aliases }}
     FEATUREFLIP_FLAG_MAPS: ${{ inputs.flag-maps }}
     FEATUREFLIP_WORKSPACE_PACKAGES: ${{ inputs.workspace-packages }}

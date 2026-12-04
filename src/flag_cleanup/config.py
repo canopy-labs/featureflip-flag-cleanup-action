@@ -213,6 +213,11 @@ class Config:
     #: exactly one of them is not judged by the key proof. Their word, not a proof;
     #: see :mod:`flag_cleanup.trusted_accessors`.
     trusted_accessors: tuple[str, ...] = ()
+    #: Go only, for now: logging entry points the customer declares harmless, as
+    #: ``<import path>.<Function>`` (``github.com/acme/app/pkg/logger.L``). A call
+    #: rooted at one (``logger.L().Warn(…)``) counts as a logging call for the key
+    #: proof. Their word, not a proof; see :mod:`flag_cleanup.trusted_loggers`.
+    trusted_loggers: tuple[str, ...] = ()
     #: Most pull requests one run may propose; ``0`` means no limit. A bound on
     #: blast radius rather than on correctness — see :data:`DEFAULT_MAX_PRS`.
     max_prs: int = DEFAULT_MAX_PRS
@@ -394,6 +399,7 @@ class Config:
             trusted_accessors=_parse_trusted_accessors(
                 _get(env, "FEATUREFLIP_TRUSTED_ACCESSORS", ""), accessors
             ),
+            trusted_loggers=_parse_trusted_loggers(_get(env, "FEATUREFLIP_TRUSTED_LOGGERS", "")),
             gates=gates,
             ignore=frozenset(_split_csv(_get(env, "FEATUREFLIP_IGNORE", ""), default=())),
             flags=frozenset(_split_csv(_get(env, "FEATUREFLIP_FLAGS", ""), default=())),
@@ -645,6 +651,25 @@ def _parse_trusted_accessors(value: str, accessors: tuple[str, ...]) -> tuple[st
             "FEATUREFLIP_TRUSTED_ACCESSORS value(s) "
             f"{', '.join(repr(name) for name in unknown)} end in a name that is not "
             "among FEATUREFLIP_ACCESSORS; a trusted accessor must also be an accessor"
+        )
+    return tuple(dict.fromkeys(names))
+
+
+def _parse_trusted_loggers(value: str) -> tuple[str, ...]:
+    """Split and validate ``FEATUREFLIP_TRUSTED_LOGGERS``: ``<import path>.<Function>``
+    entries (``github.com/acme/app/pkg/logger.L``). A bare name (``logger.L`` is read as
+    the import path ``logger``) would match no import, so trust nothing, silently: the
+    path must be one an import can spell, and the function a Go identifier."""
+    from flag_cleanup import trusted_loggers
+
+    names = _split_csv(value, default=())
+    invalid = [name for name in names if not trusted_loggers.PATTERN.match(name)]
+    if invalid:
+        raise ConfigError(
+            "unsupported FEATUREFLIP_TRUSTED_LOGGERS value(s): "
+            f"{', '.join(repr(name) for name in invalid)}; each must be the import path "
+            "of a Go package and the name of its logging function, joined by a dot "
+            "(`github.com/acme/app/pkg/logger.L`)"
         )
     return tuple(dict.fromkeys(names))
 

@@ -5676,7 +5676,7 @@ def _enum_escapes(
         base = items[0]
         if base.type == "identifier":
             return _text(base) == "__filename" and not any(
-                _text(n) == "__filename" for n in ts_syntax.binding_nodes(root)
+                _text(n) == "__filename" for n in ts_syntax.all_binding_nodes(root)
             )
         if base.type != "member_expression":
             return False

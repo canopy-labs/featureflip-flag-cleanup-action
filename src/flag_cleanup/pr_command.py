@@ -58,6 +58,7 @@ from flag_cleanup import (
     source_index,
     ts_key_names,
     ts_workspace,
+    trusted_loggers,
     call_site_comments,
     comment_sentences,
     stale_comments,
@@ -619,7 +620,7 @@ def _regenerate(
             config.code_keys()
         ), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), orchestrate.piranha_transform(
+        ), trusted_loggers.declaring(config.trusted_loggers), orchestrate.piranha_transform(
             candidate, config, ledger, known_flag_keys
         ) as (
             diff,

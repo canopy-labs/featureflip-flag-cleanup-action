@@ -2534,7 +2534,16 @@ def _stands_in(node: Node, name: str, locals_: set[str]) -> bool:
         if value is not None and value.type == "await_expression":
             value = next((c for c in value.named_children if c.type != "comment"), None)
         function = value.child_by_field_name("function") if value is not None and value.type == "call_expression" else None
-        return function is not None and (function.type == "import" or _text(function) == "require")
+        if function is not None and (function.type == "import" or _text(function) == "require"):
+            return True
+        if value is None or value.type != "call_expression":
+            return False
+        from flag_cleanup.ts_driven_clients import made_load_ids
+
+        root = value
+        while root.parent is not None:
+            root = root.parent
+        return value.id in made_load_ids(root)  # a `require` `createRequire` made
     return False
 
 
@@ -4590,7 +4599,7 @@ def _loader_index(files: ts_scope.Files) -> tuple[dict[str, set[str]], dict[str,
             continue
         if loader.endswith(ts_scope.FAMILY_EXTENSIONS):
             parsed = files.file(loader, text)
-            specs = _loaded_specifiers(parsed.root) if parsed is not None else []
+            specs = _loaded_specifiers(parsed.root, loader) if parsed is not None else []
         else:
             specs = [m.group(2) for m in _LOADS.finditer(text)]
         resolved_loader = str(Path(loader).resolve())
@@ -4608,7 +4617,16 @@ def _loader_index(files: ts_scope.Files) -> tuple[dict[str, set[str]], dict[str,
 _LOAD_CALLS = frozenset({"require", "import", "jest.requireActual", "vi.importActual", "jest.requireMock", "vi.importMock"})
 
 
-def _loaded_specifiers(root: Node) -> list[str]:
+def _loaded_specifiers(root: Node, path: str | None = None) -> list[str]:
+    """Every literal specifier the parsed script loads, as the driven-client
+    walk reads loads (:func:`flag_cleanup.ts_driven_clients._known_loads`:
+    a template or a specifier built from literals, a runner loader on any
+    name the file binds a runner to, a ``require`` ``createRequire`` made
+    from this file) as well as the plain ones below. One reader for every
+    consumer: a load one of them reads and another does not is a module
+    the other takes for unloaded."""
+    from flag_cleanup.ts_driven_clients import _known_loads
+
     found: list[str] = []
     for node in cross_file_keys.walk(root):
         if node.type in ("import_statement", "export_statement"):
@@ -4635,7 +4653,7 @@ def _loaded_specifiers(root: Node) -> list[str]:
             spec = ts_mock_config.plain_string(arguments[0]) if arguments else None
             if spec is not None:
                 found.append(spec)
-    return found
+    return list(dict.fromkeys([*found, *_known_loads(root, path=path)[0]]))
 
 
 def _spells_key(file: ts_scope.File, key: str, accessors: Set[str]) -> bool:
@@ -4670,10 +4688,21 @@ def _loads_package(file: ts_scope.File, name: str, bound: Set[str]) -> bool:
     a ``require("<name>")`` that is not the whole value of a declaration
     whose names :func:`_package_bindings` already holds (``const ph =
     require("posthog-js")`` is judged by its uses)."""
+    from flag_cleanup.ts_driven_clients import _made_loads
+
+    # A `require` that `createRequire` made loads like `require`; its result
+    # is not followed into bindings, so any such load of the package counts.
+    made = _made_loads(file)
     for node in cross_file_keys.walk(file.root):
         if node.type != "call_expression":
             continue
         function = node.child_by_field_name("function")
+        if node.id in made:
+            arguments = mock_stubs.ts_arguments(node)
+            spec = ts_mock_config.plain_string(arguments[0]) if arguments else None
+            if spec is None or _names_package(spec, name):
+                return True
+            continue
         if function is None or not (function.type == "import" or (function.type == "identifier" and _text(function) == "require")):
             continue
         arguments = mock_stubs.ts_arguments(node)
@@ -5230,9 +5259,12 @@ def _commonjs_barrel_sources(held: ts_scope.File) -> list[str | None]:
     and ``Object.assign(module.exports, require(s))``. ``None`` for a
     ``require`` whose specifier is not a literal."""
     found: list[str | None] = []
+    from flag_cleanup.ts_driven_clients import made_load_ids
+
+    made = made_load_ids(held.root) if "createRequire" in held.source else frozenset()
 
     def required(node: Node | None) -> bool:
-        if node is None or node.type != "call_expression" or mock_stubs.ts_callee(node) != "require":
+        if node is None or node.type != "call_expression" or (mock_stubs.ts_callee(node) != "require" and node.id not in made):
             return False
         arguments = mock_stubs.ts_arguments(node)
         found.append(cross_file_ts._string_value(arguments[0]) if len(arguments) == 1 else None)

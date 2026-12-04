@@ -945,6 +945,9 @@ class KeyProfile:
         return found, unparsed
 
     def uses(self, declaration, parameter: str) -> list[Node]:
+        from flag_cleanup import go_handle_keys
+
+        go_handle_keys.note_parameter(declaration, parameter)
         body = declaration.body
         return [
             node
@@ -967,6 +970,25 @@ class KeyProfile:
                 return True
             parent = parent.parent
         return False
+
+    def carrying(self, declaration, position: int):
+        """While ``declaration`` is judged at ``position``: the typed handle its key
+        parameter holds, if proven (:mod:`flag_cleanup.go_handle_keys`)."""
+        from flag_cleanup import go_handle_keys
+
+        return go_handle_keys.judging(go_handle_keys.handle_of(self, declaration, position))
+
+    def inert_parameter(self, declaration, parameter: str) -> bool:
+        from flag_cleanup import go_handle_keys
+
+        return go_handle_keys.bare_inert(declaration, parameter)
+
+    def handle_use(self, node: Node, declaration):
+        """``("key", read)`` for ``flag.Key()`` on the judged handle, ``("plain", read)``
+        for one of its plain fields, else None."""
+        from flag_cleanup import go_handle_keys
+
+        return go_handle_keys.use(node, declaration)
 
     # -- shapes ---------------------------------------------------------------
 
@@ -1013,13 +1035,53 @@ class KeyProfile:
             if holder is not None and holder.type == "return_statement" and len(parent.named_children) == 1:
                 return "result"
             if holder is not None and holder.type == "short_var_declaration" and holder.child_by_field_name("right") == parent:
-                return "result" if len(parent.named_children) == 1 and _returned_value(holder, declaration) else None
+                return "result" if len(parent.named_children) == 1 and _returned_value(holder, declaration, self) else None
             return None
         if parent is not None and parent.type == "return_statement":
             return "result"
         if parent is not None and parent.type == "expression_statement":
             return "discarded"
+        if (
+            node.type == "call_expression"
+            and parent is not None and parent.type == "argument_list"
+            and parent.parent is not None and parent.parent.type == "call_expression"
+            and parent.parent.parent is not None and parent.parent.parent.type == "expression_statement"
+            and self._field_constructor(node, declaration)
+        ):
+            # `logger.Warn("…", zap.String("flag", key))`: a logging field handed to a call
+            # whose value nothing reads; :func:`key_proof.body_refusal` holds that statement
+            # to a known logging call.
+            return "discarded"
         return None
+
+    def _field_constructor(self, call: Node, declaration) -> bool:
+        """A known logging field constructor (``zap.String``, ``slog.Any``)."""
+        function = call.child_by_field_name("function")
+        if function is None or function.type != "selector_expression":
+            return False
+        operand = function.child_by_field_name("operand")
+        field_node = function.child_by_field_name("field")
+        if operand is None or field_node is None or operand.type != "identifier" or local_binding(operand, _text(operand)) is not None:
+            return False
+        imports = _go_imports(declaration.context[0].root)
+        return _text(operand) in imports and (imports[_text(operand)], _text(field_node)) in _GO_FIELD_CONSTRUCTORS
+
+    # -- function values and early defaults (:mod:`flag_cleanup.go_bound_calls`) --------------
+
+    def binding(self, call: Node, callee, caller):
+        from flag_cleanup import go_bound_calls
+
+        return go_bound_calls.binding(call, callee, caller)
+
+    def bound_call(self, call: Node, declaration):
+        from flag_cleanup import go_bound_calls
+
+        return go_bound_calls.bound_call(call, declaration)
+
+    def early_default(self, statement: Node, declaration, read: Node | None):
+        from flag_cleanup import go_bound_calls
+
+        return go_bound_calls.early_default(self, statement, declaration, read)
 
     def arguments(self, call: Node) -> list[Node]:
         arguments = call.child_by_field_name("arguments")
@@ -1028,19 +1090,31 @@ class KeyProfile:
     # -- resolution -------------------------------------------------------------
 
     def reaches(self, call: Node, candidate, caller) -> bool:
-        """A bare call or one through a package import runs functions; one on a value, methods."""
+        """A bare call or one through a package import runs functions; one on a value, methods.
+        A bare call runs only a function of the caller's own package, and ``pkg.F(…)`` only
+        one of the package that import resolves to: a function of the same name elsewhere
+        is not what runs (a package-level ``var F = func…`` here would be)."""
         function = call.child_by_field_name("function")
+        here = caller.context[0]
+        there = candidate.context[0]
         if function is not None and function.type == "selector_expression":
             operand = function.child_by_field_name("operand")
             on_package = (
                 operand is not None
                 and operand.type == "identifier"
                 and local_binding(operand, _text(operand)) is None
-                and (caller.context[0].clause is None or self.packages.package_var_binding(caller.context[0].directory, caller.context[0].clause, _text(operand)) is None)
-                and _imports(caller.context[0].root, _text(operand))
+                and (here.clause is None or self.packages.package_var_binding(here.directory, here.clause, _text(operand)) is None)
+                and _imports(here.root, _text(operand))
             )
-            return candidate.top_level == on_package
-        return candidate.top_level
+            if candidate.top_level != on_package:
+                return False
+            if not on_package:
+                return True
+            imported = self.packages.imported(here, _text(operand))
+            return imported is not None and imported.directory.resolve() == there.directory.resolve() and imported.clause == there.clause
+        if function is not None and function.type == "identifier" and self._declares_var(here, _text(function)):
+            return False  # a `var` of the name anywhere in the package (a build-tag twin) may be what runs
+        return candidate.top_level and here.directory.resolve() == there.directory.resolve() and here.clause == there.clause
 
     def only_repository(self, call: Node, declaration, repo_dir: str) -> bool:
         """A bare call of a package function, or one through an import of a package of
@@ -1048,7 +1122,7 @@ class KeyProfile:
         file = declaration.context[0]
         function = call.child_by_field_name("function")
         if function is not None and function.type == "identifier":
-            return local_binding(function, _text(function)) is None
+            return local_binding(function, _text(function)) is None and not self._declares_var(file, _text(function))
         if function is not None and function.type == "selector_expression":
             operand = function.child_by_field_name("operand")
             if operand is not None and operand.type == "identifier" and local_binding(operand, _text(operand)) is None:
@@ -1087,6 +1161,11 @@ class KeyProfile:
     def receiver_refusal(self, call: Node, declaration, repo_dir: str) -> str | None:
         file = declaration.context[0]
         function = call.child_by_field_name("function")
+        if (
+            function is not None and function.type == "identifier" and local_binding(function, _text(function)) is None
+            and self._declares_var(file, _text(function))
+        ):
+            return "held in a package-level variable, a function value whose body cannot be judged"
         if function is None or function.type != "selector_expression":
             return "on no object this can resolve"
         operand = function.child_by_field_name("operand")
@@ -1164,14 +1243,26 @@ class KeyProfile:
             if consequence is not None:
                 holder = next((c for c in consequence.named_children if c.type == "statement_list"), consequence)
                 inner = [c for c in holder.named_children if c.type != "comment"]
-            if (
+            error_check = (
                 condition is not None and condition.type == "binary_expression" and len(condition.named_children) == 2
                 and condition.named_children[0].type == "identifier" and condition.named_children[1].type == "nil"
                 and any(_text(c) == "!=" for c in condition.children)
+            )
+            if (
+                error_check
                 and len(inner) == 1 and inner[0].type == "return_statement"
-                and all(e.type in _GO_INERT_LITERALS for e in self.classify(inner[0], declaration)[2])
+                and all(e.type in _GO_INERT_LITERALS or _handle_plain(e, declaration) for e in self.classify(inner[0], declaration)[2])
             ):
-                return ("guard", [_text(condition.named_children[0])])
+                return ("guard", [_text(condition.named_children[0])], [])
+            if error_check and inner and all(
+                c.type == "expression_statement" and c.named_children and c.named_children[0].type == "call_expression" for c in inner
+            ):
+                # `if err != nil { logger.Warn(…) }`: the read's value is still returned; the
+                # calls must be known logging calls (:func:`key_proof.body_refusal`).
+                return ("guard", [_text(condition.named_children[0])], [c.named_children[0] for c in inner])
+            # Possibly an early return of the read's default on a client that cannot
+            # evaluate (:meth:`early_default`), judged once the read is known.
+            return ("early", statement)
         if kind == "empty_statement":
             return ("skip",)
         return ("other",)
@@ -1181,6 +1272,8 @@ class KeyProfile:
             node = node.named_children[0]
         if node.type in _GO_INERT_LITERALS:
             return True
+        if node.type in ("call_expression", "selector_expression") and _handle_read(node, declaration) is not None:
+            return True  # a getter of the judged handle: the key, or a plain field
         if node.type == "identifier":
             return _text(node) in names or self._plain_parameter(declaration, _text(node))
         if node.type == "binary_expression" and len(node.named_children) == 2 and any(_text(c) == "+" for c in node.children):
@@ -1216,12 +1309,314 @@ class KeyProfile:
     def lock(self, call: Node, declaration) -> bool:
         return self._typed_method(call, declaration, _GO_LOCKS)
 
+    def lock_step(self, call: Node, declaration) -> tuple[tuple[str, str], int] | None:
+        """``((receiver, kind), +1 or -1)`` for a lock call (``mu.Lock()`` acquires ``w``,
+        ``mu.RUnlock()`` releases ``r``), so the body rule can hold them to pairs: an
+        unpaired unlock is a fatal error the fold would drop."""
+        if not self.lock(call, declaration):
+            return None
+        function = call.child_by_field_name("function")
+        operand = function.child_by_field_name("operand") if function is not None else None
+        field_node = function.child_by_field_name("field") if function is not None else None
+        if operand is None or field_node is None:
+            return None
+        method = _text(field_node)
+        kind = "r" if method in ("RLock", "RUnlock") else "w"
+        return ("".join(_text(operand).split()), kind), (1 if method in ("Lock", "RLock") else -1)
+
+    def effect_free(self, argument: Node, declaration) -> bool:
+        """Whether evaluating an argument beside the key has no effect a fold would drop: a
+        literal, a name or a chain of field reads, ``&``/``!``/``-`` of one, a composite of
+        those, a getter of the judged handle, or a call that only builds a value (a
+        conversion to a basic type, a known SDK or standard-library constructor,
+        :data:`flag_cleanup.sdk_signatures.GO_PURE_CALLS`), a repository function proven
+        pure (:func:`flag_cleanup.key_proof.pure_call`), or a name the customer lists in
+        ``side-effect-free-calls``, its own arguments held to the same rule."""
+        from flag_cleanup import inert_calls, key_proof, sdk_signatures
+
+        node = argument
+        while node.type == "parenthesized_expression" and node.named_children:
+            node = node.named_children[0]
+        if node.type in _GO_INERT_LITERALS or node.type in ("identifier", "field_identifier"):
+            return True
+        if node.type == "selector_expression":
+            operand = node.child_by_field_name("operand")
+            return operand is not None and operand.type in ("identifier", "selector_expression") and self.effect_free(operand, declaration)
+        if node.type == "unary_expression":
+            operator = node.child_by_field_name("operator")
+            operand = node.child_by_field_name("operand")
+            return operator is not None and _text(operator) in ("&", "!", "-") and operand is not None and self.effect_free(operand, declaration)
+        if node.type == "composite_literal":
+            body = node.child_by_field_name("body")
+            return body is None or self._effect_free_values(body, declaration)
+        if node.type != "call_expression":
+            return False
+        if _handle_read(node, declaration) is not None:
+            return True
+        arguments = self.arguments(node)
+        function = node.child_by_field_name("function")
+        if function is None or not all(self.effect_free(a, declaration) for a in arguments):
+            return False
+        file = declaration.context[0]
+        if (
+            function.type == "identifier" and _text(function) in _GO_BASIC_TYPES and len(arguments) == 1
+            and local_binding(function, _text(function)) is None
+            and not (file.clause is not None and self.packages.declares(file.directory, file.clause, _text(function)))
+        ):
+            return True  # a conversion (unless the package declares a function of that name)
+        if function.type == "selector_expression":
+            operand = function.child_by_field_name("operand")
+            field_node = function.child_by_field_name("field")
+            if operand is not None and field_node is not None and operand.type == "identifier" and local_binding(operand, _text(operand)) is None:
+                path = _pure_import(file.root, _text(operand))
+                if path is not None and self.packages.imported(file, _text(operand)) is None and sdk_signatures.go_pure_call(path, _text(field_node)):
+                    return True
+            if operand is not None and field_node is not None and operand.type == "call_expression":
+                built = self._fresh_builder(operand, declaration)
+                if built is not None and sdk_signatures.go_builder_method(built[0], built[1], _text(field_node)):
+                    return True  # `ldcontext.NewBuilder("k").Name("x").Build()`
+        name = self.callee_name(node)
+        if name and name in inert_calls.declared():
+            return True  # the customer's word (`side-effect-free-calls`)
+        return key_proof.pure_call(self, self.repo_dir, node, declaration, frozenset()) is None
+
+    def _fresh_builder(self, node: Node, declaration) -> tuple[str, str] | None:
+        """``(import path, builder type)`` when ``node`` is a builder this same expression
+        made: a :data:`flag_cleanup.sdk_signatures.GO_BUILDER_CONSTRUCTORS` call, or a builder
+        method (not ``Build``) chained on one, every argument free of effects; else None."""
+        from flag_cleanup import sdk_signatures
+
+        function = node.child_by_field_name("function") if node.type == "call_expression" else None
+        if function is None or function.type != "selector_expression":
+            return None
+        if not all(self.effect_free(a, declaration) for a in self.arguments(node)):
+            return None
+        operand = function.child_by_field_name("operand")
+        field_node = function.child_by_field_name("field")
+        if operand is None or field_node is None:
+            return None
+        name = _text(field_node)
+        if operand.type == "identifier" and local_binding(operand, name) is None and local_binding(operand, _text(operand)) is None:
+            path = _pure_import(declaration.context[0].root, _text(operand))
+            made = sdk_signatures.GO_BUILDER_CONSTRUCTORS.get(name)
+            if (
+                path is not None and made is not None and sdk_signatures.go_pure_clause(path) == made[0]
+                and sdk_signatures.go_pure_call(path, name)
+                # a `replace` that points the SDK's path into this checkout makes it code of yours
+                and self.packages.imported(declaration.context[0], _text(operand)) is None
+            ):
+                return path, made[1]
+            return None
+        if operand.type == "call_expression" and name != "Build":
+            inner = self._fresh_builder(operand, declaration)
+            if inner is not None and sdk_signatures.go_builder_method(inner[0], inner[1], name):
+                return inner
+        return None
+
+    def function_value(self, argument: Node, declaration) -> bool:
+        """Whether an argument is a function value the callee may call: a closure, a name
+        declared with a function type or bound to one, a package function's name, a field
+        of function type, or a method value of a type of this checkout."""
+        node = argument
+        while node.type == "parenthesized_expression" and node.named_children:
+            node = node.named_children[0]
+        file = declaration.context[0]
+        if node.type == "func_literal":
+            return True
+        if node.type == "identifier":
+            name = _text(node)
+            bound = local_binding(node, name)
+            if bound is not None:
+                if bound.type is not None:
+                    return _bare(bound.type).type == "function_type" or self._sdk_function_type(bound.type, file)
+                return bound.value is not None and self.function_value(bound.value, declaration)
+            if file.clause is None:
+                return False
+            site = self.packages.package_var_binding(file.directory, file.clause, name)
+            if site is not None:
+                kind = site[1].type
+                return (kind is not None and _bare(kind).type == "function_type") or (site[1].value is not None and site[1].value.type == "func_literal")
+            return self.packages.declares(file.directory, file.clause, name)  # a function's name
+        if node.type != "selector_expression":
+            return False
+        operand = node.child_by_field_name("operand")
+        field_node = node.child_by_field_name("field")
+        if operand is None or field_node is None:
+            return False
+        if operand.type == "identifier" and local_binding(operand, _text(operand)) is None:
+            imported = self.packages.imported(file, _text(operand))
+            if imported is not None:
+                return self.packages.declares(imported.directory, imported.clause, _text(field_node))
+        owner = self.packages.static_type(operand, file) if operand.type in ("identifier", "selector_expression") else None
+        if owner is None:
+            return False
+        written = self.packages.field_written(owner, _text(field_node))
+        if written is not None:
+            return _bare(written[1]).type == "function_type"
+        from flag_cleanup import go_handle_keys
+
+        return any(
+            item.type == "method_declaration" and go_handle_keys._receiver_named(item, owner.name)
+            and (named := item.child_by_field_name("name")) is not None and _text(named) == _text(field_node)
+            for member in self.packages.package(owner.directory, owner.clause)
+            for item in member.root.named_children
+        )
+
+    def _sdk_function_type(self, written: Node, file: File) -> bool:
+        """``unleash.FeatureOption`` and the like: an SDK type that is a function type
+        (:data:`flag_cleanup.sdk_signatures.GO_SDK_FUNCTION_TYPES`)."""
+        from flag_cleanup import sdk_signatures
+
+        kind = _bare(written)
+        if kind.type != "qualified_type":
+            return False
+        package = kind.child_by_field_name("package")
+        name = kind.child_by_field_name("name")
+        if package is None or name is None:
+            return False
+        path = _pure_import(file.root, _text(package))
+        return path is not None and sdk_signatures.go_sdk_function_type(path, _text(name))
+
+    def methods_in_composite(self, argument: Node, declaration) -> str | None:
+        """The first value inside a composite (``map[string]any{"account": c.user}``) of an
+        argument handed to an SDK's read whose type is a type of this checkout with methods
+        (the SDK or its provider may run its ``MarshalJSON`` or ``String``), spelled; else None."""
+        file = declaration.context[0]
+        for node in cross_file_keys.walk(argument):
+            if node.type != "composite_literal":
+                continue
+            body = node.child_by_field_name("body")
+            for value in cross_file_keys.walk(body) if body is not None else ():
+                owner = None
+                if value.type in ("identifier", "selector_expression") and value.parent is not None and value.parent.type in ("literal_element", "keyed_element"):
+                    owner = self.packages.static_type(value, file)
+                elif value.type == "composite_literal" and value.child_by_field_name("type") is not None:
+                    owner = self.packages.resolve_type(value.child_by_field_name("type"), file)
+                if owner is not None and self._has_methods(owner):
+                    return _text(value)
+        return None
+
+    def _has_methods(self, owner: TypeRef) -> bool:
+        from flag_cleanup import go_handle_keys
+
+        return any(
+            item.type == "method_declaration" and go_handle_keys._receiver_named(item, owner.name)
+            for member in self.packages.package(owner.directory, owner.clause)
+            for item in member.root.named_children
+        )
+
+    def _declares_var(self, file: File, name: str) -> bool:
+        """Whether any file of ``file``'s package declares a package-level ``var`` of
+        ``name`` (a build-constrained twin of a function of the same name included)."""
+        if file.clause is None:
+            return False
+        for member in self.packages.package(file.directory, file.clause):
+            for item in member.root.named_children:
+                if item.type == "var_declaration" and any(_text(n) == name for n, _ in _statement_sites(item)):
+                    return True
+        return False
+
+    def _trusted_log(self, call: Node, declaration, inert: frozenset[str] = frozenset()) -> bool:
+        """A call rooted at a logging entry point the customer trusts
+        (:mod:`flag_cleanup.trusted_loggers`): ``p.F(…)`` itself, or method calls chained on
+        it (``p.F(…).Warn(…)``), ``p`` bound by an import of exactly the declared path. Every
+        argument at every link is held to the built-in logging rule (:meth:`_sink_argument`:
+        inert, or a known logging field constructor over inert values), plus a parameter
+        declared ``context.Context``; so no callback, no value whose methods it could run,
+        and never the typed handle bare."""
+        from flag_cleanup import go_handle_keys, trusted_loggers
+
+        entries = trusted_loggers.declared()
+        if not entries:
+            return False
+        imports = _go_imports(declaration.context[0].root)
+        node = call
+        while True:
+            function = node.child_by_field_name("function")
+            if function is None or function.type != "selector_expression":
+                return False
+            for argument in self.arguments(node):
+                if go_handle_keys.hands_handle(argument, declaration):
+                    return False
+                if not (self._sink_argument(argument, declaration, inert, imports) or self._context_parameter(argument, declaration)):
+                    return False
+            operand = function.child_by_field_name("operand")
+            field_node = function.child_by_field_name("field")
+            if operand is None or field_node is None:
+                return False
+            if operand.type == "identifier":
+                if local_binding(operand, _text(operand)) is not None:
+                    return False
+                path = self._import_path(declaration.context[0], _text(operand))
+                return path is not None and (path, _text(field_node)) in entries
+            if operand.type != "call_expression":
+                return False
+            node = operand
+
+    def _context_parameter(self, argument: Node, declaration) -> bool:
+        """A parameter of the function declared ``context.Context`` (the standard library's
+        ``context`` imported unaliased), handed to a trusted logger as is."""
+        if argument.type != "identifier":
+            return False
+        bound = local_binding(argument, _text(argument))
+        if bound is None or bound.type is None or bound.value is not None:
+            return False
+        binder = bound.type.parent
+        if binder is None or binder.type != "parameter_declaration":
+            return False
+        return " ".join(_text(bound.type).split()) == "context.Context" and any(
+            _text(s.child_by_field_name("path")).strip('"`') == "context" and s.child_by_field_name("name") is None
+            for s in import_specs(declaration.context[0].root) if s.child_by_field_name("path") is not None
+        )
+
+    def _import_path(self, file: File, name: str) -> str | None:
+        """The path of the import that binds ``name`` in ``file``, when that is certain: an
+        import aliased ``name``, or an unaliased import of a package of this checkout whose
+        real package clause is ``name``. An outside package's clause is not readable here and
+        its path does not say it (``…/client/v3`` declares ``clientv3``; any path may declare
+        ``logger``), so an unaliased outside import never binds: alias it."""
+        sure: list[str] = []
+        for spec in import_specs(file.root):
+            path_node = spec.child_by_field_name("path")
+            alias = spec.child_by_field_name("name")
+            if path_node is None:
+                continue
+            path = _text(path_node).strip('"`')
+            if alias is not None:
+                if _text(alias) == name:
+                    sure.append(path)
+                continue
+            directory = go_module.resolve(path, file.module, self.packages.stop) if file.module is not None else None
+            if directory is not None and self.packages._clause_of(directory) == name:
+                sure.append(path)
+        return sure[0] if len(sure) == 1 else None
+
+    def _effect_free_values(self, body: Node, declaration) -> bool:
+        """Every key and value of a composite's ``{…}``, elided element literals included."""
+        for element in body.named_children:
+            if element.type == "comment":
+                continue
+            for part in element.named_children if element.type == "keyed_element" else [element]:
+                inner = part.named_children[0] if part.type == "literal_element" and part.named_children else part
+                if inner.type == "literal_value":
+                    if not self._effect_free_values(inner, declaration):
+                        return False
+                elif not self.effect_free(inner, declaration):
+                    return False
+        return True
+
+    def log_sink(self, call: Node, declaration, repo_dir: str, inert: frozenset[str] = frozenset()) -> bool:
+        """:meth:`sink`, logging only: no lock (an early or failing branch holds no pair)."""
+        return self.sink(call, declaration, repo_dir, inert) and not self.lock(call, declaration)
+
     def sink(self, call: Node, declaration, repo_dir: str, inert: frozenset[str] = frozenset()) -> bool:
         """A known logging or printing call (``log.Printf``, ``fmt.Println``, ``slog.Info``, a
         method of a ``*slog.Logger``, ``*zap.Logger`` or ``*zap.SugaredLogger``), or a lock,
         every argument of which is inert (:meth:`inert`) or a known logging field constructor
         over inert values. A value of another type may run its ``String`` method when printed."""
         file = declaration.context[0]
+        if self._trusted_log(call, declaration, inert):
+            return True
         function = call.child_by_field_name("function")
         if function is None or function.type != "selector_expression":
             return False
@@ -1315,6 +1710,12 @@ class KeyProfile:
         return self._sdk_typed(call, name, position, declaration.context[0], extensions)
 
     def _sdk_typed(self, call: Node, name: str, position: int, file: File, extensions: bool = True) -> bool:
+        return self.sdk_read(call, name, position, file, extensions) is not None
+
+    def sdk_read(self, call, name: str, position: int, file: File, extensions: bool = True):
+        """The known SDK read (:class:`flag_cleanup.sdk_signatures.Read`) ``call`` is: a method
+        ``name`` taking the key at ``position``, on a value whose written type is the SDK's
+        type through an import of its path; or None."""
         from flag_cleanup import sdk_signatures
 
         function = call.child_by_field_name("function")
@@ -1323,19 +1724,19 @@ class KeyProfile:
             operand = operand.named_children[0]
         written = self._written(operand, file) if operand is not None else None
         if written is None or isinstance(written, str):
-            return False
+            return None
         kind = _receiver_kind(written)
         while kind is not None and kind.type in ("pointer_type", "parenthesized_type") and kind.named_children:
             kind = kind.named_children[-1]
         if kind is None or kind.type != "qualified_type":
-            return False
+            return None
         package = kind.child_by_field_name("package")
         type_name = kind.child_by_field_name("name")
         if package is None or type_name is None:
-            return False
+            return None
         home = self._home_root(kind)
         if home is None:
-            return False
+            return None
         for spec in cross_file_keys.walk(home):
             if spec.type != "import_spec":
                 continue
@@ -1354,13 +1755,13 @@ class KeyProfile:
                 continue
             spelled = _text(alias) if alias is not None else sdk_signatures.GO_PACKAGE_NAMES.get(reads[0].sdk)
             if spelled == _text(package):
-                return True
-        return False
+                return reads[0]
+        return None
 
     def inert_sibling(self, argument: Node, declaration, repo_dir: str) -> bool:
         while argument.type == "parenthesized_expression" and argument.named_children:
             argument = argument.named_children[0]
-        if argument.type in _GO_LITERALS:
+        if argument.type in _GO_LITERALS or _handle_plain(argument, declaration):
             return True
         if argument.type not in ("identifier", "selector_expression"):
             return False
@@ -1388,6 +1789,12 @@ class KeyProfile:
         if kind == "expression_switch_statement":
             return "branches on the key (`switch`)"
         if kind == "selector_expression":
+            called = parent.parent is not None and parent.parent.type == "call_expression" and parent.parent.child_by_field_name("function") == parent
+            name = parent.child_by_field_name("field")
+            if called and name is not None:
+                # A typed handle's method: proven only when it returns the handle's one
+                # string field unchanged (see :mod:`flag_cleanup.go_handle_keys`).
+                return f"calls `{_text(name)}` on the key, which is not proven to return the key unchanged"
             return "reads a member of the key"
         if kind in ("index_expression", "slice_expression"):
             return "indexes into the key"
@@ -1543,6 +1950,27 @@ _GO_FIELD_CONSTRUCTORS = {
 } | {("go.uber.org/zap", n) for n in ("String", "Int", "Int64", "Bool", "Any", "Error", "Duration", "Float64", "Strings")}
 
 
+def _pure_import(root: Node, name: str) -> str | None:
+    """The import path ``name`` binds in a file, among the packages of
+    :data:`flag_cleanup.sdk_signatures.GO_PURE_CALLS`: by its alias, or unaliased by the
+    package clause the table records for it (``unleash`` for ``…/unleash-client-go/v4``)."""
+    from flag_cleanup import sdk_signatures
+
+    for spec in import_specs(root):
+        path = spec.child_by_field_name("path")
+        alias = spec.child_by_field_name("name")
+        if path is None:
+            continue
+        written = _text(path).strip('"`')
+        clause = sdk_signatures.go_pure_clause(written)
+        if clause is None:
+            continue
+        bound = _text(alias) if alias is not None else clause
+        if bound == name:
+            return written
+    return None
+
+
 def _go_imports(root: Node) -> dict[str, str]:
     """Local package name -> import path, for the imports this can name (an alias, or a path
     whose last element is the package name: the standard library and the logging packages)."""
@@ -1634,7 +2062,7 @@ def _go_test_file(path: str, repo_dir: str) -> bool:
     return "testdata" in relative.parts[:-1]
 
 
-def _returned_value(declaration_node: Node, declaration) -> bool:
+def _returned_value(declaration_node: Node, declaration, profile=None) -> bool:
     """Whether ``v, … := read(…)`` hands the read's value back: ``v`` is never written
     again, and every ``return`` of the function returns ``v`` or a ``true``/``false``
     literal (an error path's default), at least one of them ``v``.
@@ -1665,9 +2093,38 @@ def _returned_value(declaration_node: Node, declaration) -> bool:
                 return False
             if items[0].type == "identifier" and _text(items[0]) == value:
                 returned += 1
-            elif items[0].type not in ("true", "false") or not _error_guarded(node, guard):
+            elif profile is not None and _early_return(profile, node, declaration, declaration_node):
+                continue  # the read's own default, before it, on a client that cannot evaluate
+            elif (items[0].type not in ("true", "false") and not _handle_plain(items[0], declaration)) or not _error_guarded(node, guard):
                 return False  # a literal only on the read's error path
     return returned > 0
+
+
+def _early_return(profile, node: Node, declaration, holder: Node) -> bool:
+    """A ``return`` of :func:`flag_cleanup.go_bound_calls.early_return_allowed`, the read
+    being ``holder``'s value."""
+    from flag_cleanup import go_bound_calls
+
+    right = holder.child_by_field_name("right")
+    values = [] if right is None else right.named_children
+    if len(values) != 1:
+        return False
+    return go_bound_calls.early_return_allowed(profile, node, declaration, values[0])
+
+
+def _handle_read(node: Node, declaration) -> str | None:
+    """``"key"`` or ``"plain"`` when ``node`` reads the judged typed handle through a
+    proven getter or field (:func:`flag_cleanup.go_handle_keys.value_kind`)."""
+    from flag_cleanup import go_handle_keys
+
+    found = go_handle_keys.value_kind(node, declaration)
+    return None if found is None else found[0]
+
+
+def _handle_plain(node: Node, declaration) -> bool:
+    """A plain (non-string) field of the judged handle, its default: a value as inert
+    as a literal beside the read or on its error path."""
+    return _handle_read(node, declaration) == "plain"
 
 
 def _error_guarded(node: Node, guard: str | None) -> bool:

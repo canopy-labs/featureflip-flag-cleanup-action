@@ -83,6 +83,20 @@ def _reads_key(call: Node, flag_key: str) -> bool:
     return False
 
 
+def _could_name_key(call: Node) -> bool:
+    """Whether a read with no literal of the key could still read it: its
+    first argument is a name, a member or index read, or a template with
+    substitutions (a key constant, or a value built from one)."""
+    arguments = call.child_by_field_name("arguments")
+    first = next((a for a in (arguments.named_children if arguments is not None else []) if a.type != "comment"), None)
+    if first is None:
+        return False
+    first = _unwrap(first)
+    if first.type == "template_string":
+        return any(c.type == "template_substitution" for c in first.named_children)
+    return first.type in ("identifier", "member_expression", "subscript_expression")
+
+
 def _returned(function: Node) -> list[Node] | None:
     """The expressions ``function`` returns; ``None`` when it cannot be said."""
     body = function.child_by_field_name("body")
@@ -139,10 +153,13 @@ class _Index:
         self._found: dict[str, list[tuple[str, Node]]] = {}
         self._trees: list[Node] = []  # keeps the parsed trees alive for the nodes held
 
+        self._returns: dict[str, list[Node]] = {}
+
     def declarations(self, name: str) -> list[tuple[str, Node]]:
         if name in self._found:
             return self._found[name]
         found: list[tuple[str, Node]] = self._found.setdefault(name, [])
+        returns: list[Node] = self._returns.setdefault(name, [])
         for listed in source_index.files(self.repo_dir, _SUFFIXES):
             location = listed.path if listed.path.is_absolute() else Path(self.repo_dir) / listed.path
             try:
@@ -157,7 +174,16 @@ class _Index:
                 declared = _declared(node)
                 if declared is not None and declared[0] == name:
                     found.append((str(listed.path), declared[1]))
+                returns.extend(_declared_returns(node, name))
         return found
+
+    def return_types(self, name: str) -> list[Node]:
+        """Every return type an in-repo declaration of ``name`` gives a call
+        of it (:func:`_declared_returns`): the declarations the sync proof of
+        :mod:`flag_cleanup.ts_async_reads` reads, signatures and annotated
+        values included."""
+        self.declarations(name)
+        return self._returns[name]
 
 
 def _declared(node: Node) -> tuple[str, Node] | None:
@@ -234,20 +260,87 @@ def _current_member_reads(root: Node) -> bool:
 
 
 def _name_is_nullable(name: str, index: _Index) -> bool:
-    """Whether every in-repo declaration of ``name`` returns ``boolean`` united
-    with ``undefined`` or ``null``: a hook with no value while it loads, whose
-    result a caller may compare with that no-value. A plain ``boolean`` is not."""
-    declarations = index.declarations(name)
-    return bool(declarations) and all(
-        _nullable_annotation(function.child_by_field_name("return_type")) for _, function in declarations
+    """Whether any in-repo declaration of ``name`` returns a type that admits
+    ``undefined`` or ``null`` (:func:`_nullable_type`): a hook with no value
+    while it loads, whose result a caller may tell from ``false``. A plain
+    ``boolean`` is not. Read from every declaration a call of the name can
+    be typed by (:func:`_declared_returns`)."""
+    return any(_nullable_type(returned) for returned in index.return_types(name))
+
+
+#: Declarations that give a call of their name a return type on themselves.
+_RETURNING = frozenset(
+    {"function_declaration", "function_signature", "generator_function_declaration", "method_definition",
+     "method_signature", "abstract_method_signature"}
+)
+#: Declarations whose annotation or value gives a call of their name its type.
+_VALUED = frozenset({"variable_declarator", "property_signature", "public_field_definition", "pair"})
+
+
+def _declared_returns(node: Node, name: str) -> list[Node]:
+    """The return types ``node``, a declaration of ``name``, gives a call of
+    it: a function's or signature's own; a value's annotation, read through
+    the file's own aliases, each function type's return; and an arrow or
+    function expression value's own."""
+    from flag_cleanup import ts_async_reads
+
+    if node.type in _RETURNING:
+        declared = node.child_by_field_name("name")
+        returned = node.child_by_field_name("return_type")
+        return [returned] if declared is not None and _text(declared).strip("'\"") == name and returned is not None else []
+    if node.type not in _VALUED:
+        return []
+    declared = node.child_by_field_name("key" if node.type == "pair" else "name")
+    if declared is None or _text(declared).strip("'\"") != name:
+        return []
+    found = [
+        member.child_by_field_name("return_type")
+        for member in ts_async_reads._annotation_members(node.child_by_field_name("type"))
+        if member.type == "function_type" and member.child_by_field_name("return_type") is not None
+    ]
+    value = node.child_by_field_name("value")
+    if value is not None:
+        value = _unwrap(value)
+        if value.type in ("arrow_function", "function_expression", "function") and value.child_by_field_name("return_type") is not None:
+            found.append(value.child_by_field_name("return_type"))
+    return found
+
+
+def _nullable_type(type_node: Node | None) -> bool:
+    """Whether a declared return type is a boolean that may also be
+    ``undefined`` or ``null``: among its leaf types (:func:`_leaf_types`)
+    one is ``undefined``, ``null`` or ``void``, and one is ``boolean``,
+    ``true``, ``false`` or a type parameter that may be one
+    (``T | undefined``). A non-boolean (``"a" | "b" | undefined``) is the
+    non-boolean pass's to judge."""
+    leaves = _leaf_types(type_node)
+    texts = {_text(leaf).strip() for leaf in leaves if leaf.type != "type_parameter"}
+    return bool(texts & {"undefined", "null", "void"}) and (
+        bool(texts & {"boolean", "true", "false"}) or any(leaf.type == "type_parameter" for leaf in leaves)
     )
 
 
-def _nullable_annotation(annotation: Node | None) -> bool:
-    if annotation is None:
-        return False
-    parts = {p.strip() for p in _text(annotation).strip().lstrip(":").strip().lstrip("|").split("|")}
-    return "boolean" in parts and len(parts) > 1 and parts <= {"boolean", "undefined", "null"}
+def _leaf_types(type_node: Node | None, depth: int = 0) -> list[Node]:
+    """The members of a type's union, read through same-file type aliases and
+    type parameters' constraints and defaults; an unbounded type parameter is
+    its own leaf (its ``type_parameter`` node)."""
+    from flag_cleanup import ts_async_reads
+
+    bare = ts_async_reads._bare_type(type_node)
+    if bare is None or depth > 4:
+        return []
+    if bare.type == "union_type":
+        return [leaf for member in ts_async_reads._union_members(bare) for leaf in _leaf_types(member, depth + 1)]
+    if bare.type != "type_identifier":
+        return [bare]
+    parameter = ts_async_reads._type_parameter_of(bare)
+    if parameter is not None:
+        bounds = [b for b in (parameter.child_by_field_name("constraint"), parameter.child_by_field_name("value")) if b is not None]
+        if not bounds:
+            return [parameter]
+        return [leaf for b in bounds for leaf in _leaf_types(ts_async_reads._bare_constraint(b), depth + 1)]
+    alias = ts_async_reads._local_alias(bare)
+    return _leaf_types(alias.child_by_field_name("value"), depth + 1) if alias is not None else [bare]
 
 
 def _hook_callback_read(call: Node) -> bool:
@@ -274,9 +367,10 @@ _JSX_PARENTS = frozenset({"jsx_element", "jsx_fragment"})
 
 def _truth_only(node: Node) -> bool:
     """Whether the value of ``node`` is used only for its truthiness: a
-    condition, ``!``, ``Boolean(x)``, an operand of ``&&``/``||`` whose result
-    is itself used so, or a JSX child. A comparison, ``typeof``, ``??``, a
-    return, an argument, an assignment or a property value is not."""
+    condition, ``!``, ``Boolean(x)``, the left operand of ``||`` (whatever its
+    result is used for), an operand of ``&&``/``||`` whose result is itself
+    used so, or a JSX child. A comparison, ``typeof``, ``??``, a return, an
+    argument, an assignment or a property value is not."""
     while True:
         parent = node.parent
         if parent is None:
@@ -306,6 +400,12 @@ def _truth_only(node: Node) -> bool:
                 return other is not None and _unwrap(other).type in ("true", "false")
             if op is None or _text(op) not in ("&&", "||"):
                 return False
+            if _text(op) == "||" and parent.child_by_field_name("left") == node:
+                # `x || y` is `y` for `undefined` and for `false` alike, and
+                # `true` for `true`: the same value for the folded literal as
+                # for the value it stands for, wherever the result goes. Not
+                # `x && y` (`undefined` or `false`), nor `y || x` (`x` itself).
+                return True
             node = parent
         elif kind == "arguments":
             call = parent.parent
@@ -514,16 +614,20 @@ def refusals(
             source = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if flag_key not in source or not any(n in source for n in names):
+        if not any(n in source for n in names):
             continue
+        # A candidate that does not spell the key reads it through a key
+        # constant (`useFlag(featureX)`): only the nullable-hook guard below
+        # looks at such reads, as every read that could name the key.
+        spelled = flag_key in source
         root = ts_syntax._parse(source, language_of(path))
-        if _hook_callback_reads(root, flag_key, names) and _current_member_reads(root):
+        if spelled and _hook_callback_reads(root, flag_key, names) and _current_member_reads(root):
             found[path] = (
                 "the read is the return value of a renderHook callback and the test reads a "
                 "member of `.current`, so the hook returns an object, not a boolean"
             )
             continue
-        hook_why = _renderhook_refusal(root, flag_key, names, treatment)
+        hook_why = _renderhook_refusal(root, flag_key, names, treatment) if spelled else None
         if hook_why is not None:
             found[path] = hook_why
             continue
@@ -531,7 +635,16 @@ def refusals(
             if node.type != "call_expression":
                 continue
             name = _callee_name(node)
-            if name not in names or not _reads_key(node, flag_key):
+            if name not in names:
+                continue
+            if not _reads_key(node, flag_key):
+                if _could_name_key(node):
+                    if name not in nullable:
+                        nullable[name] = _name_is_nullable(name, index)
+                    why = _untruthy_use(node, root) if nullable[name] and not _hook_callback_read(node) else None
+                    if why is not None:
+                        found[path] = why
+                        break
                 continue
             if name not in verdicts:
                 verdicts[name] = _name_is_object(name, index)

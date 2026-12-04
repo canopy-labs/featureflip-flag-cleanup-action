@@ -143,6 +143,7 @@ from flag_cleanup import (
     method_param_csharp,
     mock_stubs,
     private_constant_params,
+    python_accessor_patches,
     python_overrides,
     python_gates,
     report_paths,
@@ -178,6 +179,7 @@ from flag_cleanup import (
     ts_param_pins,
     ts_readiness_gates,
     ts_unused_options,
+    ts_branch_tests,
     ts_tests,
     ts_test_providers,
     wrapper_inline,
@@ -3031,6 +3033,15 @@ def _transform_flag_attempt(
         stub_pass.apply(sorted(key_texts))
         deferred_doubles = {p: v for p, v in deferred_doubles.items() if p not in key_texts}
         deferred_doubles.update(stub_pass.unresolved)
+    if doubles is not None and language == "python":
+        # A patch of the accessor whose reach is one module reading only this
+        # flag is a pin of it: decided like one, before the engine
+        # (:mod:`flag_cleanup.python_accessor_patches`).
+        accessor_pass = python_accessor_patches.Prepass(
+            language, flag_key, treatment, accessors, key_texts=key_texts or {}, repo_dir=repo_dir
+        )
+        doubles.append(accessor_pass)
+        accessor_pass.apply([])
     _refuse_unresolved_doubles(deferred_doubles, spec.display_name, flag_key)
     if doubles is not None and language == "csharp" and treatment:
         # A test whose loose double answers the read by default ran the
@@ -3612,8 +3623,13 @@ def _transform_flag_attempt(
     # Delete the tests whose subject is the branch the fold removed. Before the
     # stranded-statement and stranded-binding passes, because a deleted test
     # can be the last user of an import, and that pass is what removes it.
-    summaries, deleted_tests = _delete_pinned_tests(
-        summaries, language, pinned_tests, repo_dir
+    summaries, deleted_tests, branch_test_reasons = _delete_pinned_tests(
+        summaries, language, pinned_tests, repo_dir, flag_key,
+        folded=(read_elsewhere or _folded_a_ts_read(summaries, language, flag_key))
+        and not _ts_read_left(
+            paths, summaries, language, flag_key,
+            _key_constant_names(resolution, summaries, (flag_key,)) if ts_tests.covers(language) else frozenset(),
+        ),
     )
     deleted_tests = tuple(deleted_tests) + default_rows
 
@@ -4163,7 +4179,7 @@ def _transform_flag_attempt(
     # Last of all, off the bytes that stay on disk: every pass above has run, so a
     # local one of them removed is not named.
     bindings = bindings + _unread_locals(summaries, language, repo_dir)
-    reasons: dict[str, str] = {**withheld_views, **barrel_reasons}
+    reasons: dict[str, str] = {**withheld_views, **barrel_reasons, **branch_test_reasons}
     run_tokens = _RunTokens(summaries, language)
     # What a read of the flag spells: its key, as the code spells it and as
     # each alias does, the key constants that hold it, its keyless wrappers,
@@ -4390,6 +4406,15 @@ def _transform_flag_attempt(
             )
             if reason is not None:
                 reasons[path] = reason
+        # A patch of the accessor itself (`mock.patch("app.views.has",
+        # return_value=False)`) answers every key, this one included: one left
+        # pinning the removed value, or an answer this cannot read, keeps a test
+        # on the branch that is gone (:mod:`flag_cleanup.python_accessor_patches`).
+        if folded:
+            for path, reason in _accessor_patch_refusals(
+                repo_dir, flag_key, treatment, accessors, key_texts, changed, doubles, unprocessable
+            ).items():
+                reasons.setdefault(path, reason)
     # A Java or Kotlin test double of the read the test-double pass left: keyed
     # by `eq("k")`, another file's constant or an enum entry, the engine does
     # not fold it, so no literal shows it to the stub checks, and the tests it
@@ -6263,7 +6288,7 @@ def _find_pinned_tests(
             source = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        tests = ts_tests.find_pinned_tests(source, language, flag_key, untreated, default)
+        tests = ts_branch_tests.decide(source, language, flag_key, untreated, default)
         if tests:
             found[path] = tests
     return found
@@ -6423,27 +6448,120 @@ def _strip_parameter_pins(
 
 
 def _delete_pinned_tests(
-    summaries, language: str, pinned: dict[str, list], repo_dir: str
-) -> tuple[list, tuple[tuple[str, str], ...]]:
-    """Delete the chosen tests from each changed file; report each by title."""
+    summaries, language: str, pinned: dict[str, list], repo_dir: str, flag_key: str = "", *, folded: bool = False
+) -> tuple[list, tuple[tuple[str, str], ...], dict[str, str]]:
+    """Delete or trim the chosen tests; report each by title, and each test
+    that could be neither as a refusal reason by path.
+
+    A file the run changed is always judged. One it left alone (the flag's
+    overrides kept, say, with its registry entry) is judged too once the run
+    has folded a read of the flag (``folded``): its tests of the removed
+    branch fail as surely. Not while it still hands the key to the code under
+    test, where its overrides still drive a read. See
+    :mod:`flag_cleanup.ts_branch_tests`.
+    """
     if not pinned:
-        return summaries, ()
+        return summaries, (), {}
     result = []
     deleted: list[tuple[str, str]] = []
-    for summary in summaries:
-        tests = pinned.get(summary.path)
-        if not tests or summary.original_content == summary.content:
-            result.append(summary)
-            continue
-        content, titles = ts_tests.delete_tests(summary.content, language, tests)
+    reasons: dict[str, str] = {}
+    seen: set[str] = set()
+
+    def judge(path: str, before: str, text: str):
+        content, titles, refused = ts_branch_tests.apply(text, _grammar_of(path, language), pinned[path])
+        if refused:
+            reasons[path] = (
+                "a test of the branch this removal deletes cannot be removed on its own, "
+                "so delete or rewrite it first: " + "; ".join(refused)
+            )
         if not titles:
+            return None
+        Path(path).write_text(content, encoding="utf-8")
+        relative = os.path.relpath(path, repo_dir)
+        deleted.extend((relative, title) for title in titles)
+        return Rewrite(path, before, content)
+
+    for summary in summaries:
+        seen.add(os.path.abspath(summary.path))
+        changed = summary.original_content != summary.content
+        if not pinned.get(summary.path) or not (changed or _judged_unchanged(summary.content, summary.path, language, flag_key, folded)):
             result.append(summary)
             continue
-        Path(summary.path).write_text(content, encoding="utf-8")
-        result.append(Rewrite(summary.path, summary.original_content, content))
-        relative = os.path.relpath(summary.path, repo_dir)
-        deleted.extend((relative, title) for title in titles)
-    return result, tuple(deleted)
+        rewrite = judge(summary.path, summary.original_content, summary.content)
+        result.append(rewrite if rewrite is not None else summary)
+    for path, decisions in pinned.items():
+        if os.path.abspath(path) in seen or not decisions or not folded:
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not _judged_unchanged(text, path, language, flag_key, folded):
+            continue
+        rewrite = judge(path, text, text)
+        if rewrite is not None:
+            result.append(rewrite)
+    return result, tuple(deleted), reasons
+
+
+def _judged_unchanged(text: str, path: str, language: str, flag_key: str, folded: bool) -> bool:
+    """Whether a test file the run did not change has its tests judged: the
+    run folded a read, and the file hands the key to nothing that reads it."""
+    return folded and bool(flag_key) and ts_tests.data_mention(text, _grammar_of(path, language), flag_key) is None
+
+
+def _read_spelling(flag_key: str) -> re.Pattern[str]:
+    """The key handed to a call (``useFlag('k'``), a prop (``flag="k"``,
+    ``flag={'k'}``) or bound to a constant (``= 'k'``); never an object's key
+    (``{ 'k': … }``, ``= { 'k': …``), which a registry or a story spells."""
+    return re.compile(rf"""(?:\(\s*|=\s*\{{?\s*)['"`]{re.escape(flag_key)}['"`](?!\s*:)""")
+
+
+def _folded_a_ts_read(summaries, language: str, flag_key: str) -> bool:
+    """Whether this TypeScript-family pass removed a read of ``flag_key`` from
+    code that is not a test: :func:`_read_spelling` appears fewer times than
+    it did."""
+    if not ts_tests.covers(language):
+        return False
+    spelled = _read_spelling(flag_key)
+    for summary in summaries:
+        if summary.original_content == summary.content:
+            continue
+        if ts_tests.is_test_file(summary.original_content, _grammar_of(summary.path, language)):
+            continue
+        if len(spelled.findall(summary.content)) < len(spelled.findall(summary.original_content)):
+            return True
+    return False
+
+
+def _ts_read_left(
+    paths: list[str], summaries, language: str, flag_key: str, names: frozenset[str] = frozenset()
+) -> bool:
+    """Whether a file of this pass that is not a test still mentions
+    ``flag_key`` or one of the ``names`` holding it after the run, anywhere
+    but a registry entry's own key (``'k': { default: … }``): a component the
+    removal may not have folded (``flags['k']``, ``variation(user, 'k', …)``,
+    ``{ name: 'k' }``), whose tests still run both branches. Deliberately
+    blunt: a comment counts too. Unreadable counts as a mention."""
+    if not ts_tests.covers(language):
+        return False
+    registry_key = re.compile(rf"""['"`]{re.escape(flag_key)}['"`]\s*:\s*\{{\s*default\s*:""")
+    mention = re.compile(
+        "|".join(rf"(?<![A-Za-z0-9_$-]){re.escape(word)}(?![A-Za-z0-9_$-])" for word in (flag_key, *sorted(names)))
+    )
+    after = {os.path.abspath(s.path): s.content for s in summaries}
+    for path in paths:
+        text = after.get(os.path.abspath(path))
+        if text is None:
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return True
+        if ts_tests.is_test_file(text, _grammar_of(path, language)):
+            continue
+        if mention.search(registry_key.sub("", text)):
+            return True
+    return False
 
 
 def _unwrap_test_providers(
@@ -8785,6 +8903,68 @@ def _settle_test_doubles(
     for stub_pass in reversed(passes):
         stub_pass.restore_all()
     raise _NoReadFolded
+
+
+def _accessor_patch_refusals(
+    repo_dir: str,
+    flag_key: str,
+    treatment: bool,
+    accessors: tuple[str, ...],
+    key_texts: Mapping[str, frozenset[str]] | None,
+    changed,
+    doubles,
+    unprocessable: list[str],
+) -> dict[str, str]:
+    """Why each Python file holding a patch of the accessor stops the removal
+    (:func:`python_accessor_patches.refusal_reason`), and a file whose patch
+    the pre-pass resolved on the strength of a module whose read did not fold."""
+    names = python_accessor_patches.accessor_names(accessors)
+    if not names:
+        return {}
+    originals: dict[str, str] = {}
+    folded: set[str] = set()
+    for summary in changed:
+        resolved = str(Path(summary.path).resolve())
+        originals[resolved] = summary.original_content
+        if mock_stubs.folded_a_read(
+            _gate_baseline(doubles, summary.path, summary.original_content), summary.content, "python", accessors
+        ):
+            folded.add(resolved)
+    context = python_accessor_patches.Context(
+        repo_dir, flag_key, treatment, names,
+        {str(Path(p).resolve()): v for p, v in (key_texts or {}).items()},
+        originals,
+    )
+    skipped = {str(Path(p).resolve()) for p in unprocessable}
+    reasons: dict[str, str] = {}
+    for prepass in doubles or ():
+        if isinstance(prepass, python_accessor_patches.Prepass):
+            def still_reads(module: str) -> bool:
+                try:
+                    text = Path(module).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    return True
+                return mock_stubs.performs_a_read(text, "python", flag_key, accessors, context.texts(module))
+
+            left = python_accessor_patches.unfolded_reliance(prepass, frozenset(folded), still_reads)
+            if left is None:
+                left = python_accessor_patches.unobserved(
+                    prepass,
+                    {str(Path(s.path).resolve()): (s.original_content, s.content) for s in changed},
+                )
+            if left is not None:
+                reasons[prepass.spelled.get(left[0], left[0])] = left[1]
+    for path in python_accessor_patches.candidate_files(repo_dir, names):
+        if path in skipped or path in reasons:
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        reason = python_accessor_patches.refusal_reason(text, path, context, frozenset(folded))
+        if reason is not None:
+            reasons[path] = reason
+    return reasons
 
 
 def _gate_baseline(doubles, path: str, original: str) -> str:

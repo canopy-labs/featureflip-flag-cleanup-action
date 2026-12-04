@@ -43,6 +43,7 @@ The rules, every one sound by construction rather than by a list of bad shapes:
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -169,7 +170,10 @@ def body_refusal(
     if parts is None:
         return "has a body this cannot read as statements"
     statements, expression = parts
-    base = frozenset({parameter} if parameter else ())
+    # The key, as a bare name, is inert (printing a string runs nothing); a Go typed handle
+    # holding it is not (printing it runs its `String()`), so a profile may say so.
+    bare = getattr(profile, "inert_parameter", None)
+    base = frozenset({parameter} if parameter and (bare is None or bare(declaration, parameter)) else ())
     if expression is not None:
         if returns_read or profile.inert(expression, declaration, base) or _pure_value(profile, repo_dir, expression, declaration, depth, stack):
             return None
@@ -184,9 +188,18 @@ def body_refusal(
     inert: set[str] = set(base)
     reads: set[str] = set()
     guards: set[int] = set()
+    early: list = []
+    read_value = None
+    log_sink = getattr(profile, "log_sink", profile.sink)
+    lock_step = getattr(profile, "lock_step", None)
+    held: dict = {}  # lock -> how many times held, statement by statement (a release first panics)
+    deferred: list = []
     for statement in statements[:-1] if is_return else statements:
         kind = profile.classify(statement, declaration)
         if kind[0] == "skip":
+            continue
+        if kind[0] == "early" and returns_read and not reads:
+            early.append(statement)  # judged once the read is known, below
             continue
         if kind[0] == "bind":
             names, value = kind[1], kind[2]
@@ -197,22 +210,52 @@ def body_refusal(
                 parameter is not None and profile.mentions(value, parameter)
             ):
                 reads |= set(names)  # `v := <read>; …; return v`
+                read_value = value
                 continue
             return f"binds `{', '.join(names)}` to a value that may run code"
         if kind[0] == "guard" and set(kind[1]) & reads:
+            for call in kind[2] if len(kind) > 2 else ():
+                if not log_sink(call, declaration, repo_dir, frozenset(inert | reads)):
+                    return f"runs `{_node_text(call)[:60]}` when the read fails, which is no known logging call"
             guards.add(statement.id)  # Go `if err != nil { return false }` after the read
             continue
         if kind[0] == "call":
             call = kind[1]
             if profile.sink(call, declaration, repo_dir, frozenset(inert | reads)):
+                step = lock_step(call, declaration) if lock_step is not None else None
+                if step is not None:
+                    held[step[0]] = held.get(step[0], 0) + step[1]
+                    if held[step[0]] < 0:
+                        return f"releases a lock it did not take (`{_node_text(call)[:60]}`), which panics"
+                    if held[step[0]] > 1 and step[0][1] == "w":
+                        return f"takes a lock it already holds (`{_node_text(call)[:60]}`), which deadlocks"
                 continue
             why = pure_call(profile, repo_dir, call, declaration, frozenset(inert | reads), depth, stack)
             if why is None:
                 continue
             return f"runs `{_node_text(call)[:60]}` beside the read, which {why}"
         if kind[0] == "defer" and profile.lock(kind[1], declaration):
+            step = lock_step(kind[1], declaration) if lock_step is not None else None
+            if step is not None:
+                deferred.append(step)
             continue
         return f"runs a statement beside the read that may change what it returns (`{_node_text(statement).splitlines()[0][:60]}`)"
+    for lock, step in deferred:
+        held[lock] = held.get(lock, 0) + step
+        if held[lock] < 0:
+            return "releases a lock in a `defer` that it did not take, which panics"
+    if early:
+        read = read_value if read_value is not None else (final[2][0] if is_return and len(final[2]) == 1 else None)
+        for statement in early:
+            calls = profile.early_default(statement, declaration, read) if hasattr(profile, "early_default") else None
+            if calls is None:
+                # Not the read's own default on the client it reads through, nil or not
+                # yet initialised: any other early statement may change what it returns.
+                return f"runs a statement beside the read that may change what it returns (`{_node_text(statement).splitlines()[0][:60]}`)"
+            for call in calls:
+                if not log_sink(call, declaration, repo_dir, frozenset(inert)):
+                    return f"runs `{_node_text(call)[:60]}` before an early return, which is no known logging call"
+            guards.add(statement.id)
     if has_closure(profile.language, declaration.body):
         return "holds a closure"
     if profile.returns(declaration, guards) > (1 if is_return else 0):
@@ -626,6 +669,14 @@ def _use(run: _Run, declaration: Declaration, node: Node, depth: int, stack: tup
     profile = run.profile
     if profile.in_closure(node, declaration):
         return _finding(declaration, "uses the key inside a lambda or a nested function"), ""
+    handled = profile.handle_use(node, declaration) if hasattr(profile, "handle_use") else None
+    if handled is not None:
+        kind, read = handled
+        if kind != "key":
+            # A plain field of a typed handle (its default): no use of the key at all.
+            # Where its value goes is the body rule's and the sibling check's question.
+            return None, "inert"
+        node = read  # `flag.Key()`: the key itself, read back from the handle
     node = profile.unwrap(node)
     index = profile.index_read(node)
     if index is not None:
@@ -649,9 +700,17 @@ def _use(run: _Run, declaration: Declaration, node: Node, depth: int, stack: tup
         # logging call or a pure call of the repository's own functions.
         return None, place
     count = len(profile.arguments(call))
+    # A call of a function value the declaration was handed (Go `get(ctx, key, …)`), on a
+    # path that binds it, is a call of the caller's argument, resolved where it is spelled.
+    target, resolver = call, declaration
+    bound = profile.bound_call(call, declaration) if hasattr(profile, "bound_call") else None
+    if isinstance(bound, str):
+        return _finding(declaration, bound), ""
+    if bound is not None:
+        target, resolver, name = bound
     candidates, unparsed = _candidates(run, name, position, count)
-    candidates = [c for c in candidates if profile.reaches(call, c, declaration) and profile.visible(declaration.path, c)]
-    if not profile.on_own_receiver(call, declaration):
+    candidates = [c for c in candidates if profile.reaches(target, c, resolver) and profile.visible(resolver.path, c)]
+    if not profile.on_own_receiver(target, resolver):
         # Handing the key, untouched, to a method of its own name on ANOTHER object
         # (`f.client.IsEnabled(key)`, a decorator's `_inner.IsEnabled(key)`) is no
         # recursion that could change the key: the declaration is no candidate of itself.
@@ -662,12 +721,14 @@ def _use(run: _Run, declaration: Declaration, node: Node, depth: int, stack: tup
     if noops and not any(c.body is not None for c in candidates):
         return _finding(noops[0], "never reads the key"), ""
     for callee in candidates:
-        found = judge(run, callee, position, depth + 1, stack)
+        with _binding(profile, call, callee, declaration):
+            found = judge(run, callee, position, depth + 1, stack)
         if found is not None:
             return found, ""
-    if candidates and profile.only_repository(call, declaration, run.repo_dir):
-        return None, place
-    why = profile.receiver_refusal(call, declaration, run.repo_dir)
+    if candidates and profile.only_repository(target, resolver, run.repo_dir):
+        why = _effects_beside(profile, call, position, declaration, name)
+        return (_finding(declaration, why), "") if why is not None else (None, place)
+    why = profile.receiver_refusal(target, resolver, run.repo_dir)
     if why is not None:
         return _finding(declaration, f"hands the key to `{name}` {why}, which may test the key rather than read it"), ""
     if is_predicate(name):
@@ -680,14 +741,15 @@ def _use(run: _Run, declaration: Declaration, node: Node, depth: int, stack: tup
         a.type in CLOSURES[profile.language] or has_closure(profile.language, a)
         for i, a in enumerate(profile.arguments(call)) if i != position
     )
-    if not handed_code and not profile.typed_sdk_read(call, name, position, declaration, run.repo_dir) and profile.typed_sdk_read(
-        call, name, position, declaration, run.repo_dir, extensions=False
+    if not handed_code and not profile.typed_sdk_read(target, name, position, resolver, run.repo_dir) and profile.typed_sdk_read(
+        target, name, position, resolver, run.repo_dir, extensions=False
     ):
         return _finding(declaration, f"hands the key to `{name}`, whose SDK runs a provider or hook your repository implements, which may answer something else"), ""
-    if not handed_code and profile.typed_sdk_read(call, name, position, declaration, run.repo_dir):
+    if not handed_code and profile.typed_sdk_read(target, name, position, resolver, run.repo_dir):
         # A known SDK's typed read (:mod:`flag_cleanup.sdk_signatures`): its signature types
         # every other argument, so none of them is a string the key is tested against.
-        return None, place
+        why = _effects_beside(profile, call, position, declaration, name, sdk=True)
+        return (_finding(declaration, why), "") if why is not None else (None, place)
     others = [a for i, a in enumerate(profile.arguments(call)) if i != position]
     if not all(profile.inert_sibling(a, declaration, run.repo_dir) for a in others):
         return _finding(declaration, f"hands the key to `{name}` beside a string, or an argument that may be one, which may test the key rather than read it"), ""
@@ -717,7 +779,7 @@ def judge(run: _Run, declaration: Declaration, position: int, depth: int = 0, st
         found, place = _use(run, declaration, node, depth, stack + (declaration.where,))
         if found is not None:
             return found
-        uses += 1
+        uses += place != "inert"
         results += place == "result"
     if not uses:
         return _finding(declaration, "never reads the key")
@@ -725,6 +787,52 @@ def judge(run: _Run, declaration: Declaration, position: int, depth: int = 0, st
         return _finding(declaration, "never returns a read of the key (it only hands it to a call whose value nothing reads)")
     why = body_refusal(run.profile, run.repo_dir, declaration, parameter)
     return _finding(declaration, why) if why is not None else None
+
+
+def _carrying(profile: Profile, declaration: Declaration, position: int):
+    """What the key parameter of the accessor judged holds, for the whole judgement (a
+    Go typed handle); nothing for a profile that has no such notion."""
+    carrying = getattr(profile, "carrying", None)
+    return carrying(declaration, position) if carrying is not None else contextlib.nullcontext()
+
+
+def _effects_beside(profile: Profile, call: Node, position: int, declaration: Declaration, name: str, sdk: bool = False) -> str | None:
+    """Why an argument beside the key has an effect folding the read would drop, or None
+    (a profile without the notion judges none). Handed to an SDK's read (``sdk``), a function
+    value refuses too: the SDK may call it, and nothing here can follow it."""
+    effect_free = getattr(profile, "effect_free", None)
+    if effect_free is None:
+        return None
+    function_value = getattr(profile, "function_value", None)
+    methods_in_composite = getattr(profile, "methods_in_composite", None)
+    for index, argument in enumerate(profile.arguments(call)):
+        if sdk and index != position and function_value is not None and function_value(argument, declaration):
+            return f"hands `{name}`, beside the key, `{_node_text(argument)[:60]}`, a function value the SDK may call"
+        found = methods_in_composite(argument, declaration) if sdk and index != position and methods_in_composite is not None else None
+        if found is not None:
+            return (
+                f"hands `{name}`, beside the key, `{found[:40]}` inside `{_node_text(argument)[:40]}`, a value of a type of "
+                "yours with methods the SDK may run (`MarshalJSON`, `String`)"
+            )
+        if index != position and not effect_free(argument, declaration):
+            return (
+                f"hands `{name}`, beside the key, `{_node_text(argument)[:60]}`, which may run code that folding "
+                "the read would stop (list the function in `side-effect-free-calls` if it does nothing you need)"
+            )
+    return None
+
+
+def _binding(profile: Profile, call: Node, callee: Declaration, caller: Declaration):
+    """While ``callee`` is judged as reached through ``call``: what each of its parameters
+    was handed there (Go, for a function value it then calls); nothing elsewhere."""
+    binding = getattr(profile, "binding", None)
+    return binding(call, callee, caller) if binding is not None else contextlib.nullcontext()
+
+
+def _judged(run: _Run, declaration: Declaration, position: int) -> KeyFinding | None:
+    """:func:`judge` of an accessor declaration, with what its key parameter holds."""
+    with _carrying(run.profile, declaration, position):
+        return judge(run, declaration, position)
 
 
 def _node_text(node: Node) -> str:
@@ -807,7 +915,8 @@ def key_refusal(
                 if is_noop(profile, repo_dir, declaration, position):
                     noops.append(declaration)
                     continue
-                found = judge(run, declaration, position)
+                with _carrying(profile, declaration, position):
+                    found = judge(run, declaration, position)
                 if found is not None:
                     break
                 readers += declaration.body is not None
@@ -882,10 +991,10 @@ def failing_declarations(
             found["test"].append(declaration)
             continue
         if not profile.test_only(declaration, repo_dir) and any(
-            judge(production, declaration, p) is not None for p in usable
+            _judged(production, declaration, p) is not None for p in usable
         ):
             found["production"].append(declaration)
-        if any(judge(tests, declaration, p) is not None for p in usable):
+        if any(_judged(tests, declaration, p) is not None for p in usable):
             found["test"].append(declaration)
     result = {context: tuple(items) for context, items in found.items()}
     if unparsed is not None:

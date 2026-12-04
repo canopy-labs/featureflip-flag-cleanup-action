@@ -3203,11 +3203,15 @@ def pr_body(
             f"> **⚠️ {count} {noun} deleted.** Each ran the flag's "
             f"**{deleted}** branch — the one this pull request just deleted — "
             "by pinning the flag to it or by leaving the flag unset where its "
-            "default serves it, and its title says that branch is what it tests, "
-            "so its assertions describe behaviour the code can no longer "
-            "produce. The choice was made from the title, so check each one. "
-            "Other overrides pinning that branch were stripped like any other "
-            "entry: their tests are about something that holds either way.",
+            "default serves it, and its title says that branch is what it tests "
+            "(where the title does not name the flag, a test of the kept branch "
+            "beside it also does exactly the same thing up to an assertion made "
+            "the other way), so its assertions describe behaviour "
+            "the code can no longer produce. A test that ran both branches in "
+            "turn lost only the part that ran the deleted one, and says so. "
+            "Check each one. Other overrides pinning that branch were stripped "
+            "like any other entry: their tests are about something that holds "
+            "either way.",
             ">",
             *[
                 f"> - {_md_code(path)} — {_md_code(title)}"
@@ -3872,12 +3876,12 @@ def note_deleted_tests(deleted_tests: tuple[tuple[str, str], ...]) -> None:
     """Log the tests this run deleted because they test the removed branch.
 
     WARNING, like :func:`note_declined_entries`: the deletion was chosen from a
-    test's title, and a reviewer should confirm each one.
+    test's title and what it asserts, and a reviewer should confirm each one.
     """
     if deleted_tests:
         logger.warning(
-            "%d test%s deleted because %s title says %s the branch this "
-            "removal deletes — check %s: %s",
+            "%d test%s deleted or cut because %s title and assertions say %s the "
+            "branch this removal deletes — check %s: %s",
             len(deleted_tests),
             " was" if len(deleted_tests) == 1 else "s were",
             "its" if len(deleted_tests) == 1 else "their",

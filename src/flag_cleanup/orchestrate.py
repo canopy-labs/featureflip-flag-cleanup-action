@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -479,7 +479,9 @@ def run(
             config.side_effect_free_modules
         ), inert_calls.declaring(config.side_effect_free_calls), go_setters.declaring(
             config.test_setters
-        ), ts_key_names.declaring(config.code_keys()), ts_workspace.following(config.workspace_packages == "follow"):
+        ), ts_key_names.declaring(config.code_keys()), ts_workspace.following(
+            config.workspace_packages == "follow"
+        ), trusted_loggers.declaring(config.trusted_loggers):
             proposed = 0
             for candidate in resolved_client.removal_candidates(
                 config.org, config.project, config.staleness

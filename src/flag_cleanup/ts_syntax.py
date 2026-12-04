@@ -93,6 +93,10 @@ _BINDING_FIELDS = ("name", "pattern", "left", "parameter")
 # exactly what Gate 2 must see.
 _NON_BINDING_LEFT_NODES = frozenset({"binary_expression"})
 
+# Import forms whose local name is no field's: a default import
+# (`import_clause`), a namespace import and `import x = require("m")`.
+_FIELDLESS_IMPORT_BINDERS = frozenset({"import_clause", "namespace_import", "import_require_clause", "import_alias"})
+
 # Nodes that destructure; identifiers underneath them are bindings, and the
 # shorthand form (`const { on } = cfg`) has no field at all.
 _PATTERN_NODES = frozenset(
@@ -1108,6 +1112,26 @@ def binding_nodes(root: Node) -> list[Node]:
             if target is not None:
                 _collect(target)
     return found
+
+
+def all_binding_nodes(root: Node) -> list[Node]:
+    """:func:`binding_nodes` plus the local names imports introduce under no
+    binding field: a default import, ``* as ns``, ``import x = require()``,
+    ``import x = Ns.Name`` and the alias of ``import { a as b }``. Each node
+    once. For a question about EVERY binding of a name (is ``__filename``
+    the module's own?); :func:`binding_nodes` stays field-only because its
+    counting callers add the import forms they need themselves."""
+    found = {n.id: n for n in binding_nodes(root)}
+    for node in _walk(root):
+        if node.type in _FIELDLESS_IMPORT_BINDERS:
+            for child in node.named_children:
+                if child.type == "identifier":
+                    found.setdefault(child.id, child)
+        elif node.type == "import_specifier":
+            alias = node.child_by_field_name("alias")
+            if alias is not None and alias.type == "identifier":
+                found.setdefault(alias.id, alias)
+    return list(found.values())
 
 
 def _binding_names(root: Node, source_bytes: bytes) -> list[str]:

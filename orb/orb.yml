@@ -127,6 +127,15 @@ commands:
           body; every other check still runs. On your word, not a proof: if
           the accessor can return anything but the flag's value, the removal
           is wrong. Empty (the default) changes nothing.
+      trusted-loggers:
+        type: string
+        default: ""
+        description: >-
+          Go only, for now. Comma-separated logging entry points you declare
+          harmless, each an import path and the package's logging function
+          joined by a dot (`github.com/acme/app/pkg/logger.L`). A call rooted
+          at one counts as a logging call when a wrapper is judged; what it is
+          handed is still judged. On your word, not a proof.
       key-aliases:
         type: string
         default: ""
@@ -337,6 +346,7 @@ commands:
             export FEATUREFLIP_SIDE_EFFECT_FREE_CALLS="<< parameters.side-effect-free-calls >>"
             export FEATUREFLIP_TEST_SETTERS="<< parameters.test-setters >>"
             export FEATUREFLIP_TRUSTED_ACCESSORS="<< parameters.trusted-accessors >>"
+            export FEATUREFLIP_TRUSTED_LOGGERS="<< parameters.trusted-loggers >>"
             export FEATUREFLIP_KEY_ALIASES="<< parameters.key-aliases >>"
             export FEATUREFLIP_FLAG_MAPS="<< parameters.flag-maps >>"
             export FEATUREFLIP_WORKSPACE_PACKAGES="<< parameters.workspace-packages >>"
@@ -374,6 +384,7 @@ commands:
               -e FEATUREFLIP_SIDE_EFFECT_FREE_CALLS \
               -e FEATUREFLIP_TEST_SETTERS \
               -e FEATUREFLIP_TRUSTED_ACCESSORS \
+              -e FEATUREFLIP_TRUSTED_LOGGERS \
               -e FEATUREFLIP_KEY_ALIASES \
               -e FEATUREFLIP_FLAG_MAPS \
               -e FEATUREFLIP_WORKSPACE_PACKAGES \
