@@ -83,7 +83,7 @@ from typing import Callable, Iterable, Mapping
 
 from tree_sitter import Node
 
-from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, jvm_setup_tests, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
+from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, jvm_reach, jvm_setup_tests, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
 from flag_cleanup.key_const import (
     _CSHARP_FLAG_READ_CALLEES,
     _DART_FLAG_READ_CALLEES,
@@ -115,6 +115,9 @@ SETTER_TEST = "setter test"
 #: removed value of the read and the test may reach that read
 #: (:mod:`flag_cleanup.jvm_setup_tests`); carries the test's name.
 SETUP_TEST = "setup test"
+#: A Go test deleted because it can reach the read through a shared helper that pinned the
+#: removed value (:mod:`flag_cleanup.go_reach`); carries the test's name.
+REACHED_TEST = "reached test"
 #: A C# test deleted because a loose double of the read answered it the
 #: removed ``false`` by default (:mod:`flag_cleanup.cs_loose_defaults`).
 DEFAULT_TEST = "default test"
@@ -131,6 +134,44 @@ RELIED_ON_DEFAULT = go_defaults.RELIED_ON_DEFAULT
 #: was meant to steer is folded, so it no longer has an effect. A ``bindings``
 #: row carrying the statement (:func:`flag_cleanup.go_setters.inert`).
 INERT_OVERRIDE = "override without effect"
+#: A TypeScript/JavaScript test file that replaces a module declaring the
+#: flag's key constant (:mod:`flag_cleanup.ts_key_mocks`): kept as it is and
+#: listed for review. Carries a :class:`MockedModule`.
+KEY_MODULE_MOCK = "key module mock"
+#: A TypeScript/JavaScript test file that replaces a module a read of the flag
+#: goes through (the accessor's, a client's or a hook's) by a module mock with
+#: a factory, an object or a manual mock: kept as it is and listed for review,
+#: like :data:`KEY_MODULE_MOCK`, in the same section of the pull request.
+#: Carries a :class:`MockedModule`.
+ACCESSOR_MODULE_MOCK = "accessor module mock"
+
+#: Characters a line of text shown in a log or a pull request must not hold:
+#: C0 and C1 controls (CR and LF end a GitHub Actions workflow command's line,
+#: so a value holding them could start one) and the Unicode line and
+#: paragraph separators.
+_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def one_line(text: str) -> str:
+    """``text`` as one plain line: every control character (newlines
+    included) becomes a space, and runs of whitespace collapse to one."""
+    return " ".join(_UNPRINTABLE.sub(" ", text).split())
+
+
+@dataclass(frozen=True)
+class MockedModule:
+    """The text of a :data:`KEY_MODULE_MOCK` or :data:`ACCESSOR_MODULE_MOCK`
+    row: the mocked module as the call spells it (customer source, made one
+    line by :func:`one_line` here), and the 1-based line of the call. Two
+    fields, never joined into one string: a specifier is the customer's text,
+    and a separator inside it would let it rewrite the line number."""
+
+    module: str
+    line: int
+
+    @classmethod
+    def of(cls, module: str, line: int) -> "MockedModule":
+        return cls(one_line(module), int(line))
 #: A C# test helper's parameter removed by a pin (:mod:`flag_cleanup.cs_param_pins`),
 #: one per helper; carries its signature and how many calls lost the argument.
 PINNED_PARAMETER = "pinned parameter"
@@ -2939,6 +2980,7 @@ def resolve(
         ),
         pin_kept=pin_kept,
         jvm_setup=language in ("java", "kt") and wrapper is None,
+        reads=reads,
     )
 
 
@@ -3067,10 +3109,42 @@ def _setup_plans(
     treatment: bool,
     checkout: tuple[str, str] | None,
     language: str,
+    reads: str = "",
+    flag_key: str = "",
 ) -> dict[int, "jvm_setup_tests.Plan"]:
     """:func:`jvm_setup_tests.plan` for this file's statements."""
     if checkout is None:
         return {}
+    reach = None
+    if language == "java" and reads:
+        read_names = frozenset(reads.replace("\\", "").split("|"))
+        repo_dir, own = checkout
+        repo_cache: list[list[tuple[str, str]]] = []
+
+        def repo_files() -> list[tuple[str, str]]:
+            if not repo_cache:
+                from flag_cleanup import source_index
+
+                found: list[tuple[str, str]] = []
+                for entry in source_index.files(repo_dir, (".java", ".kt", ".kts")):
+                    try:
+                        found.append((str(Path(entry.path).resolve()), Path(entry.path).read_text(encoding="utf-8")))
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                repo_cache.append(found)
+            return repo_cache[0]
+
+        def stubs_read(test: Node) -> bool:
+            return any(
+                test.start_byte <= s.start_byte < test.end_byte and kind_of(s)[0] == STUB for s in statements
+            )
+
+        def reach(owner: Node, stub_statement: Node, tests: list[Node]):
+            return jvm_reach.prove(
+                owner=owner, data=data, stub=stub_statement, statements=statements, tests=tests,
+                stubs_read=stubs_read, read_names=read_names, flag_key=flag_key, repo_files=repo_files,
+                parse=lambda text: syntax._parse(text, "java"), path=str(Path(own).resolve()),
+            )
 
     def kind_of(statement: Node) -> tuple[str | None, str | None]:
         kind, value, _ = _recognise(_text(statement, data), patterns)
@@ -3088,6 +3162,7 @@ def _setup_plans(
         named_elsewhere=lambda name, span: _class_named_elsewhere(checkout[0], name, checkout[1], span),
         stub=STUB,
         verification=VERIFICATION,
+        reach=reach,
     )
 
 
@@ -3172,6 +3247,7 @@ def _apply(
     class_pins: tuple[re.Pattern[str], re.Pattern[str], tuple[str, str] | None] | None = None,
     pin_kept: bool = False,
     jvm_setup: bool = False,
+    reads: str = "",
 ) -> tuple[str, list[Removal]]:
     """Decide each test or statement from its stubs and delete what goes, with
     the ``extra`` spans another recogniser already decided. ``siblings``,
@@ -3264,7 +3340,7 @@ def _apply(
         else {}
     )
     setup_plan = (
-        _setup_plans(statements, profile, data, patterns, treatment, checkout, language)
+        _setup_plans(statements, profile, data, patterns, treatment, checkout, language, reads, flag_key)
         if jvm_setup and language in ("java", "kt") and wrapper is None
         else {}
     )

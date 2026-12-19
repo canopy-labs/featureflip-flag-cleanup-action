@@ -332,6 +332,19 @@ inputs:
       nothing.
     required: false
     default: ''
+  trusted-sources:
+    description: >-
+      TypeScript and JavaScript, with `flag-maps`. Comma-separated getters you
+      declare read text from outside the program, each a receiver and a method
+      joined by a dot, such as `store.get` for a storage wrapper over
+      `localStorage`. A flag-map write keyed by the result of one (the
+      override a person sets by hand) counts as inert once the flag is gone,
+      like one keyed by `localStorage.getItem`. The receiver's first name must
+      be bound by an import in the file. On your word, not a proof: if the
+      getter can return a key your program chose, the removal is wrong. Empty
+      (the default) changes nothing.
+    required: false
+    default: ''
   key-aliases:
     description: >-
       For code whose flag keys are spelled differently from the keys in
@@ -381,6 +394,22 @@ inputs:
       immediately (exit 2).
     required: false
     default: 'false'
+  isolated-test-files:
+    description: >-
+      TypeScript and JavaScript only. Comma- or newline-separated path globs,
+      relative to the repository root, of the test files you declare run in a
+      module registry of their own (`packages/**/*.unit.test.ts`), whatever
+      your runner configuration and scripts say. This and `isolated-test-mocks`
+      are the only ways an accessor's own test is deleted: no runner's
+      isolation is inferred, Jest's included.
+      Another test file's mocks, spies and writes are then set aside for the
+      files the globs name, and for no other file. On your word, not a proof:
+      if a matched test file shares a registry with another, the removal can
+      be wrong. Each named file runs in a module registry of its own: no other test file is loaded into it, whether as a setup file or an import. Glob syntax: literal characters, `*`, `?`, `**` as a whole segment, `{a,b}` of literal alternatives; an
+      absolute path, `..`, a character class, an extglob, `!` or other syntax fails the run immediately
+      (exit 2). Empty (the default) changes nothing.
+    required: false
+    default: ''
   flag-maps:
     description: >-
       TypeScript and JavaScript only: comma-separated names of objects whose
@@ -388,7 +417,7 @@ inputs:
       `<expression ending in that name>[KEY]`, with KEY the flag's key as a
       string literal or as a constant of the same file, is a read of the flag.
       EVERY object with a listed name, in every file and scope, is treated as
-      the flag map, so list a distinctive name and not `flags`. The read is
+      the flag map, so list a distinctive name and not `flags`. The maps you name must hold flag values only: a function stored in one that looks keys up by a computed name is not followed, so name such a map only if it holds no such function. The read is
       folded only as the condition of an `if`, `while` or ternary, the operand
       of `!`, or an operand of `&&`/`||` in such a position; any other position
       is left as written. A run with a folded read checks the whole checkout once,
@@ -550,10 +579,12 @@ runs:
     FEATUREFLIP_TEST_SETTERS: ${{ inputs.test-setters }}
     FEATUREFLIP_TRUSTED_ACCESSORS: ${{ inputs.trusted-accessors }}
     FEATUREFLIP_TRUSTED_LOGGERS: ${{ inputs.trusted-loggers }}
+    FEATUREFLIP_TRUSTED_SOURCES: ${{ inputs.trusted-sources }}
     FEATUREFLIP_KEY_ALIASES: ${{ inputs.key-aliases }}
     FEATUREFLIP_FLAG_MAPS: ${{ inputs.flag-maps }}
     FEATUREFLIP_WORKSPACE_PACKAGES: ${{ inputs.workspace-packages }}
     FEATUREFLIP_ISOLATED_TEST_MOCKS: ${{ inputs.isolated-test-mocks }}
+    FEATUREFLIP_ISOLATED_TEST_FILES: ${{ inputs.isolated-test-files }}
     FEATUREFLIP_DIRECTORIES: ${{ inputs.directories }}
     FEATUREFLIP_IGNORE: ${{ inputs.ignore }}
     FEATUREFLIP_FLAGS: ${{ inputs.flags }}

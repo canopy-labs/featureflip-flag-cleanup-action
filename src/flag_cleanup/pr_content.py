@@ -44,6 +44,10 @@ from flag_cleanup.mock_stubs import (
     DUPLICATE_TEST,
     FALSE_TITLE,
     INERT_OVERRIDE,
+    KEY_MODULE_MOCK,
+    ACCESSOR_MODULE_MOCK,
+    MockedModule,
+    one_line,
     FOLDED_TEST,
     GATE_NAMED,
     PINNED_PARAMETER,
@@ -55,6 +59,7 @@ from flag_cleanup.mock_stubs import (
     OWN_TEST,
     SETTER_TEST,
     SETUP_TEST,
+    REACHED_TEST,
     DEFAULT_TEST,
     DEFAULT_TEST_KEPT,
     SIBLING_TEST,
@@ -65,6 +70,7 @@ from flag_cleanup.mock_stubs import (
     COUNT_WORD,
 )
 from flag_cleanup.residue import Residue
+from flag_cleanup import cs_gate_delete
 from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.python_constant_function import COLLAPSED_FUNCTION
@@ -72,6 +78,7 @@ from flag_cleanup.ruby_guard_methods import EMPTIED_KIND as EMPTIED_METHOD
 from flag_cleanup.python_attribute_fold import REMOVED_KIND as REMOVED_ATTRIBUTE
 from flag_cleanup.ruby_ivar_fold import KEPT_KIND as KEPT_IVAR
 from flag_cleanup.cross_file_php_features import REMOVED_FEATURE_CLASS
+from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.ts_readiness_gates import EDITED_COMMENT, KEPT_GUARD, NAMED_IN_COMMENT, REMOVED_GATE, REMOVED_GUARD
 from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
@@ -255,12 +262,17 @@ REPORTED_BINDING_KINDS = frozenset(
         STALE_HELPER,
         IDENTICAL_TEST,
         OFF_BRANCH_TEST,
+        KEY_MODULE_MOCK,
+        ACCESSOR_MODULE_MOCK,
         UNWRAPPED_PROVIDER,
         EMPTIED_EFFECT,
         REMOVED_DEFAULT,
         INERT_OVERRIDE,
         DECLARED_LOAD,
         REMOVED_FEATURE_CLASS,
+        REMOVED_ENUM_ENTRY,
+        REMOVED_ENUM_BRANCH,
+        ENUM_DATA_PATH,
         DISCARDED_CALL,
         HOISTED_CALL,
         DECLARED_CALL,
@@ -300,6 +312,54 @@ def _removed_feature_class_lines(removed: list[tuple[str, str]]) -> list[str]:
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in removed[:20]],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _removed_enum_entry_lines(
+    entries: list[tuple[str, str]], branches: list[tuple[str, str]]
+) -> list[str]:
+    """The callout naming each enum entry deleted because nothing read it,
+    and each ``when`` branch that named it, or nothing."""
+    if not entries:
+        return []
+    count = len(entries)
+    rows = [*[(p, t) for p, t in entries], *[(p, t) for p, t in branches]]
+    return [
+        f"> **{count} enum entr{'y' if count == 1 else 'ies'} deleted.** "
+        f"{'Its' if count == 1 else 'Each'} holds this flag's key and no code "
+        "reads it: every mention in the repository was the declaration or a "
+        "`when` branch that only names it. The enum is not iterated, looked up "
+        "by name or ordered by position anywhere this run could find. Check the "
+        "stored values and the remote configuration that still carry the key:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:20]],
+        *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []),
+        "",
+    ]
+
+
+def _enum_data_path_lines(rows: list[tuple[str, str]]) -> list[str]:
+    """The warning naming each deleted enum entry that stored or incoming data may still name. It
+    is given for every deletion, since a library that reads or writes enums by name can reach the
+    enum through a type this run cannot follow; the libraries found in the repository are named
+    when there are any."""
+    if not rows:
+        return []
+    items = []
+    for entry, libraries in (text.partition(": ")[::2] for _, text in rows[:20]):
+        found = f" (found in this repository: {libraries})" if libraries else ""
+        items.append(
+            f"> - Stored or incoming data that names {_md_code(entry)} (JSON, request parameters, "
+            f"database rows) will no longer decode{found}."
+        )
+    return [
+        "> **Check stored and incoming data for the deleted enum "
+        f"entr{'y' if len(rows) == 1 else 'ies'}.** A library that reads or writes enums by name "
+        "can reach the enum through a type this run cannot follow:",
+        ">",
+        *items,
+        *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []),
         "",
     ]
 
@@ -1823,6 +1883,60 @@ def _inert_override_lines(
     ]
 
 
+#: The rows of a test that replaces a module the flag's key or read goes through.
+_MODULE_MOCK_KINDS = frozenset({KEY_MODULE_MOCK, ACCESSOR_MODULE_MOCK})
+
+
+def _key_module_mocks(bindings: tuple[tuple[str, str, str], ...]) -> list[tuple[str, str, str, str]]:
+    """``(test file, mocked module, line, kind)`` for each
+    :data:`KEY_MODULE_MOCK` and :data:`ACCESSOR_MODULE_MOCK` row, every field
+    one line (:func:`mock_stubs.one_line`). A row that does not carry a
+    :class:`MockedModule` whose line is all digits is dropped: its text is the
+    customer's, and nothing else of it is shown."""
+    rows = []
+    for path, kind, text in bindings:
+        if kind not in _MODULE_MOCK_KINDS or not isinstance(text, MockedModule):
+            continue
+        line = str(text.line)
+        if not re.fullmatch(r"\d+", line):
+            continue
+        rows.append((one_line(path), one_line(text.module), line, kind))
+    return rows
+
+
+def _key_module_mock_lines(bindings: tuple[tuple[str, str, str], ...]) -> list[str]:
+    """The warning naming each test that replaces a module the flag's key is
+    declared in, left as it is, or nothing."""
+    rows = _key_module_mocks(bindings)
+    if not rows:
+        return []
+    count = len(rows)
+    if all(kind == KEY_MODULE_MOCK for *_, kind in rows):
+        what = "the module this flag's key is declared in"
+        taken = "the key a read takes under that test may not be the one the code declares"
+    else:
+        what = "a module this flag's key is declared in or its read goes through"
+        taken = (
+            "the key a read takes, or what it answers, under that test may not be what the code "
+            "gives it"
+        )
+    return [
+        f"> **⚠️ {count} test{'' if count == 1 else 's'} replace{'s' if count == 1 else ''} "
+        f"{what}; check "
+        f"{'it' if count == 1 else 'each one'}.** "
+        f"{'It mocks' if count == 1 else 'Each mocks'} that module (a factory, an object or a "
+        f"manual mock), so {taken}, and the test may behave differently after the removal. The "
+        "mocks were left as they are, even where a factory names the removed key:",
+        ">",
+        *[
+            f"> - {_md_code(path)} (line {line}) replaces {_md_code(module)}"
+            for path, module, line, _kind in rows[:20]
+        ],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _removed_default_lines(
     defaults: list[tuple[str, str]], kept: str, deleted: str, any_deleted: bool
 ) -> list[str]:
@@ -2002,7 +2116,8 @@ def _shown_rows(rows: tuple[tuple, ...], show) -> tuple[tuple, ...]:
 def _shown_residue(residue: Residue, show) -> Residue:
     """``residue`` with every path spelled by ``show``. ``outside`` is left
     alone: it is already relative to the checkout root, and read against the
-    working directory it could name a different file."""
+    working directory it could name a different file. ``generated_spelled`` is
+    relative to the checkout root too."""
     return replace(
         residue,
         stubbed=_shown_rows(residue.stubbed, show),
@@ -2191,6 +2306,7 @@ def pr_body(
     renamed_tests = _renamed_tests(bindings)
     removed_defaults = _removed_defaults(bindings)
     off_branch_tests = [(path, text) for path, kind, text in bindings if kind == OFF_BRANCH_TEST]
+    key_module_mocks = tuple(b for b in bindings if b[1] in _MODULE_MOCK_KINDS)
     inert_overrides = tuple(b for b in bindings if b[1] == INERT_OVERRIDE)
     code_key = config.code_key(candidate.key)
     flag_url = (
@@ -2409,6 +2525,22 @@ def pr_body(
             ),
             "",
         ]
+    if residue.generated_spelled:
+        shown = residue.generated_spelled[:20]
+        lines += [
+            f"> **ℹ️ {len(residue.generated_spelled)} generated file(s) still spell this "
+            "flag.** The run does not edit generated files: a hand edit is overwritten by "
+            "the next regeneration, and a repository's drift check fails on one. Remove "
+            "the flag from the source they are generated from, then regenerate them:",
+            ">",
+            *[f"> - {_md_code(path)}" for path in shown],
+            *(
+                [f"> - ...and {len(residue.generated_spelled) - len(shown)} more"]
+                if len(residue.generated_spelled) > len(shown)
+                else []
+            ),
+            "",
+        ]
     if residue.generated_comment_only:
         shown = residue.generated_comment_only[:20]
         lines += [
@@ -2610,6 +2742,9 @@ def pr_body(
     marked_imports = [
         (path, text) for path, kind, text in bindings if kind == "marked import"
     ]
+    enum_entries = [(path, text) for path, kind, text in bindings if kind == REMOVED_ENUM_ENTRY]
+    enum_branches = [(path, text) for path, kind, text in bindings if kind == REMOVED_ENUM_BRANCH]
+    enum_data_paths = [(path, text) for path, kind, text in bindings if kind == ENUM_DATA_PATH]
     marked_locals = [
         (path, text) for path, kind, text in bindings if kind == "marked local"
     ]
@@ -2808,6 +2943,8 @@ def pr_body(
     lines += _call_site_comment_lines(call_site_rows)
     lines += _declared_load_lines(declared_loads)
     lines += _removed_feature_class_lines(feature_classes)
+    lines += _removed_enum_entry_lines(enum_entries, enum_branches)
+    lines += _enum_data_path_lines(enum_data_paths)
     lines += _bare_import_lines(bare_imports)
     lines += _marked_import_lines(marked_imports)
     lines += _marked_local_lines(marked_locals)
@@ -2957,6 +3094,7 @@ def pr_body(
     mocked_tests = [(path, text) for path, kind, text in test_doubles if kind == "test"]
     setter_tests = [(path, text) for path, kind, text in test_doubles if kind == SETTER_TEST]
     setup_tests = [(path, text) for path, kind, text in test_doubles if kind == SETUP_TEST]
+    reached_tests = [(path, text) for path, kind, text in test_doubles if kind == REACHED_TEST]
     default_tests = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST]
     default_kept = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST_KEPT]
     sibling_tests = [(path, text) for path, kind, text in test_doubles if kind == SIBLING_TEST]
@@ -2985,6 +3123,18 @@ def pr_body(
         if kind not in _NOT_MOCK_LINES and kind != _TRIVIAL_ASSERTION
     ]
     trivial = [(path, text) for path, kind, text in test_doubles if kind == _TRIVIAL_ASSERTION]
+    gate_rows = [(path, kind, text) for path, kind, text in test_doubles if kind in _GATE_KINDS]
+    if gate_rows:
+        lines += [
+            f"> **⚠️ Code behind an attribute gate was deleted ({len(gate_rows)} item(s)).** The flag "
+            f"stays {'on' if candidate.treatment else 'off'}, so what the gate decorates can never run. "
+            "Each item below was proven to belong to it only: an action or controller whose name and routes "
+            "no other code spells, and tests whose only subject it was. Anything not proven refuses the flag "
+            "instead. Types only the deleted code used are kept, and listed as now unused.",
+            ">",
+            *[f"> - {_md_code(path)} — {kind}: {_md_code(text)}" for path, kind, text in gate_rows],
+            "",
+        ]
     if mocked_tests:
         count = len(mocked_tests)
         noun = "test was" if count == 1 else "tests were"
@@ -3004,19 +3154,37 @@ def pr_body(
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
+    if reached_tests:
+        count = len(reached_tests)
+        noun = "test was" if count == 1 else "tests were"
+        lines += [
+            f"> **⚠️ {count} {noun} deleted with a shared setup helper's pin of the "
+            f"{'false' if candidate.treatment else 'true'} value.** The helper set the flag to the "
+            f"**{deleted}** value this pull request deletes, then built the service every test below "
+            "uses, and each of them can reach a read of the flag through it (every call the proof "
+            "could not follow keeps the flag refused). The helper's pin went with them. Check that "
+            "nothing else in them was worth keeping:",
+            ">",
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in reached_tests[:50]],
+            *([f"> - ...and {count - 50} more"] if count > 50 else []),
+            "",
+        ]
     if setup_tests:
         count = len(setup_tests)
         noun = "test was" if count == 1 else "tests were"
         lines += [
             f"> **⚠️ {count} {noun} deleted with its class's setup stub.** The class's "
             f"setup method stubbed the flag read to return `{'false' if candidate.treatment else 'true'}` "
-            f"— the **{deleted}** branch, which this pull request deletes — and the "
-            "class holds no other test, so its one test goes with the stub, whether or "
-            "not it reaches the read (a re-stub hidden in another file's helper is not seen, so a "
-            "test that relied on one is deleted too). Check that nothing else in it was worth keeping:",
+            f"— the **{deleted}** branch, which this pull request deletes — so every test of the "
+            "class that does not stub the read itself ran that branch. A class with one test "
+            "loses it whether or not it reaches the read. In a class with several, the tests "
+            "that can reach the read (through the class under test's methods and the test's own "
+            "helpers) are deleted, and the tests that provably cannot stay. A reached test may "
+            "never have got as far as the read, and a test that relied on a re-stub hidden in "
+            "another file's helper is deleted too. Every deleted test is listed; check that "
+            "nothing in them was worth keeping:",
             ">",
-            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in setup_tests[:20]],
-            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in setup_tests],
             "",
         ]
     if default_tests:
@@ -3473,6 +3641,7 @@ def pr_body(
             "",
         ]
     lines += _off_branch_test_lines(off_branch_tests, deleted)
+    lines += _key_module_mock_lines(key_module_mocks)
     lines += _removed_default_lines(removed_defaults, kept, deleted, bool(deleted_tests))
     lines += _inert_override_lines(inert_overrides, kept, deleted)
     lines += _renamed_test_lines(renamed_tests, kept)
@@ -3530,6 +3699,10 @@ def _withheld_detail(reason: str) -> str:
     return f" — {_one_line(reason[len(marker):])}" if reason.startswith(marker) else ""
 
 
+_GATE_KINDS = (
+    cs_gate_delete.ACTION, cs_gate_delete.CONTROLLER, cs_gate_delete.TEST, cs_gate_delete.REGISTRATION,
+    cs_gate_delete.PRIVATE, cs_gate_delete.UNUSED, cs_gate_delete.STUB,
+)
 #: Not refusals: what became of a keyless wrapper (see `wrapper_inline`).
 _WRAPPER_STATUSES = ("complete", "partial")
 #: Not refusals either: a sibling implementation deleted with a complete
@@ -3543,7 +3716,9 @@ _WRAPPER_NOTES = ("sibling", "shared", "doc-reference", "residue", "residue-kept
 _TRIVIAL_ASSERTION = "assertion"
 #: Test-double removal kinds that are not a mock line.
 _NOT_MOCK_LINES = (
-    go_store_defaults.UNSET_DEFAULT, TEST, SETTER_TEST, SETUP_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
+    cs_gate_delete.ACTION, cs_gate_delete.CONTROLLER, cs_gate_delete.TEST, cs_gate_delete.REGISTRATION,
+    cs_gate_delete.PRIVATE, cs_gate_delete.UNUSED, cs_gate_delete.STUB,
+    go_store_defaults.UNSET_DEFAULT, TEST, SETTER_TEST, SETUP_TEST, REACHED_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
     FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, RENAMED_FOR_GATE, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
 )
 
@@ -3970,6 +4145,47 @@ def note_removed_defaults(bindings: tuple[tuple[str, str, str], ...]) -> None:
         )
 
 
+def note_enum_entries(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log the deleted enum entries and the stored-data warning :func:`pr_body` gives for each;
+    the dry run's only outlet for it besides the diff."""
+    entries = [text for _, kind, text in bindings if kind == REMOVED_ENUM_ENTRY]
+    if not entries:
+        return
+    logger.info("%d unread enum entr%s deleted: %s", len(entries), "y" if len(entries) == 1 else "ies", ", ".join(entries))
+    for _, kind, text in bindings:
+        if kind != ENUM_DATA_PATH:
+            continue
+        entry, _, libraries = text.partition(": ")
+        found = f" (found in this repository: {libraries})" if libraries else ""
+        logger.warning(
+            "check stored and incoming data: data that names %s (JSON, request parameters, "
+            "database rows) will no longer decode%s",
+            entry,
+            found,
+        )
+
+
+def note_key_module_mocks(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log each test that replaces a module the flag's key is declared in or
+    its read goes through, the warning :func:`pr_body` gives; the dry run's
+    only outlet for it."""
+    # Every field is one line (:func:`_key_module_mocks`): a test path or a
+    # specifier holding a newline could otherwise start a workflow command.
+    for path, module, line, kind in _key_module_mocks(bindings):
+        what = (
+            "the module this flag's key is declared in"
+            if kind == KEY_MODULE_MOCK
+            else "a module this flag's read goes through"
+        )
+        logger.warning(
+            "%s (line %s) replaces %s, " + what + "; the test may "
+            "behave differently after the removal: check it",
+            path,
+            line,
+            module,
+        )
+
+
 def note_renamed_tests(bindings: tuple[tuple[str, str, str], ...]) -> None:
     """Log the test titles this run rewrote; the dry run's only outlet besides
     the diff."""
@@ -4260,7 +4476,7 @@ def _enum_lines(
         lines += [
             f"> **ℹ️ {len(left)} enum entr{'y' if len(left) == 1 else 'ies'} holding "
             "this flag's key "
-            f"{'was' if len(left) == 1 else 'were'} left in place:**",
+            f"{'was' if len(left) == 1 else 'were'} left in place for you to delete:**",
             ">",
             *listed(
                 f"> - {_md_code(text)} ({_md_code(f'{path}:{line}')}) was left in "

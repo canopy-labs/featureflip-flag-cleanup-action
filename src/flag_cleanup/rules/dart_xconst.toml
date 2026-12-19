@@ -186,3 +186,59 @@ replace_node = "call"
 replace = "@treated"
 groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated"]
+
+[[rules]]
+# xconst: riverpod
+# `ref.watch(provider(Owner.X))` / `ref.read(...)`: an enum entry handed to a
+# generated riverpod family provider, read through riverpod's ref. The WHOLE
+# outer call is the read (its value is the flag's); the inner call is a
+# provider object, so no first-argument block is ever cloned for the
+# provider's name. __XCONST_PROVIDER__ is the provider the reader proof bound.
+# One block per verb: `#any-of?` is not used in these files.
+name = "xconst_riverpod_watch"
+query = """(
+  (call_expression
+      function: (member_expression
+          object: (identifier)
+          property: (identifier) @verb)
+      arguments: (arguments
+        . (call_expression
+            function: (identifier) @provider
+            arguments: (arguments
+              . (member_expression
+                  object: [(identifier) (member_expression)] @key_owner
+                  property: (identifier) @key_member) .)) .)) @call
+  (#eq? @verb "watch")
+  (#eq? @provider "__XCONST_PROVIDER__")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]
+
+[[rules]]
+# xconst: riverpod
+name = "xconst_riverpod_read"
+query = """(
+  (call_expression
+      function: (member_expression
+          object: (identifier)
+          property: (identifier) @verb)
+      arguments: (arguments
+        . (call_expression
+            function: (identifier) @provider
+            arguments: (arguments
+              . (member_expression
+                  object: [(identifier) (member_expression)] @key_owner
+                  property: (identifier) @key_member) .)) .)) @call
+  (#eq? @verb "read")
+  (#eq? @provider "__XCONST_PROVIDER__")
+  (#eq? @key_owner "__XCONST_OWNER__")
+  (#eq? @key_member "__XCONST_MEMBER__")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated"]

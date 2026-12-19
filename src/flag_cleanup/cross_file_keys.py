@@ -166,6 +166,12 @@ class KeyReference:
     accessor: str = ""
     #: The enum entry the read was proven against; None for a constant.
     declaration: KeyDeclaration | None = None
+    #: A Dart read through a generated riverpod family provider
+    #: (``ref.watch(provider(Owner.X))``): the provider's name, which the
+    #: reader rule matches as the callee inside the ``watch``/``read`` call.
+    provider: str = ""
+    #: The library declaring that provider, whose import the fold may strand.
+    provider_library: str = ""
 
 
 @dataclass(frozen=True)
@@ -187,6 +193,9 @@ class Refusal:
     #: mock (``Setup(x => x.IsEnabled(Keys.X))``), an expression tree no reader
     #: rule folds. The test-double pass resolves the line by this text.
     described: str = field(default="", compare=False)
+    #: The byte span of the node refused, when one was: what a judged take
+    #: is matched by (:attr:`Profile.enum_relays`), never the line.
+    span: tuple[int, int] = field(default=(-1, -1), compare=False)
 
 
 @dataclass(frozen=True)
@@ -429,6 +438,20 @@ class Profile:
     #: a kept declaration, each listed as :data:`DECLARATION_KEPT`. Off, an
     #: escape leaves only its own file (TypeScript's).
     escapes_void_readers: bool = False
+    #: Whether :attr:`enum_escapes` takes a ``relays`` list and fills it with
+    #: ``(module, exported name, entries, path, line)`` for each export of an entry's
+    #: owner again (a barrel's ``export { Flags } from``, ``export default
+    #: Flags``). Each is then followed: the files that may import that
+    #: module are judged as an enum's importers, under the exported name, and
+    #: a mutable owner's reads fold only if every one of them only reads it.
+    #: A reader refusal of :data:`IMPORT_UNRESOLVED` (a take through a
+    #: specifier the run cannot follow) then voids a mutable owner's reads
+    #: too: what such a file does with the owner is not judged. An empty
+    #: exported name records no export but a take the scan judged itself:
+    #: the last item is then the byte span of a node it judged, and a refusal
+    #: of exactly that node (:attr:`Refusal.span`) for those entries voids
+    #: nothing. Never a line: another use sharing it is not judged by that.
+    enum_relays: bool = False
     #: ``(path, source, flag_key)``: for a profile with
     #: :attr:`readers_need_deletable`, the name of every constant holding the
     #: key in the file when nothing there can give one another value, so its
@@ -646,7 +669,12 @@ def refusal(path: str, node: Node, reason: str, source: str, entry: str = "") ->
     line = node.start_point[0]
     lines = source.splitlines()
     return Refusal(
-        path, line + 1, reason, lines[line].strip() if line < len(lines) else "", entry
+        path,
+        line + 1,
+        reason,
+        lines[line].strip() if line < len(lines) else "",
+        entry,
+        span=(node.start_byte, node.end_byte),
     )
 
 
@@ -1315,25 +1343,72 @@ def _resolve(
         # entry is that refusal: its reason is the constant's for the spelling.
         refused_at = {(r.path, r.line, r.entry) for r in refusals if r.entry}
         escaped: set[str] = set()
-        unread = _UnparsedUses(profile, entries, repo_dir)
-        for path, source in sorted(sources.items()):
-            if path in ignored:
-                continue
-            if unparsed and Path(path).suffix in unparsed:
-                escapes = unread(path, source)
-                if source is not None and profile.enum_unparsed_escapes is not None:
-                    escapes += profile.enum_unparsed_escapes(path, source, entries, repo_dir)
-            elif source is None or not path.endswith(family_extensions):
-                continue
-            else:
-                escapes = profile.enum_escapes(path, source, entries, repo_dir)
-            for escape in escapes:
-                escaped.add(escape.entry)
-                if not escape.harmless:
-                    mutated.add(escape.entry)
-                if (escape.path, escape.line, escape.entry) not in refused_at:
-                    refused_at.add((escape.path, escape.line, escape.entry))
-                    refusals.append(escape)
+        # A list: refusals equal but for their span are distinct takes.
+        taken_unresolved = [r for r in refusals if r.entry and r.reason == IMPORT_UNRESOLVED]
+        judged_takes: set[tuple[str, tuple[int, int], str]] = set()
+        relayed: dict[tuple[str, str, str], KeyDeclaration] = {}
+        found_escapes: list[Refusal] = []
+        for _round in range(_RELAY_ROUNDS):
+            judged_entries = entries + tuple(relayed.values())
+            relays: list[tuple[str, str, tuple[KeyDeclaration, ...], str, int]] | None = (
+                [] if profile.enum_relays else None
+            )
+            found_escapes = []
+            unread = _UnparsedUses(profile, judged_entries, repo_dir)
+            for path, source in sorted(sources.items()):
+                if path in ignored:
+                    continue
+                if unparsed and Path(path).suffix in unparsed:
+                    escapes = unread(path, source)
+                    if source is not None and profile.enum_unparsed_escapes is not None:
+                        escapes += profile.enum_unparsed_escapes(path, source, judged_entries, repo_dir)
+                elif source is None or not path.endswith(family_extensions):
+                    continue
+                elif relays is not None:
+                    escapes = profile.enum_escapes(path, source, judged_entries, repo_dir, relays=relays)
+                else:
+                    escapes = profile.enum_escapes(path, source, judged_entries, repo_dir)
+                found_escapes.extend(escapes)
+            fresh: dict[tuple[str, str, str], KeyDeclaration] = {}
+            judged_takes = {(at, span, d.entry) for _m, e, ds, at, span in relays or () if not e for d in ds}
+            for module, exported, decls, _at, _line in relays or ():
+                if not exported:
+                    continue  # a take the scan judged, not an export
+                for decl in decls:
+                    key = (module, exported, decl.entry)
+                    if key not in relayed and key not in fresh:
+                        fresh[key] = replace(decl, module=module, owner=exported, entry_text=decl.entry)
+            if not fresh:
+                break
+            relayed.update(fresh)
+            # The files that may import a module exporting the owner again.
+            pattern = profile.enum_module_pattern(tuple(fresh.values()), repo_dir) if profile.enum_module_pattern else None
+            for path in mention_files(
+                # `default` is never spelled by its importers, which the
+                # pattern finds by the module's name.
+                repo_dir, {k[1] for k in fresh} - {"default"}, exclude=(), with_ignored=True, also=pattern,
+                extra_suffixes=unparsed,
+            ):
+                if path not in sources:
+                    try:
+                        sources[path] = Path(path).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        sources[path] = None
+        else:
+            # Re-exported deeper than this follows: what the last ones reach
+            # is not judged.
+            mutated |= {d.entry for d in relayed.values()}
+        for escape in found_escapes:
+            escaped.add(escape.entry)
+            if not escape.harmless:
+                mutated.add(escape.entry)
+            if (escape.path, escape.line, escape.entry) not in refused_at:
+                refused_at.add((escape.path, escape.line, escape.entry))
+                refusals.append(escape)
+        if profile.enum_relays:
+            # A take through a specifier the run cannot follow: that file's
+            # uses of the owner were never judged.
+            mutated |= {r.entry for r in taken_unresolved if (r.path, r.span, r.entry) not in judged_takes}
         if profile.escapes_void_readers and escaped:
             # The entry's accessor may not return its key: no read of it folds.
             for path in sorted(readers):
@@ -1531,6 +1606,11 @@ def _void_readers_of_kept(
                     for entry in sorted({ref.declaration.entry for ref in entry_reads})
                 )
     return readers, refusals, blocked
+
+
+#: How many times :attr:`Profile.enum_relays` follows an owner exported again
+#: (a barrel of a barrel); past that, its reads do not fold.
+_RELAY_ROUNDS = 8
 
 
 class _UnparsedUses:

@@ -102,6 +102,9 @@ class _Test:
     #: The whole statement, decorators included.
     outer: Node
     pins: list[_Pin] = field(default_factory=list)
+    #: Kept-value tests a class deletion took with it because they may reach
+    #: the read, named in the report beside the class.
+    listed: list[str] = field(default_factory=list)
 
 
 def _text(node: Node | None) -> str:
@@ -512,6 +515,10 @@ def _removed_value_class(
     # part of it ran the class's removed value: it stays only when that part
     # is shown not to reach the flag (python_override_classes).
     kept: list[_Test] = []
+    # A test whose pin of the kept value is not one of the shapes judged below
+    # may have run outside it on the removed value: it may reach the read, and
+    # goes with the class (user ruling 2026-12-17), listed in the report.
+    reached: list[_Test] = []
     for test in inside:
         if not test.pins or any((not treatment) in p.values for p in test.pins):
             continue
@@ -521,44 +528,58 @@ def _removed_value_class(
             p.node.type in ("decorator", "with_item") and p.value is treatment and _pin_name(p.call) == _pin_name(pin.call)  # identity: bools
             for p in test.pins
         ):
-            return None
+            reached.append(test)
+            continue
         if any(p.node.type == "with_item" for p in test.pins):
             # Pinned in its body: what runs outside the `with` ran the class's
             # removed value. A test that read there pinned both values and
             # goes with the class's other tests.
             if any(p.node.type != "with_item" for p in test.pins):
-                return None
+                reached.append(test)
+                continue
             shape = python_override_classes.kept_with_shape(
                 test.node, [p.node for p in test.pins], definition, root, repo_dir
             )
             if shape == python_override_classes.BOTH:
                 continue
             if shape is None:
-                return None
+                reached.append(test)
+                continue
         kept.append(test)
     name = _text(definition.child_by_field_name("name"))
+    if kept:
+        closed = python_override_classes.survivors(
+            outer, pin.node, [t.node for t in kept], path, root, repo_dir, frozenset({flag_key})
+        )
+        # A window this cannot show inert is run by every test of the class,
+        # and a kept test whose own window is not closed runs it too: a test
+        # that may reach the read goes (user ruling 2026-12-17), and is listed.
+        survivors = [t for t in kept if closed is not None and any(t.node.id == c.id for c in closed)]
+        reached += [t for t in kept if t not in survivors]
+        kept = survivors
+    # Everything below judges the FINAL deletion set (after the survivors).
+    body = definition.child_by_field_name("body")
+    own = [t for t in inside if t not in kept and body is not None and t.outer.parent is not None and t.outer.parent.id == body.id]
     kept_data = frozenset(python_override_classes.class_data(definition)) if kept else None
     if kept:
         # The strings naming the class's data are no selection only while no
         # test this deletes is spelled anywhere else: a runner handed one
         # would then fail.
-        body = definition.child_by_field_name("body")
-        gone = [t for t in inside if t not in kept and body is not None and t.outer.parent is not None and t.outer.parent.id == body.id]
-        gone_names = {t.name for t in gone if t.name}
         if _names_spelled_elsewhere(
-            repo_dir, gone_names, path, [(t.outer.start_byte, t.outer.end_byte) for t in gone]
+            repo_dir, {t.name for t in own if t.name}, path, [(t.outer.start_byte, t.outer.end_byte) for t in own]
         ):
             kept_data = None
+    elif reached and _names_spelled_elsewhere(
+        repo_dir, {t.name for t in inside if t.name}, path, [(outer.start_byte, outer.end_byte)]
+    ):
+        # A kept-value test the class takes with it, named by a runner elsewhere.
+        return None
     if not name or _spelled_elsewhere(
         repo_dir, name, path, (outer.start_byte, outer.end_byte), kept_data,
         frozenset(t.name for t in inside if t not in kept and t.name),
     ):
         return None
     if kept:
-        if not python_override_classes.survives(
-            outer, pin.node, [t.node for t in kept], path, root, repo_dir, frozenset({flag_key})
-        ):
-            return None
         # Only the class's own tests go: a test function nested in a kept
         # test is part of it.
         body = definition.child_by_field_name("body")
@@ -571,7 +592,11 @@ def _removed_value_class(
         and _module_named_elsewhere(repo_dir, path)
     ):
         return None
-    return _Test(definition, name, outer)
+    whole = _Test(definition, name, outer)
+    if reached:  # the class goes whole: every test of it is named
+        body = definition.child_by_field_name("body")
+        whole.listed = [t.name for t in inside if t.name]  # nested classes' tests too
+    return whole
 
 
 #: Decorators a helper may carry and still be called only for what it does.
@@ -766,8 +791,13 @@ def resolve(
         t for t in deleted
         if not any(o is not t and o.outer.start_byte <= t.outer.start_byte < o.outer.end_byte for o in deleted)  # identity: tests of one list
     ]
-    gone = [(t.outer.start_byte, t.outer.end_byte) for t in deleted]
-    stubs = [(e, r) for e, r in stubs if not any(a <= e[0] < b for a, b in gone)]
+    # Whole lines, decorators included: a stub edit starts at its line's start,
+    # before the `@` the test's own span begins at.
+    gone = [
+        (python_patches._line_start(data, t.outer.start_byte), python_patches._line_after(data, t.outer.end_byte))
+        for t in deleted
+    ]
+    stubs = [(e, r) for e, r in stubs if not any(a <= e[0] < b or a < e[1] <= b for a, b in gone)]
     for pin in loose:
         dropped = any(p is pin for p in dropped_class_pins)  # identity: pins of one list
         if (pin.value is not treatment and not dropped) or any(a <= pin.node.start_byte < b for a, b in gone):  # identity: bools
@@ -777,10 +807,13 @@ def resolve(
             continue
         stubs.append((edit, Removal(STUB, " ".join(_text(pin.node).split()))))
     edits = [edit for edit, _ in stubs]
+    # No stub edit may touch a line a deleted test takes: the two would cut the same text.
+    if python_patches._overlap([*edits, *((a, b, b"") for a, b in gone)]):
+        return source, []
     removals = [
         Removal(STUB, f"def {t.name}") if any(h.outer.id == t.outer.id for h in helpers) else Removal(TEST, t.name)
         for t in deleted
-    ] + [removal for i, (_, removal) in enumerate(stubs) if not removal.text.startswith("the rows of ") or removal not in [r for _, r in stubs[:i]]]
+    ] + [Removal(TEST, f"{t.name}.{name}") for t in deleted for name in t.listed] + [removal for i, (_, removal) in enumerate(stubs) if not removal.text.startswith("the rows of ") or removal not in [r for _, r in stubs[:i]]]
     if not removals:
         return source, []
     result = source

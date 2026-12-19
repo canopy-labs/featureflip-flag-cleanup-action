@@ -2,8 +2,10 @@
 
 ``vi.mock("./keys", () => ({ K: "other" }))`` hands every read of ``K`` under
 that test another value, so a read the run folds as this flag's is not the
-read the test exercises: after the removal the test runs another path,
-silently. Such a flag is refused, naming the call.
+read the test exercises: after the removal the test may run another path.
+The flag is removed anyway and every such mock is listed for review
+(:data:`KEY_MODULE_MOCK` rows, one per mocking file and mocked module); the
+mock itself is left as it is, even when its factory names the removed member.
 
 A module mock counts when it can change the module's exports: a factory or
 object (``vi.mock``/``vi.doMock``/``jest.mock``/``jest.doMock``/
@@ -22,12 +24,13 @@ file may act on a read: :func:`ts_driven_clients.confined` sets aside a test
 file, named as one, that nothing loads, outside every ``__mocks__`` directory
 and every setup file's closure, whose loads (followed statically, an
 unresolvable one reaching everything) reach no file holding a read of the
-run's key constants, while no setup file's loads do either. Everything else
-counts as before.
+run's key constants, while no setup file's loads do either. Such a mock is
+not listed; everything else is.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -36,6 +39,8 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys, cross_file_ts, mock_stubs, ts_scope, ts_syntax
+
+KEY_MODULE_MOCK = mock_stubs.KEY_MODULE_MOCK
 
 #: The calls that replace a module, by how they are spelled.
 MOCK_CALLS = frozenset(
@@ -104,25 +109,46 @@ def _reexporters(modules: set[str], repo_dir: str) -> set[str]:
     return found
 
 
-def refusals(
+def listed(
     repo_dir: str,
     declaring: set[str],
     *,
     resolution: cross_file_keys.Resolution | None = None,
     accessors: Iterable[str] = (),
-) -> dict[str, str]:
-    """``{path: reason}`` for each file holding a module mock that can replace
-    one of ``declaring`` (resolved paths) or a module re-exporting from it.
+) -> list[tuple[str, str, str]]:
+    """The :data:`KEY_MODULE_MOCK` rows, ``(path relative to repo_dir, kind,
+    mock_stubs.MockedModule)``, for each module mock that can replace one of
+    ``declaring`` (resolved paths) or a module re-exporting from it: one per
+    mocking file and mocked module, at the first call naming it.
 
     Under :func:`isolating`, ``resolution`` (the run's key constants and the
     files reading them) and ``accessors`` say which files hold a read, and a
     test file that cannot reach one is left out. Without ``resolution``
     nothing is left out."""
+    found = _mocks(repo_dir, declaring)
+    if found and _declared_isolated and resolution is not None:
+        from flag_cleanup import ts_driven_clients
+
+        modules = set(declaring) | _reexporters(set(declaring), repo_dir)
+        targets = _read_files(repo_dir, modules, resolution, accessors)
+        for path in ts_driven_clients.confined(repo_dir, sorted(found), targets):
+            del found[path]
+    return [
+        (Path(os.path.relpath(path, repo_dir)).as_posix(), KEY_MODULE_MOCK, mock_stubs.MockedModule.of(module, line))
+        for path in sorted(found)
+        for module, line in found[path].items()
+    ]
+
+
+def _mocks(repo_dir: str, declaring: set[str]) -> dict[str, dict[str, int]]:
+    """``{path: {module: line}}``: each module mock that can replace one of
+    ``declaring`` or a module re-exporting from it, by the module as the call
+    spells it, at its first line."""
     if not declaring:
         return {}
     modules = set(declaring) | _reexporters(set(declaring), repo_dir)
     stems = {_stem(m) for m in modules}
-    found: dict[str, str] = {}
+    found: dict[str, dict[str, int]] = {}
     for path in cross_file_keys.mention_files(repo_dir, (), exclude=(), also=_SPELLED):
         if not path.endswith(ts_scope.FAMILY_EXTENSIONS):
             continue
@@ -134,20 +160,9 @@ def refusals(
         for node in cross_file_keys.walk(root):
             if node.type != "call_expression" or mock_stubs.ts_callee(node) not in MOCK_CALLS:
                 continue
-            why = _replaces(node, path, repo_dir, modules, stems)
-            if why is not None:
-                line = node.start_point[0] + 1
-                found.setdefault(
-                    path,
-                    f"the module mock on line {line} ({source.splitlines()[line - 1].strip()}) {why}, so the "
-                    "reads this removal folds are not the reads that test exercises",
-                )
-    if found and _declared_isolated and resolution is not None:
-        from flag_cleanup import ts_driven_clients
-
-        targets = _read_files(repo_dir, modules, resolution, accessors)
-        for path in ts_driven_clients.confined(repo_dir, sorted(found), targets):
-            del found[path]
+            module = _replaces(node, path, repo_dir, modules, stems)
+            if module is not None:
+                found.setdefault(path, {}).setdefault(module, node.start_point[0] + 1)
     return found
 
 
@@ -197,6 +212,9 @@ def _read_files(
 
 
 def _replaces(call: Node, path: str, repo_dir: str, modules: set[str], stems: set[str]) -> str | None:
+    """The module ``call`` replaces, as it spells it (a manual mock and a
+    computed specifier say so), when that can be one of ``modules``; else
+    None."""
     arguments = mock_stubs.ts_arguments(call)
     if not arguments:
         return None
@@ -206,7 +224,8 @@ def _replaces(call: Node, path: str, repo_dir: str, modules: set[str], stems: se
         first = inner[0] if inner else first
     spec = cross_file_ts._string_value(first) if first.type in ("string", "template_string") else None
     if spec is None:
-        return "names a module this cannot read, which may declare the flag's key constant"
+        # A specifier this cannot read may name a module declaring the key.
+        return f"the module named by {(first.text or b'').decode('utf-8', 'replace')}"
     target = cross_file_ts.resolve_specifier(path, spec, repo_dir)
     if target is None:
         segment = re.sub(r"\.[cm]?[jt]sx?$", "", spec.rstrip("/").rsplit("/", 1)[-1])
@@ -221,8 +240,8 @@ def _replaces(call: Node, path: str, repo_dir: str, modules: set[str], stems: se
     if not supplies:
         if module is None or not _manual_mock(module):
             return None
-        return "loads a manual mock of a module declaring the flag's key constant"
-    return "replaces the exports of a module declaring the flag's key constant (or re-exporting it)"
+        return f"{spec} (by its manual mock)"
+    return spec
 
 
 def _manual_mock(module: str) -> bool:

@@ -127,6 +127,11 @@ class Residue:
     #: pull request names each as generated instead. See
     #: :mod:`flag_cleanup.generated_files`.
     generated_comment_only: tuple[str, ...] = ()
+    #: Generated files that still spell the key after a ``flag-maps`` fold
+    #: (a registry, a schema snapshot). The run never edits one: the pull
+    #: request names each as needing regeneration. See
+    #: :func:`flag_cleanup.ts_flag_maps.generated_spellings`.
+    generated_spelled: tuple[str, ...] = ()
     #: ``(path, line, text)`` for each line of the checkout, relative to its
     #: root, that spells a refusal message the run deleted: code that still
     #: handles a response the removal means the server can no longer send.

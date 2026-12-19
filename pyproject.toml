@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.28.4"
+version = "2.29.0"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -897,7 +897,22 @@ dependencies = [
     # unwrap left spread over lines is rejoined when it fits the print width.
     # A one-line element loses the parentheses around it in an attribute, a
     # `return` or an arrow body when the joined line fits. No grammar rev moved.
-    "polyglot-piranha==0.74.0",
+    #
+    # 0.75.0. Python: an unreachable tail after a jump is deleted as a unit, or
+    # kept whole when any of it must stay (a `yield`, `global` or `nonlocal`), so
+    # a kept `async for ... yield` no longer reads a binding the fold deleted.
+    # No grammar rev moved.
+    #
+    # 0.76.0. Go: an explicitly instantiated generic call (`gen[int](1)`) is kept
+    # when an operand of `&& false` / `|| true` is dropped; the if-statement
+    # simplifiers leave an `if` with an initializer alone; a stranded assignment
+    # of a conversion is kept as `_ = ...`. No grammar rev moved.
+    # 0.77.0. Go: an `if` with an initializer whose condition the fold decides
+    # (`if v := prime(); <flag> {`) is folded rather than left standing: the
+    # initializer's effect stays (as a statement before the selected arm, as
+    # `_ = prime()` when nothing it declares is read afterwards, or not at all when
+    # it does no work) and the dead arm goes. No grammar rev moved.
+    "polyglot-piranha==0.77.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.

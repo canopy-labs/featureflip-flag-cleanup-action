@@ -144,19 +144,22 @@ def line_limit(path: str, original: str, repo_dir: str) -> int | None:
     ``max_line_length`` EditorConfig gives the file, else Prettier's own
     default. A configuration this cannot read (one written as code, one that
     extends a shared configuration, or one with per-file ``overrides``) joins
-    nothing. Without Prettier, EditorConfig's ``max_line_length`` decides,
+    nothing, and so does an EditorConfig section too wild to match
+    (:func:`_glob_matches`) where EditorConfig may decide. Without Prettier, EditorConfig's ``max_line_length`` decides,
     and without either, the longest line the file already had: a join never
     writes a line longer than the customer's own.
     """
     prettier = _prettier_width(path, repo_dir)
     if prettier is _UNKNOWN:
         return None
+    if isinstance(prettier, int) and prettier is not True:
+        return prettier
     editorconfig = _editorconfig_width(path, repo_dir)
+    if editorconfig is _UNKNOWN:
+        return None  # an EditorConfig section this does not match may decide
     if prettier is True:
         # Prettier reads `max_line_length` when it names no width of its own.
         return editorconfig if isinstance(editorconfig, int) else _PRETTIER_DEFAULT_WIDTH
-    if isinstance(prettier, int):
-        return prettier
     if isinstance(editorconfig, int):
         return editorconfig
     return max((_width(line) for line in original.splitlines()), default=0)
@@ -433,8 +436,9 @@ def _yaml_settings(text: str) -> object:
     return _settings(config)
 
 
-def _editorconfig_width(path: str, repo_dir: str) -> int | str | None:
-    """The ``max_line_length`` EditorConfig gives ``path``: a number, ``"off"``, or ``None``."""
+def _editorconfig_width(path: str, repo_dir: str) -> object:
+    """The ``max_line_length`` EditorConfig gives ``path``: a number, ``"off"``,
+    ``None``, or :data:`_UNKNOWN` when a section this does not match decides."""
     files: list[Path] = []
     for directory in _directories(path, repo_dir):
         candidate = directory / ".editorconfig"
@@ -462,6 +466,8 @@ def _editorconfig_width(path: str, repo_dir: str) -> int | str | None:
                 continue
             if stripped.startswith("[") and stripped.endswith("]"):
                 matches = _glob_matches(stripped[1:-1], relative)
+                if matches is None:
+                    return _UNKNOWN
                 continue
             if matches and "=" in stripped:
                 key, setting = (part.strip() for part in stripped.split("=", 1))
@@ -474,8 +480,29 @@ def _editorconfig_width(path: str, repo_dir: str) -> int | str | None:
     return "off" if value == "off" else None
 
 
-def _glob_matches(pattern: str, relative: str) -> bool:
-    """Whether an EditorConfig section ``pattern`` covers ``relative``."""
+#: The most work a section's match may cost before it is not run
+#: (:func:`_glob_matches`); the bound regular expressions use.
+_MAX_GLOB_COST = 20_000_000
+
+
+def _glob_matches(pattern: str, relative: str) -> bool | None:
+    """Whether an EditorConfig section ``pattern`` covers ``relative``;
+    ``None`` when the match is not run because it may be slow.
+
+    The section is the checkout's text, and each wildcard (``*``, ``**``,
+    and the ``(?:.*/)?`` a section without ``/`` starts with) may take any
+    count of characters, so backtracking grows as a power of the path's
+    length. A full match makes one choice per wildcard (at most the path's
+    length plus one) and per brace set (a branch; ``k`` commas allow at most
+    ``2 ** k`` branch choices over every set together) along each path,
+    each path stepping through at most every atom: the product of those, if
+    past :data:`_MAX_GLOB_COST`, is not run."""
+    # `**` is one wildcard and a lone `*` another, so a run of n stars is
+    # (n + 1) // 2 of them, as :func:`_glob_regex` writes it.
+    stars = sum((len(run) + 1) // 2 for run in re.findall(r"\*+", pattern)) + ("/" not in pattern)
+    cost = (len(relative) + 1) ** stars * 2 ** pattern.count(",") * (len(pattern) + 1) * 8
+    if cost > _MAX_GLOB_COST:
+        return None
     regex = _glob_regex(pattern)
     if regex is None:
         return False

@@ -889,7 +889,12 @@ _READ_KINDS = frozenset(
 )
 
 
-def unsafe_folds(source: str, after: str, read_markers: tuple[str, ...]) -> list[str]:
+def unsafe_folds(
+    source: str,
+    after: str,
+    read_markers: tuple[str, ...],
+    approved: frozenset[tuple[str, str]] = frozenset(),
+) -> list[str]:
     """The arms, as written, of the ternaries in ``source`` whose condition reads
     the flag whose fold to the arm the run kept (``after``) changes a type.
 
@@ -911,6 +916,10 @@ def unsafe_folds(source: str, after: str, read_markers: tuple[str, ...]) -> list
         a, b = node.child_by_field_name("if_true"), node.child_by_field_name("if_false")
         condition = node.child_by_field_name("condition")
         if a is None or b is None or condition is None:
+            continue
+        if tuple(sorted((_squash(_text(a)), _squash(_text(b))))) in approved:
+            # The run wrote the dead arm's declared type beside the `[]`
+            # (:mod:`flag_cleanup.swift_empty_ternary`).
             continue
         text = _text(condition)
         if syntax.reads_flag(text, read_markers) or (bound_pattern is not None and bound_pattern.search(text)):
@@ -936,6 +945,7 @@ def refusals(
     changed: Iterable,
     read_markers: tuple[str, ...],
     deleted: Callable[[object], bool],
+    approved: dict[str, frozenset[tuple[str, str]]] | None = None,
 ) -> dict[str, str]:
     """``{path: reason}`` for each changed Swift file that folded a ternary on the
     flag to an arm whose type the fold changes. ``changed`` are the run's summaries
@@ -945,7 +955,7 @@ def refusals(
     for s in changed:
         if not str(s.path).endswith(".swift") or deleted(s):
             continue
-        unsafe = unsafe_folds(s.original_content, s.content, read_markers)
+        unsafe = unsafe_folds(s.original_content, s.content, read_markers, (approved or {}).get(s.path, frozenset()))
         if unsafe:
             reasons[s.path] = REASON.format(arm=f"`{unsafe[0]}`")
     return reasons

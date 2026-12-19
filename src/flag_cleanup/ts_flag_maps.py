@@ -32,11 +32,14 @@ Two halves, which must agree:
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
 
 from tree_sitter import Node
+
+from flag_cleanup import ts_flag_map_keys
 
 #: How many ``&&``/``||`` operands the whitelist climbs through.
 OPERAND_DEPTH = 3
@@ -762,7 +765,9 @@ def _occurrences(path: str, flag_key: str) -> tuple[int, int] | None:
     return (first or 1, total) if total else None
 
 
-def survivors(checkout_roots: str | Iterable[str], flag_key: str) -> Mapping[str, str]:
+def survivors(
+    checkout_roots: str | Iterable[str], flag_key: str, flag_maps: Iterable[str] | None = None
+) -> Mapping[str, str]:
     """``{path: reason}`` for each file of the checkout(s) that still holds the key.
 
     Asked ONCE, after every pass of the flag has run, of the whole checkout
@@ -775,12 +780,55 @@ def survivors(checkout_roots: str | Iterable[str], flag_key: str) -> Mapping[str
     a ``.circleci/config.yml`` (:func:`_ci_exempt`). A file that cannot be
     read is refused by name, never skipped.
     """
+    return _spelled(checkout_roots, flag_key, flag_maps)[0]
+
+
+def generated_spellings(
+    checkout_roots: str | Iterable[str], flag_key: str, flag_maps: Iterable[str] | None = None
+) -> list[str]:
+    """The files that spell the key and declare themselves generated
+    (:func:`flag_cleanup.generated_files.declares_generated`). :func:`survivors`
+    does not count them: the run never edits one, so the pull request names each
+    as needing regeneration."""
+    return _spelled(checkout_roots, flag_key, flag_maps)[1]
+
+
+#: A generated file the run may let through: a format that holds data and runs
+#: nothing, so a key spelled there is only data, and only when every spelling of a
+#: listed map's name in the checkout is a literal read, a declaration or a type
+#: (:func:`_reads_by_unresolved_key`): anything else may take its key from any
+#: file the program loads, however that file is named or found. A generated ``.ts``/``.d.ts``/``.js``/``.vue``/
+#: ``.svelte``/``.html`` file may READ or declare a map it lists, so it is judged
+#: exactly like a hand-written one.
+_DATA_SUFFIXES = (".json", ".csv", ".yaml", ".yml", ".toml", ".txt")
+
+
+def generated_data(path: str) -> bool:
+    """Whether the file is a generated DATA file (:data:`_DATA_SUFFIXES`): the
+    run never edits one, whatever the checkout does with it."""
+    return _generated(path)
+
+
+def _generated(path: str) -> bool:
+    from flag_cleanup import generated_files
+
+    if not path.lower().endswith(_DATA_SUFFIXES):
+        return False
+    source = _read(path)
+    return source is not None and generated_files.declares_generated(path, source)
+
+
+def _spelled(
+    checkout_roots: str | Iterable[str], flag_key: str, flag_maps: Iterable[str] | None = None
+) -> tuple[dict[str, str], list[str]]:
     import os
 
     found: dict[str, str] = {}
+    generated: list[str] = []
+    candidates: list[str] = []
     for root in _roots(checkout_roots):
         for path in listing(root):
-            if path in found:
+            if path in found or path in generated or path in candidates:
                 continue
             try:
                 with open(path, "rb") as handle:
@@ -792,6 +840,9 @@ def survivors(checkout_roots: str | Iterable[str], flag_key: str) -> Mapping[str
                     continue
                 line, _count = hit
                 kind = _ci_kind(path)
+                if kind is None and _generated(path):
+                    candidates.append(path)
+                    continue
                 if kind is not None:
                     exempt = _ci_exempt(kind, open(path, encoding="utf-8").read(), flag_key)
                     if exempt:
@@ -809,7 +860,193 @@ def survivors(checkout_roots: str | Iterable[str], flag_key: str) -> Mapping[str
                 "the folded reads of a `flag-maps` map may use it (a read in a position the run does "
                 "not fold, a write, another reader)"
             )
-    return found
+    loaded = _reads_by_unresolved_key(checkout_roots, flag_maps) if candidates else None
+    for path in candidates:
+        hit = _occurrences(path, flag_key)
+        if loaded is not None:
+            found[path] = (
+                f"line {hit[0] if hit else 1}: a generated data file holds the key, and {loaded}, "
+                "so code may read it as data"
+            )
+        else:
+            generated.append(path)
+    return found, sorted(generated)
+
+
+def _reads_by_unresolved_key(checkout_roots: str | Iterable[str], flag_maps: Iterable[str] | None = None) -> str | None:
+    """Why a generated data file cannot be let through, or ``None``.
+
+    A closed whitelist over every OCCURRENCE of a listed map's name in the
+    checkout (any extension, parsed or not, bar generated data files, prose and
+    ``node_modules``/``.git``), as an identifier or inside a string. Only these
+    pass: ``map[<string or number literal>]`` / ``map.<identifier>`` (also
+    through ``?.``, and through ``<object>.map``) in a parsed code file, with no
+    non-literal index right after; the map's own declaration or an import/export
+    specifier of exactly its name; a TypeScript type position. Anything else (a
+    destructure, an alias, a parameter of that name, a bare reference, an
+    argument, a spread, a string, a file the run does not parse) may read the map
+    by a key taken from any file the program loads, so it declines."""
+    from flag_cleanup import ts_syntax
+
+    listed = _declared if flag_maps is None else frozenset(flag_maps)
+    if not listed:
+        return "the flag maps are not known"
+    for root in _roots(checkout_roots):
+        for path in listing(root):
+            try:
+                with open(path, "rb") as handle:
+                    raw = handle.read()
+            except OSError:
+                continue
+            if _inert(os.path.basename(path), raw[:2]):
+                continue
+            where = os.path.relpath(path, root)
+            if b"\0" in raw and path.endswith(CODE_SUFFIXES + UNPARSED_SUFFIXES + (".yaml", ".yml")):
+                return f"{where} holds a NUL byte, which no parser reads as text"
+            try:
+                source = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                # Text in another encoding may spell a name: only a file that is plainly
+                # binary (a NUL byte, and no UTF-16/32 byte-order mark) and never
+                # spells one in bytes is let go.
+                if (
+                    b"\0" not in raw
+                    or raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+                    or any(
+                        n.encode(encoding) in raw
+                        for n in listed
+                        for encoding in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+                    )
+                ):
+                    return f"{where} cannot be decoded as UTF-8, so the run cannot tell whether it spells a flag map"
+                continue
+            if _generated(path):
+                continue
+            text = decoded(source)
+            name = next((n for n in listed if n in text), None)
+            if name is None:
+                continue
+            if not any(n in source for n in listed):
+                return f"{where} spells the flag map `{name}` through an escape, which is never a literal read"
+            if not path.endswith(CODE_SUFFIXES):
+                return f"{where} spells the flag map `{name}` and the run does not parse that file type"
+            tree = ts_syntax._parse(source, _language(path))
+            bad = _spelling_beyond_reads(tree, listed)
+            if bad is not None:
+                return f"{where} line {bad.start_point[0] + 1} spells the flag map `{name}` in a form other than a literal read"
+    return None
+
+
+_STRINGS = frozenset({"string", "template_string", "regex", "jsx_text"})
+
+
+def _spelling_beyond_reads(tree: Node, listed: frozenset[str]) -> Node | None:
+    """The first spelling that is not on the whitelist. A string, template or
+    regex is read whole through :func:`decoded`, so an escape inside it cannot
+    split the name; an identifier is read the same way."""
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.type in ("comment", "html_comment"):
+            continue
+        if node.type in _STRINGS:
+            if any(name in decoded(_text(node)) for name in listed) and not _is_module_source(node, whole=node):
+                return node
+            continue
+        if node.child_count:
+            stack.extend(reversed(node.children))
+            continue
+        if decoded(_text(node)) in listed and not _allowed_spelling(node):
+            return node
+    return None
+
+
+def _is_module_source(node: Node, whole: Node | None = None) -> bool:
+    string = whole if whole is not None else node.parent
+    up = string.parent if string is not None else None
+    return (
+        up is not None and up.type in ("import_statement", "export_statement") and up.child_by_field_name("source") == string
+    )
+
+
+def _literal_index(index: Node | None) -> bool:
+    return index is not None and index.type in ("string", "number")
+
+
+def _allowed_spelling(node: Node) -> bool:
+    parent = node.parent
+    if parent is None:
+        return False
+    if node.type == "type_identifier":
+        return True
+    if node.type == "property_identifier" and parent.type in ("property_signature", "method_signature"):
+        return True
+    if node.type == "identifier":
+        up = parent
+        while up is not None:
+            if up.type == "type_query":
+                return True
+            up = up.parent
+        if parent.type in ("variable_declarator", "function_declaration", "class_declaration", "generator_function_declaration") and (
+            parent.child_by_field_name("name") == node
+        ):
+            return True
+        if parent.type in ("import_specifier", "export_specifier"):
+            name, alias = parent.child_by_field_name("name"), parent.child_by_field_name("alias")
+            return name is not None and _text(name) == _text(node) and (alias is None or _text(alias) == _text(node))
+    use = node
+    if node.type == "property_identifier" and parent.type == "member_expression" and parent.child_by_field_name("property") == node:
+        use = parent
+    elif node.type != "identifier":
+        return False
+    holder = use.parent
+    if holder is None:
+        return False
+    if holder.type == "subscript_expression" and holder.child_by_field_name("object") == use:
+        if not _literal_index(holder.child_by_field_name("index")):
+            return False
+        read = holder
+    elif holder.type == "member_expression" and holder.child_by_field_name("object") == use:
+        prop = holder.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return False
+        read = holder
+    else:
+        return False
+    return _read_context(read)
+
+
+_WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "type_assertion"})
+
+
+def _read_context(read: Node) -> bool:
+    """Whether the literal read ``read`` sits where its VALUE is used: a closed list of
+    contexts, so a call (``map.get(k)``, however wrapped in ``!``, ``as`` or
+    parentheses), ``new``, a member or index taken from it, a tagged template, an
+    assignment target, an update and ``delete`` all decline."""
+    cur = read
+    while cur.parent is not None and cur.parent.type in _WRAPPERS:
+        cur = cur.parent
+    up = cur.parent
+    if up is None:
+        return False
+    kind = up.type
+    if kind == "unary_expression":
+        operator = up.child_by_field_name("operator")
+        return operator is not None and _text(operator) in ("!", "typeof", "void", "+", "-")
+    if kind in ("binary_expression", "ternary_expression", "arguments", "return_statement", "throw_statement",
+                "array", "spread_element", "template_substitution", "jsx_expression", "expression_statement",
+                "if_statement", "while_statement", "do_statement"):
+        return True
+    if kind == "for_statement":
+        return up.child_by_field_name("condition") == cur
+    if kind in ("variable_declarator", "pair"):
+        return up.child_by_field_name("value") == cur
+    if kind in ("assignment_expression", "augmented_assignment_expression"):
+        return up.child_by_field_name("right") == cur
+    if kind == "arrow_function":
+        return up.child_by_field_name("body") == cur
+    return False
 
 
 def refusals(repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = None) -> Mapping[str, str]:
@@ -834,20 +1071,83 @@ def refusals(repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = Non
     code = {path: source for path in _files(repo_dir, CODE_SUFFIXES) if (source := _read(path)) is not None}
     consts: set[str] = set()
     parsed: dict[str, Node] = {}
+
+    def parse(path: str) -> Node:
+        if path not in parsed:
+            parsed[path] = ts_syntax._parse(code[path], _language(path))
+        return parsed[path]
+
     for path, source in code.items():
         if flag_key in source:
-            parsed[path] = ts_syntax._parse(source, _language(path))
-            consts |= _key_constants(parsed[path], flag_key)
+            consts |= _key_constants(parse(path), flag_key)
+    sources = ts_flag_map_keys.KeySources(repo_dir, code, parse)
+    overrides: list[Node] = []
+    reads: list[tuple[str, str, Node]] = []
     for path, source in code.items():
         if path in found or not (
             flag_key in source or any(name in source for name in consts | listed)
         ):
             continue
-        root = parsed.get(path) or ts_syntax._parse(source, _language(path))
-        reason = _file_reason(root, flag_key, frozenset(consts), listed)
+        reason = _file_reason(
+            parse(path), flag_key, frozenset(consts), listed, path=path, sources=sources, overrides=overrides,
+            reads=reads,
+        )
         if reason is not None:
             found[path] = reason
+    if overrides:
+        # An override let through is inert only while nothing reads the map
+        # by a key that may be the flag's: a read the fold cannot see would
+        # still see the override, or the flag's absence.
+        for path, name, read in reads:
+            if path in found:
+                continue
+            keys = sources.keys(read.child_by_field_name("index"), path)
+            if keys is None or keys.may_be(flag_key) or (keys.external and not _feeds_override(read, overrides)):
+                found[path] = (
+                    f"line {read.start_point[0] + 1}: `{name}[…]` is read with a key that may be the flag's, "
+                    "and nothing shows that the read only decides an override"
+                )
     return found
+
+
+def _is_override_write(climbed: Node) -> bool:
+    """Whether the (climbed) subscript is the target of a plain ``=``."""
+    parent = climbed.parent
+    if parent is None or parent.type != "assignment_expression":
+        return False
+    left = parent.child_by_field_name("left")
+    return left is not None and left.id == climbed.id
+
+
+def _feeds_override(read: Node, overrides: list[Node]) -> bool:
+    """Whether ``read`` is one side of a comparison that is the whole
+    condition of an ``if`` holding an override write: what it reads only
+    decides whether the override is written."""
+    comparison = _climb(read).parent
+    if comparison is None or comparison.type != "binary_expression" or not any(
+        c.type in ("===", "!==", "==", "!=") for c in comparison.children
+    ):
+        return False
+    condition = _climb(comparison)
+    statement = condition.parent
+    if statement is None or statement.type != "if_statement":
+        return False
+    test = statement.child_by_field_name("condition")
+    consequence = statement.child_by_field_name("consequence")
+    if test is None or test.id != condition.id or consequence is None:
+        return False
+    tree = _top(consequence)
+    return any(
+        _top(write).id == tree.id
+        and consequence.start_byte <= write.start_byte and write.end_byte <= consequence.end_byte
+        for write in overrides
+    )
+
+
+def _top(node: Node) -> Node:
+    while node.parent is not None:
+        node = node.parent
+    return node
 
 
 _SPELLING_CALLS = frozenset({"Object.defineProperty", "Object.defineProperties", "Object.assign", "Object.fromEntries"})
@@ -936,7 +1236,24 @@ def _aliases(root: Node, listed: frozenset[str]) -> frozenset[str]:
     return frozenset(found)
 
 
-def _file_reason(root: Node, flag_key: str, consts: frozenset[str], listed: frozenset[str]) -> str | None:
+def _file_reason(
+    root: Node,
+    flag_key: str,
+    consts: frozenset[str],
+    listed: frozenset[str],
+    *,
+    path: str | None = None,
+    sources: "ts_flag_map_keys.KeySources | None" = None,
+    overrides: list[Node] | None = None,
+    reads: list[tuple[str, str, Node]] | None = None,
+) -> str | None:
+    """Why the file stops the flag being folded through a map, or ``None``.
+
+    With ``sources``, a write whose key comes only from outside the program,
+    or from the callers of a test helper none of whom pass this key, is let
+    through and appended to ``overrides`` (see :mod:`ts_flag_map_keys`); each
+    read of a map by a key the line does not spell is appended to ``reads``.
+    """
     maps = _aliases(root, listed)
     literals = _literal_constants(root)
     for node in [root, *_descendants(root)]:
@@ -950,8 +1267,19 @@ def _file_reason(root: Node, flag_key: str, consts: frozenset[str], listed: froz
                 if how is not None:
                     return f"line {line}: `{name}[…]` holds the flag's key and {how}, so `{name}` is not a read-only flag map"
             elif name in maps and not _is_plain_index(node.child_by_field_name("index"), flag_key, literals):
-                how = _use(_climb(node))
-                if how is not None:
+                climbed = _climb(node)
+                how = _use(climbed)
+                if how is None:
+                    if reads is not None and path is not None:
+                        reads.append((path, name, node))
+                elif (
+                    sources is not None and path is not None and overrides is not None
+                    and _is_override_write(climbed)
+                    and (keys := sources.keys(node.child_by_field_name("index"), path)) is not None
+                    and not keys.may_be(flag_key)
+                ):
+                    overrides.append(climbed.parent)
+                else:
                     return (
                         f"line {line}: `{name}[…]` {how} with a key the run cannot read, so it may be the flag's"
                     )

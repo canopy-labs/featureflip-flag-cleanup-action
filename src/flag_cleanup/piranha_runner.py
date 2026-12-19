@@ -89,6 +89,7 @@ from flag_cleanup import (
     blade_directives,
     py_key_survivors,
     swift_removed_members,
+    swift_empty_ternary,
     swift_ternary,
     contradicting,
     cs_kept_tests,
@@ -128,6 +129,7 @@ from flag_cleanup import (
     go_initializers,
     go_arity,
     go_handle_reads,
+    go_reach,
     go_read_effects,
     go_two_value,
     go_inline,
@@ -138,6 +140,7 @@ from flag_cleanup import (
     jvm_test_titles,
     jvm_class_eligibility,
     jvm_unread_members,
+    kt_unread_entries,
     key_const,
     key_const_kept,
     line_width,
@@ -165,6 +168,7 @@ from flag_cleanup import (
     ts_barrels,
     ts_flag_maps,
     ts_member_reads,
+    ts_wrapper_tests,
     ts_key_names,
     ts_bound_overrides,
     ts_constant_params,
@@ -189,6 +193,7 @@ from flag_cleanup import (
     ts_tests,
     ts_test_providers,
     wrapper_inline,
+    py_removed_state_tests,
     removed_state_tests,
 )
 from flag_cleanup.kotlin_sentinel import Rewrite
@@ -2938,6 +2943,9 @@ def _transform_flag_attempt(
     # point is that neither of them can see the hazard, so a check that ran
     # afterwards would be reading a file the engine had already corrupted.
     paths, skipped = _partition_by_readability(paths, language)
+    # A generated DATA file the run exempts is never edited; generated code is processed as on master.
+    if ts_flag_maps.names() and language in _FLAG_MAP_LANGUAGES:
+        paths = [p for p in paths if not ts_flag_maps.generated_data(p)]
 
     # `flag-maps`: folding a read of a map is sound only if nothing else writes
     # the flag into it. A run with such a read accounts for the key over the
@@ -2961,6 +2969,9 @@ def _transform_flag_attempt(
     # become the run's literal marker before anything below judges a read,
     # and any other read of the flag through it refuses the flag. Undone with
     # the run (see :mod:`flag_cleanup.ts_member_reads`).
+    # Module mocks of a module the flag's key lives in that the driven-client
+    # check names instead of refusing; listed with `key_mock_rows` below.
+    driven_key_mocks: list[tuple[str, str, str]] = []
     member_pass: ts_member_reads.Prepass | None = None
     if doubles is not None and ts_member_reads.declared():
         member_pass = ts_member_reads.Prepass(
@@ -2973,7 +2984,7 @@ def _transform_flag_attempt(
         # on the customer's bytes, before the reads are rewritten.
         _refuse_driven_clients(
             repo_dir, spec, flag_key, tuple(name for name, _member in ts_member_reads.declared()),
-            [*paths, *sibling_readers], resolution, frozenset(), treatment,
+            [*paths, *sibling_readers], resolution, frozenset(), treatment, listed=driven_key_mocks,
         )
         doubles.append(member_pass)
         member_pass.apply(paths)
@@ -3220,24 +3231,43 @@ def _transform_flag_attempt(
         negated=xconst_negated,
     )
 
+    # A shared helper pinning the removed value goes with the tests that can reach the read,
+    # decided by a closed proof (:mod:`flag_cleanup.go_reach`). Before the constants are
+    # judged: the pin was a mention that kept a declaration, and a pass that removes it
+    # changes which files may lose theirs.
+    if doubles is not None and language == "go" and go_setters.declared():
+        early_texts = _reader_key_texts(resolution, paths)
+        if early_texts:
+            reach_pass = go_reach.Prepass(
+                language, flag_key, treatment, accessors, key_texts=early_texts, repo_dir=repo_dir
+            )
+            doubles.append(reach_pass)
+            reach_pass.apply(sorted(early_texts))
+            if reach_pass.removals:
+                with rule_synthesis.negating(negated_accessors):
+                    with_const, without_const = _partition_by_const_safety(
+                        paths, language, flag_key, gate_accessors, repo_dir=repo_dir,
+                        treatment=treatment, marked=const_marked,
+                    )
+                (resolution, reader_paths, reader_const, regained, with_const, without_const) = _resolve_cross_file(
+                    repo_dir, language, flag_key, accessors, paths + sibling_readers,
+                    with_const, without_const, treatment=treatment, negated=xconst_negated,
+                )
+
     # A test that replaces the module declaring a key constant (`vi.mock` with
     # a factory) reads another key under it: folding the read as this flag's
-    # changes what that test exercises. Refused before the engine writes.
+    # may change what that test exercises. The flag is removed anyway and each
+    # such test is listed for review, its mock left as it is. Read on the
+    # customer's bytes, before the engine writes.
+    key_mock_rows: tuple[tuple[str, str, str], ...] = ()
     if language in ("ts", "tsx", "js") and resolution.declarations:
         from flag_cleanup import ts_key_mocks
 
-        mocked = ts_key_mocks.refusals(
-            repo_dir, {d.module for d in resolution.declarations}, resolution=resolution, accessors=accessors
-        )
-        if mocked:
-            raise UnsafeRewriteError(
-                f"the {spec.display_name} transform refused flag {flag_key!r}: a test replaces a module "
-                "declaring its key constant ("
-                + "; ".join(f"{os.path.relpath(path, repo_dir)}: {why}" for path, why in sorted(mocked.items())) + ")",
-                refused=sorted(mocked),
-                discarded=[],
-                reasons=mocked,
+        key_mock_rows = tuple(
+            ts_key_mocks.listed(
+                repo_dir, {d.module for d in resolution.declarations}, resolution=resolution, accessors=accessors
             )
+        )
 
     # The lines of a barrel that re-export a key constant by name
     # (`export { X } from "./x"`), which `cross_file_ts` lets the run remove
@@ -3325,10 +3355,50 @@ def _transform_flag_attempt(
     # An attribute gate is decided here, after the resolution, because a
     # constant may name its key. Its refusal comes before the engine writes
     # anything, as a gate component's does.
+    gate_deleted: list = []
     attribute_gates = _check_attribute_gates(
         sorted({*paths, *reader_paths}), language, flag_key, all_accessors, resolution, treatment,
-        key_positions=key_positions,
+        key_positions=key_positions, delete_when_off=language == "csharp" and not treatment and doubles is not None,
     )
+    if attribute_gates and language == "csharp" and not treatment:
+        # The flag stays off: the code under the gate can never run. Deleted
+        # on a closed proof, or the flag is refused by name
+        # (:mod:`flag_cleanup.cs_gate_delete`).
+        from flag_cleanup import cs_gate_delete, cs_gate_tests
+
+        try:
+            gate_plan = cs_gate_delete.prove(repo_dir, attribute_gates, flag_key, frozenset(all_accessors))
+        except cs_gate_delete.Refused as refused:
+            logger.warning("refusing to transform for flag %r: %s (%s)", flag_key, refused.path, refused.reason)
+            raise UnsafeRewriteError(
+                f"a gated declaration on flag {flag_key!r} cannot be deleted: {refused.path} ({refused.reason})",
+                refused=[refused.path],
+                discarded=[],
+                reasons={refused.path: refused.reason},
+            ) from refused
+
+        def _reflections() -> None:
+            reflected = cs_gate_tests.reflections_left(repo_dir, attribute_gates, all_accessors, flag_key)
+            if reflected:
+                reasons = {
+                    site.rsplit(":", 1)[0]: "reflects on an attribute gate the removal deletes, which it may assert is there"
+                    for site in reflected
+                }
+                raise UnsafeRewriteError(
+                    f"an attribute gate on flag {flag_key!r} is reflected on: " + "; ".join(reflected),
+                    refused=sorted(reasons),
+                    discarded=[],
+                    reasons=reasons,
+                )
+
+        gate_pass, gate_deleted = cs_gate_delete.apply(
+            gate_plan, repo_dir, flag_key, tuple(accessors), attribute_gates, between=_reflections
+        )
+        doubles.append(gate_pass)
+        gone = {str(Path(p).resolve()) for p in gate_plan.files}
+        paths = [p for p in paths if str(Path(p).resolve()) not in gone]
+        reader_paths = [p for p in reader_paths if str(Path(p).resolve()) not in gone]
+        attribute_gates = {}
     if attribute_gates and language == "csharp":
         # Code that reflects on a gate it deletes may assert it is there: the
         # test-double pass has already taken a test whose only subject it is
@@ -3568,7 +3638,7 @@ def _transform_flag_attempt(
     if language in ("ts", "tsx", "js"):
         _refuse_driven_clients(
             repo_dir, spec, flag_key, planned_accessors, [*paths, *sibling_readers, *reader_paths], resolution,
-            frozenset(w.name for w in wrappers.wrappers), treatment,
+            frozenset(w.name for w in wrappers.wrappers), treatment, listed=driven_key_mocks,
         )
 
     # A COMPOSER DEPENDENCY (a `vendor/` beside a `composer.json`) is never
@@ -3888,6 +3958,20 @@ def _transform_flag_attempt(
     if language == "kt":
         summaries = _drop_stranded_key_imports(summaries, resolution)
 
+    # A Swift `let x = false ? f(...).filter { … } : []` the engine left
+    # standing: `[]` is given the type `f` declares. See
+    # :mod:`flag_cleanup.swift_empty_ternary`.
+    typed_ternaries: dict[str, frozenset[tuple[str, str]]] = {}
+    if language == "swift":
+        summaries, typed_ternaries = swift_empty_ternary.rewrite(summaries, repo_dir)
+
+    # A Kotlin flag no read names: its enum entry and the `when` arms that
+    # name it go, when every mention is provably one of those. See
+    # :mod:`flag_cleanup.kt_unread_entries`.
+    never_read_rows: tuple[tuple[str, str, str], ...] = ()
+    if language == "kt":
+        summaries, resolution, never_read_rows = _remove_never_read_entries(summaries, resolution, repo_dir)
+
     # The from-import a proven Python reader bound a key constant with, once
     # its folds leave nothing reading it. Deleting it would also stop its module
     # loading, so it is rewritten to keep the load -- see
@@ -3909,6 +3993,7 @@ def _transform_flag_attempt(
     # Before the whitespace tidy and the stranded-binding pass: the gate's own
     # import is stranded by this edit, and that pass is what removes it.
     summaries = _unwrap_gates(summaries, gate_paths, language, flag_key, gates, repo_dir)
+    summaries = [*summaries, *gate_deleted]
     summaries = _delete_attribute_gates(
         summaries, attribute_gates, flag_key, all_accessors, language, key_positions=key_positions
     )
@@ -4320,6 +4405,14 @@ def _transform_flag_attempt(
     bindings = bindings + unread_constructor + removed_constructor
     bindings = bindings + dropped_parameters + unread_bindings
     bindings = bindings + renamed_tests + relied_rows + identical_rows
+    # One row per mock, whichever check found it: the same file and module,
+    # or the same file and line (a computed specifier each spells its way).
+    seen_mocks: set[tuple[str, str]] = set()
+    for row in (*key_mock_rows, *driven_key_mocks):
+        keys = {(row[0], "module " + row[2].module), (row[0], f"line {row[2].line}")}
+        if keys.isdisjoint(seen_mocks):
+            bindings = bindings + (row,)
+        seen_mocks |= keys
     # A Go setter of the removed value that stays steers a read this run
     # folded: it no longer has an effect (:func:`flag_cleanup.go_setters.inert`).
     bindings = bindings + tuple(
@@ -4572,6 +4665,8 @@ def _transform_flag_attempt(
     # A Ruby, PHP or Swift test deleted because those were all it asserted.
     bindings = bindings + removed_state_rows
 
+    bindings = bindings + never_read_rows
+
     # A Laravel guard helper the fold made constant was deleted or rewritten:
     # the customer's own code, named so the reviewer reads each.
     bindings = bindings + engine_guards
@@ -4819,7 +4914,7 @@ def _transform_flag_attempt(
     # other arm (`<read> ? 1 : 2.5` became the Int `1`, `(<read> ? nil : s)?.x`
     # became `(nil)?.x`), asked of the bytes the run produced.
     if language == "swift" and changed:
-        for path, reason in swift_ternary.refusals(changed, read_markers, file_deletion.deleted).items():
+        for path, reason in swift_ternary.refusals(changed, read_markers, file_deletion.deleted, typed_ternaries).items():
             reasons.setdefault(path, reason)
     if language == "python" and changed:
         for path, reason in py_key_survivors.refusals(
@@ -5354,6 +5449,7 @@ def _plan_wrappers(
         stub_pass.reapply(replace(stub_pass.wrapper, kept=kept, **fakes(kept)))
         plan = prove()
     if doubles is not None and language in ("ts", "tsx", "js"):
+        _delete_wrapper_own_tests(repo_dir, language, flag_key, treatment, found, doubles)
         _refuse_driven_wrappers(repo_dir, flag_key, found, qualified)
     plan.spans = {by_resolved[r]: spans for r, spans in plan.spans.items()}
     plan.receivers = {by_resolved[r]: names for r, names in plan.receivers.items() if r in by_resolved}
@@ -5369,12 +5465,17 @@ def _refuse_driven_clients(
     resolution: cross_file_keys.Resolution,
     wrappers: frozenset[str],
     treatment: bool,
+    listed: list[tuple[str, str, str]] | None = None,
 ) -> None:
     """Refuse the flag when a TS/JS test, support or setup file drives a
-    client one of its reads goes through (:func:`ts_driven_clients.refusals`)."""
+    client one of its reads goes through (:func:`ts_driven_clients.refusals`).
+    A module mock of a module the flag's key lives in is appended to
+    ``listed`` instead (see there)."""
     from flag_cleanup import ts_driven_clients
 
-    driven = ts_driven_clients.refusals(repo_dir, paths, flag_key, accessors, resolution, wrappers, treatment)
+    driven = ts_driven_clients.refusals(
+        repo_dir, paths, flag_key, accessors, resolution, wrappers, treatment, listed=listed
+    )
     if not driven:
         return
     refused = sorted(driven)
@@ -5387,6 +5488,44 @@ def _refuse_driven_clients(
         discarded=[],
         reasons=driven,
     )
+
+
+def _delete_wrapper_own_tests(
+    repo_dir: str,
+    language: str,
+    flag_key: str,
+    treatment: bool,
+    found: list[wrapper_inline.Wrapper],
+    doubles: list[mock_stubs.Prepass],
+) -> None:
+    """Delete, before the engine, the tests whose whole subject is one of the
+    flag's keyless wrappers (:mod:`flag_cleanup.ts_wrapper_tests`)."""
+    from flag_cleanup import source_index, ts_scope
+
+    names = frozenset(w.name for w in found)
+    if not names:
+        return
+    suffixes = {"." + e.rsplit(".", 1)[-1] for e in ts_scope.FAMILY_EXTENSIONS}
+    paths = []
+    for listed in source_index.files(repo_dir, suffixes):
+        try:
+            text = listed.path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if flag_key in text and any(n in text for n in names):
+            paths.append(str(listed.path))
+    if not paths:
+        return
+    homes: dict[str, set[str]] = {}
+    for w in found:
+        homes.setdefault(w.name, set()).add(w.path)
+    stub_pass = ts_wrapper_tests.Prepass(
+        language, flag_key, treatment, wrappers=names, root=repo_dir,
+        homes={n: frozenset(h) for n, h in homes.items()},
+    )
+    stub_pass.apply(paths)
+    if stub_pass.originals:
+        doubles.append(stub_pass)
 
 
 def _refuse_driven_wrappers(
@@ -5670,6 +5809,7 @@ def _check_attribute_gates(
     treatment: bool,
     *,
     key_positions: dict[str, int | str] | None = None,
+    delete_when_off: bool = False,
 ) -> dict[str, frozenset[str]]:
     """The files holding a C# attribute gate or a Python decorator gate on this
     flag, with how each spells its key. Raises if ``treatment`` cannot remove
@@ -5696,6 +5836,11 @@ def _check_attribute_gates(
                 found[path] = spelled
             continue
         if treatment:
+            spelled = csharp_gates.gate_texts(source, flag_key, names, texts)
+            if spelled:
+                found[path] = spelled
+            continue
+        if delete_when_off:
             spelled = csharp_gates.gate_texts(source, flag_key, names, texts)
             if spelled:
                 found[path] = spelled
@@ -7241,12 +7386,17 @@ def _delete_removed_state_tests(
     words: dict[str, dict[bytes, None]] | None = None
     for summary in summaries:
         grammar = _grammar_of(summary.path, language)
-        if grammar not in removed_state_tests.LANGUAGES or summary.original_content == summary.content:
+        if (
+            grammar not in removed_state_tests.LANGUAGES and grammar != "python"
+        ) or summary.original_content == summary.content:
             result.append(summary)
             continue
-        outcome = removed_state_tests.resolve(summary.original_content, summary.content, grammar, flag_key)
+        if grammar == "python":
+            outcome = py_removed_state_tests.resolve(summary.original_content, summary.content, flag_key or "")
+        else:
+            outcome = removed_state_tests.resolve(summary.original_content, summary.content, grammar, flag_key)
         if outcome is not None and outcome.names and words is None:
-            words = _checkout_words(repo_dir)
+            words = _checkout_words(repo_dir, python=True) if grammar == "python" else _checkout_words(repo_dir)
         if outcome is None or (outcome.names and _named_in_checkout(words or {}, summary.path, outcome.names)):
             result.append(summary)
             continue
@@ -7299,7 +7449,7 @@ _NAMING_SKIP_DIRS = frozenset({".git", "node_modules", "vendor", ".build", "Pods
 _NAMING_MAX_BYTES = 1 << 20
 
 
-def _checkout_words(repo_dir: str) -> dict[str, dict[bytes, None]]:
+def _checkout_words(repo_dir: str, python: bool = False) -> dict[str, dict[bytes, None]]:
     """Each file the name check reads (:data:`_NAMING_SUFFIXES`), by real path,
     with the words it spells, plus an extension-less file under a top-level
     script directory (:data:`_NAMING_SCRIPT_DIRS`) and any file whose first line
@@ -7311,6 +7461,7 @@ def _checkout_words(repo_dir: str) -> dict[str, dict[bytes, None]]:
         for name in sorted(files):
             named = (
                 name.endswith(_NAMING_SUFFIXES)
+                or (python and name.endswith(".py"))
                 or name in _NAMING_FILES
                 or _NAMING_FILE_RE.fullmatch(name)
                 or os.path.basename(current) == "workflows"
@@ -7695,6 +7846,39 @@ def _external_keys(
         )
         for path in proven
     }
+
+
+def _remove_never_read_entries(
+    summaries, resolution: cross_file_keys.Resolution, repo_dir: str
+) -> tuple[list, cross_file_keys.Resolution, tuple[tuple[str, str, str], ...]]:
+    """Delete the enum entry of a Kotlin flag nothing reads, and its ``when``
+    arms; see :mod:`flag_cleanup.kt_unread_entries`. Only a run that changes
+    nothing else: the flag has no read to fold."""
+    if any(s.original_content != s.content for s in summaries):
+        return summaries, resolution, ()
+    held = {str(Path(s.path).resolve()): s for s in summaries}
+
+    def current(path: str) -> str:
+        found = held.get(str(Path(path).resolve()))
+        return found.content if found is not None else Path(path).read_text(encoding="utf-8")
+
+    outcome = kt_unread_entries.remove(resolution, repo_dir, current)
+    if outcome is None:
+        return summaries, resolution, ()
+    # Asked again right before the first write: nothing is written through a
+    # symlink or out of the checkout, and one bad path writes nothing at all.
+    if not all(outcome.writable(path) for path in outcome.texts):
+        logger.warning("keeping the never-read enum entry: a file it would edit is a symlink or lies outside the checkout")
+        return summaries, resolution, ()
+    befores = {path: current(path) for path in outcome.texts}
+    result = []
+    for path, text in outcome.texts.items():
+        Path(path).write_text(text, encoding="utf-8")
+        found = held.get(str(Path(path).resolve()))
+        result.append(Rewrite(found.path if found is not None else path, befores[path], text))
+    covered = {str(Path(r.path).resolve()) for r in result}
+    kept = [s for s in summaries if str(Path(s.path).resolve()) not in covered]
+    return kept + result, outcome.resolution, outcome.rows
 
 
 def _drop_stranded_key_imports(summaries, resolution: cross_file_keys.Resolution) -> list:
@@ -8461,7 +8645,7 @@ def _reader_rules(
         refs = resolution.readers[str(Path(path).resolve())]
         marked = sentinel in Path(path).read_text(encoding="utf-8", errors="replace")
         by_refs.setdefault(
-            (frozenset((r.owner, r.member, r.accessor) for r in refs), marked), []
+            (frozenset((r.owner, r.member, r.accessor, r.provider) for r in refs), marked), []
         ).append(path)
     groups: list[_ReaderGroup] = []
     for (_refs, marked), paths in by_refs.items():

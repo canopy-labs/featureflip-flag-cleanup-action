@@ -22,6 +22,17 @@ a position known to look nothing up, and anything else refuses. Files are
 parsed with the gate's grammar, like :mod:`~flag_cleanup.key_const` and
 :mod:`~flag_cleanup.dart_namespace`; the reader rules query the engine's
 grammar, and the canonical-spelling requirement keeps the two in step.
+
+A riverpod provider read (:func:`ref_receiver`) trusts code outside the
+checkout in one more way, its stated residual: a bare ``ref`` in a
+``ConsumerState`` member is the inherited getter only when no top-level
+``ref`` is in the library's scope, and an import of a package outside the
+checkout is taken not to bring one, nor a mixin from such a package to
+declare a ``ref`` member (which would override the getter). A published
+package exporting a top-level ``ref``, or a mixin declaring one, would break
+that getter for every riverpod user applying it. Libraries in the checkout
+are judged by their namespace, and one that cannot be known refuses; a mixin
+in the checkout must be the only type of its name and declare no ``ref``.
 """
 
 from __future__ import annotations
@@ -34,7 +45,7 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import dart_namespace, key_const, source_index
+from flag_cleanup import dart_entry_accessors, dart_namespace, key_const, source_index
 
 #: The types whose static members the in-file delete rules remove. An
 #: ``enum`` or ``extension`` body is not one: a constant offered there would
@@ -156,26 +167,73 @@ def _enum_entries(
         top = enum.parent is not None and enum.parent.type == "program"
         slots = None if unreadable or not top or owner.startswith("_") else _key_slots(body)
         accessors = _accessors(body) if slots is not None else {}
+        # No `with`/`implements`: the enum's supertypes are `Enum` and
+        # `Object` alone, which the whole-entry proof relies on.
+        closed = not any(c.type in ("mixins", "interfaces") for c in enum.named_children)
         for constant in holding:
             entry_name = _text(constant.child_by_field_name("name"))
             entry = f"{owner}.{entry_name}"
             spellings: set[str] = set()
+            whole = False
             arguments = _entry_arguments(constant) if slots is not None else None
             if arguments is not None and not entry_name.startswith("_"):
                 for slot, value in arguments:
                     field = slots.get(slot)
                     quoted = key_const._DART_QUOTED.match(_text(value)) if value is not None else None
                     if field is not None and quoted is not None and quoted.group(2) == flag_key:
-                        spellings |= accessors.get(field, set())
+                        held = accessors.get(field, set())
+                        spellings |= held
+                        whole = whole or bool(held and (slot == 0 or field in xk.WHOLE_KEY_PROPERTIES))
+            if not spellings and slots is not None and closed and _named_like_the_key(
+                constant, entry_name, flag_key, key, owner
+            ):
+                # Holds no key string and is NAMED like the key: read only
+                # when handed whole to an accessor proven to look it up.
+                decl = xk.KeyDeclaration(
+                    path, entry_name, owner, path, kind=xk.ENUM_ENTRY, whole_key=True
+                )
+                found.append(decl)
+                refused.extend(_in_file_entry_mentions(path, source, program, decl, constant))
+                continue
             if not spellings:
                 refused.append(xk.refusal(path, constant, xk.ENUM_UNPROVEN, source, entry))
                 continue
             decl = xk.KeyDeclaration(
-                path, entry_name, owner, path, kind=xk.ENUM_ENTRY, accessors=frozenset(spellings)
+                path, entry_name, owner, path, kind=xk.ENUM_ENTRY, accessors=frozenset(spellings),
+                whole_key=whole and closed,
             )
             found.append(decl)
             refused.extend(_in_file_entry_mentions(path, source, program, decl, constant))
     return found, refused
+
+
+def _named_like_the_key(constant: Node, name: str, flag_key: str, key: re.Pattern[str], owner: str) -> bool:
+    """Whether an entry holding no key string is the flag by its NAME: the
+    name is exactly the key (case included, no normalisation; ``key_token``
+    already matched it whole), nothing past the name spells the key, and a
+    configured accessor taking the entry whole is proven to look the entry up
+    (:mod:`~flag_cleanup.dart_entry_accessors`)."""
+    if name != flag_key or name.startswith("_") or _held_past_name(constant, key):
+        return False
+    context = xk.RESOLVING.get()
+    if context is None:
+        return False
+    repo_dir, accessors = context
+    spec = dart_entry_accessors.entry_spec(owner, name, frozenset())
+    # EVERY configured accessor the entry can be handed to must be proven: one
+    # that treats the entry specially (an arm for it) says its value is not
+    # the map's alone, and another accessor's fold would drop that.
+    verdicts = {
+        dart_entry_accessors.offers(repo_dir, accessor, spec, accessors)
+        for accessor in _whole_entry_accessors(accessors)
+    }
+    return "proven" in verdicts and "refused" not in verdicts
+
+
+def _whole_entry_accessors(accessors) -> list[str]:
+    """The configured accessors a whole entry can be the key of: plain names,
+    keyed by their first argument (no ``[n]``, ``{prop}`` or ``!``)."""
+    return sorted(a for a in accessors if re.fullmatch(r"[A-Za-z_$][\w$]*", a))
 
 
 def _held_past_name(constant: Node, key: re.Pattern[str]) -> bool:
@@ -663,6 +721,7 @@ class _Targets:
         home = dart_namespace.package_root(library, root)
         self._own = None if home is None else dart_namespace.package_name(home)
         self._namespaces: dict[Path, dart_namespace.Namespace | None] = {}
+        self._brings: dict[tuple[Path, str], bool] = {}
 
     def target(self, uri: str | None) -> Path | str:
         if uri is None:
@@ -672,6 +731,11 @@ class _Targets:
         if uri.startswith("package:"):
             name = uri[len("package:"):].partition("/")[0]
             if name != self._own:
+                # Another package of the checkout is followed only when pub
+                # provably resolves it there (see dart_namespace.path_package).
+                found = dart_namespace.locate(uri, self._library, self._root)
+                if found is not None:
+                    return found
                 if self._packages is None or name in self._packages:
                     return _UNKNOWN
                 return _OUTSIDE
@@ -684,6 +748,19 @@ class _Targets:
         if path not in self._namespaces:
             self._namespaces[path] = dart_namespace.library_names(path, self._root)
         return self._namespaces[path]
+
+    def may_bring(self, path: Path, name: str) -> bool:
+        """Whether the library at ``path`` may export top-level ``name``:
+        from its namespace when that is known, else from its exports'
+        combinators (:func:`dart_namespace.may_export`), which can rule a
+        name out of a library re-exporting a package outside the checkout."""
+        names = self.namespace(path)
+        if names is not None:
+            return name in names.names
+        key = (path, name)
+        if key not in self._brings:
+            self._brings[key] = dart_namespace.may_export(path, self._root, name) is not False
+        return self._brings[key]
 
 
 def _lookup(scope: _Scope, targets: _Targets, name: str, prefix: str | None, declaring: Path) -> str:
@@ -719,8 +796,7 @@ def _lookup(scope: _Scope, targets: _Targets, name: str, prefix: str | None, dec
         if lead == declaring:
             direct = True
             continue
-        names = targets.namespace(lead)
-        if names is None or name in names.names:
+        if targets.may_bring(lead, name):
             return UNKNOWN
     return PROVEN if direct else OTHER
 
@@ -1182,6 +1258,36 @@ class _Judgement:
             self.refuse(chain[-1], xk.IMPORT_UNRESOLVED, decl)
             return
         if accessor is None:
+            provider = self.provider_read(decl, chain) if decl.whole_key else None
+            if provider is not None:
+                if self.targets.namespace(Path(decl.path)) is None:
+                    self.refuse(chain[-1], xk.UNSUPPORTED_FORM, decl)
+                    return
+                library = dart_entry_accessors.provider_binding(self.repo_dir, provider).library
+                if self.targets.namespace(Path(library)) is None:
+                    # The fold may strand the provider library's import, and
+                    # an import the run cannot judge would stay unused.
+                    self.refuse(chain[-1], xk.UNSUPPORTED_FORM, decl)
+                    return
+                self.reads.append(
+                    xk.KeyReference(self.path, owner_text, decl.name, "", decl, provider, library)
+                )
+                if prefix is not None:
+                    self.relied.setdefault(prefix, set()).add(decl.entry)
+                self.relied.setdefault(decl.owner, set()).add(decl.entry)
+                return
+            if decl.whole_key and self.whole_read(decl, chain):
+                if _text(chain[0].parent) != ".".join(texts):
+                    self.refuse(chain[-1], xk.UNSUPPORTED_FORM, decl)
+                    return
+                if self.targets.namespace(Path(decl.path)) is None:
+                    self.refuse(chain[-1], xk.UNSUPPORTED_FORM, decl)
+                    return
+                self.reads.append(xk.KeyReference(self.path, owner_text, decl.name, "", decl))
+                if prefix is not None:
+                    self.relied.setdefault(prefix, set()).add(decl.entry)
+                self.relied.setdefault(decl.owner, set()).add(decl.entry)
+                return
             self.refuse(chain[-1], xk.NOT_A_READ, decl)  # the entry itself
             return
         if accessor not in decl.accessors:
@@ -1201,6 +1307,87 @@ class _Judgement:
         if prefix is not None:
             self.relied.setdefault(prefix, set()).add(decl.entry)
         self.relied.setdefault(decl.owner, set()).add(decl.entry)
+
+    def provider_read(self, decl, chain: list[Node]) -> str | None:
+        """``ref.watch(provider(Owner.X))`` or ``ref.read(...)``: the entry,
+        alone and spelled exactly, as the only argument of a configured
+        generated provider called bare, itself the only argument of
+        ``watch``/``read`` on a receiver proven to be riverpod's, with nothing
+        after the call. The provider's name of a proven read, else None."""
+        argument = chain[0].parent
+        if argument is None or argument.type != "argument" or _text(argument) != ".".join(_text(s) for s in chain):
+            return None
+        call = _sole_call(argument)
+        if call is None:
+            return None
+        callee = call.prev_named_sibling
+        if callee is None or callee.type != "identifier":
+            return None
+        provider = _text(callee)
+        if provider not in _whole_entry_accessors(self.accessors):
+            return None
+        holder = callee.parent
+        if holder is None or holder.type != "argument" or [c.id for c in holder.named_children] != [callee.id, call.id]:
+            return None
+        outer = _sole_call(holder)
+        if outer is None:
+            return None
+        following = outer.next_named_sibling
+        if following is not None and (following.type == "selector" or following.type in _COMMENTS):
+            return None  # `ref.watch(p(x)).f`, `ref.watch(p(x))!`
+        verb = outer.prev_named_sibling
+        member = None if verb is None or verb.type != "selector" else _named_only(verb)
+        if member is None or member.type != "unconditional_assignable_selector" or _text(member) not in (".watch", ".read"):
+            return None
+        receiver = verb.prev_named_sibling
+        if receiver is None or receiver.type != "identifier":
+            return None
+        binding = dart_entry_accessors.provider_binding(self.repo_dir, provider)
+        if binding is None or not self.riverpod_receiver(receiver):
+            return None
+        if any(dart_entry_accessors.declares(n) for n in self.occurrences(provider)):
+            return None  # a local or member of the provider's name may be what the call reaches
+        if self.lookup_provider(provider, Path(binding.library)) != PROVEN:
+            return None
+        spec = dart_entry_accessors.entry_spec(decl.owner, decl.name, decl.accessors)
+        if not dart_entry_accessors.provider_proves(self.repo_dir, provider, spec, self.accessors):
+            return None
+        return provider
+
+    def lookup_provider(self, name: str, library: Path) -> str:
+        key = (str(library), name, None)
+        if key not in self._memo:
+            self._memo[key] = _lookup(self.scope, self.targets, name, None, library.resolve())
+        return self._memo[key]
+
+    def riverpod_receiver(self, receiver: Node) -> bool:
+        """See :func:`ref_receiver`."""
+        return ref_receiver(self.path, receiver, self.repo_dir, self.occurrences)
+
+    def whole_read(self, decl, chain: list[Node]) -> bool:
+        """``recv.accessor(Owner.X)``: the entry, alone, as the only argument
+        of a configured accessor called on a receiver, which is proven to
+        read the entry's flag. A bare call is not judged: a local or a
+        parameter of the accessor's name could be what it calls."""
+        if not _is_read(chain, self.accessors):
+            return False
+        arguments = chain[0].parent.parent
+        if len([c for c in arguments.named_children if c.type not in _COMMENTS]) != 1:
+            return False
+        selector = arguments.parent.parent
+        previous = selector.prev_named_sibling
+        while previous is not None and previous.type in _COMMENTS:
+            previous = previous.prev_named_sibling
+        if previous is None or previous.type != "selector":
+            return False
+        member = next((c for c in previous.named_children if c.type not in _COMMENTS), None)
+        if member is None or member.type != "unconditional_assignable_selector" or member.children[0].type != ".":
+            return False
+        callee = next((c for c in member.named_children if c.type == "identifier"), None)
+        if callee is None or _text(callee) not in _whole_entry_accessors(self.accessors):
+            return False
+        spec = dart_entry_accessors.entry_spec(decl.owner, decl.name, decl.accessors)
+        return dart_entry_accessors.proves(self.repo_dir, _text(callee), spec, self.accessors)
 
     @staticmethod
     def accessor_after(chain: list[Node]) -> tuple[str | None, Node | None]:
@@ -1283,6 +1470,497 @@ class _Judgement:
         return list(dict.fromkeys(self.reads)), []
 
 
+def _named_without_comments(node: Node) -> list[Node]:
+    return [c for c in node.named_children if c.type not in _COMMENTS]
+
+
+def _named_only(node: Node) -> Node | None:
+    """``node``'s one named child, when it has exactly one (comments count)."""
+    named = node.named_children
+    return named[0] if len(named) == 1 else None
+
+
+def _sole_call(argument: Node) -> Node | None:
+    """For the only argument of a call with no type arguments, the call's
+    ``selector``; None for anything else (a second argument, a comment)."""
+    arguments = argument.parent
+    if arguments is None or arguments.type != "arguments" or len(arguments.named_children) != 1:
+        return None
+    part = arguments.parent
+    if part is None or part.type != "argument_part" or len(part.named_children) != 1:
+        return None
+    selector = part.parent
+    if selector is None or selector.type != "selector" or len(selector.named_children) != 1:
+        return None
+    return selector
+
+
+def _enclosing_member(node: Node) -> tuple[Node | None, int]:
+    """The member or top-level declaration ``node`` is in, as the
+    ``function_body`` holding it, and the byte its signature starts at."""
+    current = node
+    while current.parent is not None and current.parent.type not in ("class_body", "program", "mixin_body", "extension_body", "enum_body"):
+        current = current.parent
+    if current.parent is None or current.type != "function_body":
+        return None, 0
+    signature = current.prev_named_sibling
+    while signature is not None and signature.type in _COMMENTS:
+        signature = signature.prev_named_sibling
+    if signature is None:
+        return None, 0
+    return current, signature.start_byte
+
+
+def _nearest_parameter(node: Node, name: str) -> Node | None:
+    """The formal parameter named ``name`` of the nearest enclosing function,
+    method or closure declaring one."""
+    current = node.parent
+    while current is not None:
+        listing = None
+        if current.type == "function_expression":
+            listing = next((c for c in current.named_children if c.type == "formal_parameter_list"), None)
+        elif current.type == "function_body":
+            signature = current.prev_named_sibling
+            while signature is not None and signature.type in _COMMENTS:
+                signature = signature.prev_named_sibling
+            if signature is not None and signature.type == "method_signature":
+                signature = next((c for c in signature.named_children if c.type not in _COMMENTS), None)
+            if signature is not None:
+                listing = next((c for c in signature.named_children if c.type == "formal_parameter_list"), None)
+        if listing is not None:
+            direct = [
+                c
+                for item in listing.named_children
+                for c in (item.named_children if item.type == "optional_formal_parameters" else [item])
+            ]
+            for parameter in direct:
+                if parameter.type not in ("formal_parameter", "super_formal_parameter", "constructor_param"):
+                    continue
+                names = [c for c in xk.walk(parameter) if c.type == "identifier"]
+                if names and _text(names[-1]) == name:
+                    return parameter
+        current = current.parent
+    return None
+
+
+def _walk_occurrences(program: Node):
+    found: dict[str, list[Node]] = {}
+
+    def occurrences(name: str) -> list[Node]:
+        if name not in found:
+            found[name] = [n for n in xk.walk(program) if n.type in _OCCURRENCES and _text(n) == name]
+        return found[name]
+
+    return occurrences
+
+
+def _root_of(node: Node) -> Node:
+    while node.parent is not None:
+        node = node.parent
+    return node
+
+
+def ref_receiver(path: str, receiver: Node, repo_dir: str, occurrences=None) -> bool:
+    """Whether identifier ``receiver`` is statically riverpod's ``WidgetRef``
+    or ``Ref``, by one of three routes:
+
+    - the nearest enclosing parameter of its name, declared exactly with one
+      of them;
+    - the first parameter of a closure handed directly, as the first
+      argument, to riverpod's ``Provider`` (or ``StateProvider``,
+      ``FutureProvider``, ``StreamProvider``), bare or ``.autoDispose``,
+      ``.family`` or both: riverpod passes it the ``Ref``. Untyped, or typed
+      with a riverpod ``*Ref``;
+    - with no such parameter, ``ref`` in an instance member of a class that
+      directly ``extends ConsumerState<...>`` (no mixins, no member of the
+      name), whose ``ref`` getter is a ``WidgetRef``, and no top-level ``ref``
+      in its library or brought by an import (lexical lookup finds one before
+      an inherited member; see :func:`_library_may_name`).
+
+    No other declaration of the name may stand in the enclosing member (or
+    closure), each type must come from a riverpod import, and nothing in the
+    checkout may implement it (:func:`dart_entry_accessors.riverpod_closed`)."""
+    if not dart_entry_accessors.riverpod_closed(repo_dir):
+        return False
+    if occurrences is None:
+        occurrences = _walk_occurrences(_root_of(receiver))
+    name = _text(receiver)
+    parameter = _nearest_parameter(receiver, name)
+    if parameter is not None:
+        closure = _provider_closure(path, parameter, repo_dir, occurrences)
+        if closure is not None:
+            start, end = closure.start_byte, closure.end_byte
+        else:
+            member, start = _enclosing_member(receiver)
+            if member is None:
+                return False
+            end = member.end_byte
+        declared = [n for n in occurrences(name) if start <= n.start_byte < end and dart_entry_accessors.declares(n)]
+        kinds = [c for c in parameter.named_children if c.type not in ("final_builtin", *_COMMENTS)]
+        if not kinds or kinds[-1].type != "identifier" or [n.id for n in declared] != [kinds[-1].id]:
+            return False
+        if closure is not None:
+            if len(kinds) == 1:
+                return True  # riverpod's own `Ref`, inferred
+            kind = _text(kinds[0])
+            return (
+                kinds[0].type == "type_identifier"
+                and kind.endswith("Ref")
+                and (len(kinds) == 2 or (len(kinds) == 3 and kinds[1].type == "type_arguments"))
+                and riverpod_type_imported(path, kind, repo_dir)
+            )
+        if len(kinds) != 2 or kinds[0].type != "type_identifier":
+            return False
+        kind = _text(kinds[0])
+        return kind in dart_entry_accessors.RIVERPOD_REFS and riverpod_type_imported(path, kind, repo_dir)
+    member, start = _enclosing_member(receiver)
+    if member is None:
+        return False
+    declared = [n for n in occurrences(name) if start <= n.start_byte < member.end_byte and dart_entry_accessors.declares(n)]
+    if declared or name != "ref":
+        return False
+    body = member.parent
+    holder = body.parent if body is not None and body.type == "class_body" else None
+    if holder is None or holder.type != "class_definition":
+        return False
+    signature = member.prev_named_sibling
+    while signature is not None and signature.type in _COMMENTS:
+        signature = signature.prev_named_sibling
+    if signature is None or signature.type != "method_signature" or any(c.type == "static" for c in signature.children):
+        return False
+    inner = _named_only(signature)
+    if inner is None or inner.type not in ("function_signature", "getter_signature", "setter_signature"):
+        return False
+    superclass = next((c for c in holder.named_children if c.type == "superclass"), None)
+    if superclass is None or any(c.type == "mixins" for c in holder.named_children):
+        return False
+    parts = [c for c in _named_without_comments(superclass) if c.type != "mixins"]
+    if len(parts) != 2 or parts[0].type != "type_identifier" or _text(parts[0]) != "ConsumerState" or parts[1].type != "type_arguments":
+        return False
+    for mixins in (c for c in superclass.named_children if c.type == "mixins"):
+        if not _mixins_leave_ref(mixins, name, repo_dir):
+            return False
+    for node in occurrences(name):
+        if body.start_byte <= node.start_byte < body.end_byte and dart_entry_accessors.declares(node):
+            if not dart_entry_accessors.bare_only(node):
+                return False  # a member `ref` of the class itself
+    if _library_may_name(path, _root_of(receiver), name, repo_dir):
+        return False
+    return riverpod_type_imported(path, "ConsumerState", repo_dir)
+
+
+def _mixins_leave_ref(mixins: Node, name: str, repo_dir: str) -> bool:
+    """Whether no mixin of a ``with`` clause may declare a member ``name``
+    (which would override the inherited getter): each spelled bare (type
+    arguments allowed), and either declared nowhere in the checkout (outside
+    code is taken not to declare one, as in :func:`_library_may_name`) or
+    the checkout's one type of its name, a mixin declaring no such member
+    (:func:`dart_entry_accessors.mixin_may_declare`)."""
+    if any(not c.is_named and c.type not in ("with", ",") for c in mixins.children):
+        return False  # `with p.M`: through a prefix
+    listed = _named_without_comments(mixins)
+    for index, node in enumerate(listed):
+        if node.type == "type_arguments":
+            if index == 0 or listed[index - 1].type != "type_identifier":
+                return False
+            continue
+        if node.type != "type_identifier" or dart_entry_accessors.mixin_may_declare(repo_dir, _text(node), name):
+            return False
+    return bool(listed)
+
+
+def _library_may_name(path: str, program: Node, name: str, repo_dir: str) -> bool:
+    """Whether a top-level ``name`` may be in the library scope of ``path``:
+    declared by the library or one of its parts, or brought by an unprefixed
+    import of a checkout library whose namespace has it or is unknown
+    (:meth:`_Targets.may_bring`). A ``dart:`` library or a package outside the
+    checkout is taken not to bring it: a published package exporting a
+    top-level ``ref`` would shadow ``ConsumerState.ref`` for every riverpod
+    user importing it, the stated residual of this trust (the same one the
+    constant lookup places in code outside the checkout)."""
+    memo = source_index.transform_memo("dart_library_names")
+    key = (str(Path(path).resolve()), name)
+    if memo is not None and key in memo:
+        return memo[key]
+    root = Path(source_index.checkout_root(repo_dir)).resolve()
+    scope = _scope(Path(path).resolve(), program, root)
+    answer = True
+    if scope is not None and scope.own is not None and name not in scope.own:
+        targets = _Targets(scope.library, root, _checkout_packages(root))
+        answer = False
+        for imp in scope.imports:
+            if imp.prefix == name or (imp.prefix is None and imp.brings(name) and not imp.uris):
+                answer = True
+                break
+            if imp.prefix is not None or not imp.brings(name):
+                continue
+            leads = [targets.target(uri) for uri in imp.uris]
+            if any(lead != _OUTSIDE and (not isinstance(lead, Path) or targets.may_bring(lead, name)) for lead in leads):
+                answer = True
+                break
+    if memo is not None:
+        memo[key] = answer
+    return answer
+
+
+#: Riverpod's provider classes whose constructor hands a closure the ``Ref``.
+_PROVIDER_CLASSES = frozenset({"Provider", "StateProvider", "FutureProvider", "StreamProvider"})
+_PROVIDER_MODIFIERS = frozenset({(), ("autoDispose",), ("family",), ("autoDispose", "family")})
+
+
+def _provider_closure(path: str, parameter: Node, repo_dir: str, occurrences) -> Node | None:
+    """The closure whose FIRST parameter ``parameter`` is, when it is handed
+    directly, as the first argument, to a riverpod provider constructor
+    (``Provider(...)``, ``Provider.autoDispose<T>(...)``,
+    ``FutureProvider.autoDispose.family<T, A>(...)``): the name bound by a
+    riverpod import, declared nowhere in the file.
+
+    ``Provider.autoDispose<void>((ref) {...})`` with one type argument and
+    one argument parses, in this grammar, as ``(A < T) > (closure)``; in Dart
+    that relational reading would compare a ``bool`` with ``>``, which does
+    not compile, so the shape is read as the generic call it is."""
+    listing = parameter.parent
+    if listing is None or listing.type != "formal_parameter_list":
+        return None
+    listed = _named_without_comments(listing)
+    if not listed or listed[0].id != parameter.id:
+        return None
+    closure = listing.parent
+    holder = None if closure is None or closure.type != "function_expression" else closure.parent
+    if holder is None or [c.id for c in _named_without_comments(holder)] != [closure.id]:
+        return None
+    if holder.type == "argument":
+        arguments = holder.parent
+        if arguments is None or arguments.type != "arguments":
+            return None
+        given = _named_without_comments(arguments)
+        if not given or given[0].id != holder.id:
+            return None
+        part = arguments.parent
+        call = None if part is None or part.type != "argument_part" else part.parent
+        if call is None or call.type != "selector":
+            return None
+        chain: list[Node] = []
+        head = call.prev_named_sibling
+        while head is not None and head.type == "selector":
+            chain.insert(0, head)
+            head = head.prev_named_sibling
+    elif holder.type == "parenthesized_expression":
+        outer = holder.parent
+        parts = [] if outer is None or outer.type != "relational_expression" else _named_without_comments(outer)
+        if len(parts) != 3 or parts[2].id != holder.id or parts[0].type != "relational_expression":
+            return None
+        if parts[1].type != "relational_operator" or _text(parts[1]) != ">":
+            return None
+        inner = _named_without_comments(parts[0])
+        if len(inner) < 3 or inner[-2].type != "relational_operator" or _text(inner[-2]) != "<":
+            return None
+        if inner[-1].type not in ("identifier", "type_identifier", "void_type"):
+            return None
+        head, chain = inner[0], inner[1:-2]
+        if any(c.type != "selector" for c in chain):
+            return None
+    else:
+        return None
+    if head is None or head.type != "identifier" or _text(head) not in _PROVIDER_CLASSES:
+        return None
+    if head.parent is None or head.parent.type in _NOT_A_LOOKUP:
+        return None
+    before = head.prev_named_sibling
+    if before is not None and before.type in ("selector", *_COMMENTS):
+        return None
+    modifiers: list[str] = []
+    for selector in chain:
+        member = _named_only(selector)
+        if member is None or member.type != "unconditional_assignable_selector":
+            return None
+        modifiers.append(_text(member).lstrip("."))
+    if tuple(modifiers) not in _PROVIDER_MODIFIERS:
+        return None
+    kind = _text(head)
+    if any(dart_entry_accessors.declares(n) for n in occurrences(kind)):
+        return None
+    if not riverpod_type_imported(path, kind, repo_dir):
+        return None
+    return closure
+
+
+#: The members of a ``WidgetRef``/``Ref``/``ProviderContainer`` that only read
+#: the provider handed to them.
+_READ_MEMBERS = frozenset({".watch", ".read", ".listen"})
+
+
+def riverpod_read_use(path: str, node: Node, repo_dir: str, *, family: bool) -> bool:
+    """Whether the spelling ``node`` of a generated provider only reads it:
+    for a family (``family``), ``P(<one argument>)``; for another provider,
+    ``Q`` or ``Q.notifier``; either one, with nothing after it, the first
+    argument of ``watch``/``read`` (its only one) or ``listen`` (then with
+    exactly one more, the callback) on a receiver proven riverpod's: a
+    ``WidgetRef``/``Ref`` (:func:`ref_receiver`), its ``.container``, or a
+    ``ProviderContainer`` local. Overrides come only from ``.override*`` on
+    the provider or on its family's call; a value handed only to those
+    members can reach none."""
+    argument = node.parent
+    if argument is None or argument.type != "argument":
+        return False
+    named = _named_without_comments(argument)
+    if not named or named[0].id != node.id:
+        return False
+    rest = named[1:]
+    if family:
+        if len(rest) != 1 or rest[0].type != "selector":
+            return False
+        part = _named_only(rest[0])
+        given = None if part is None or part.type != "argument_part" else _named_only(part)
+        if given is None or given.type != "arguments":
+            return False
+        listed = _named_without_comments(given)
+        if len(listed) != 1 or listed[0].type != "argument" or len(given.named_children) != 1:
+            return False
+    elif rest:
+        member = _named_only(rest[0]) if len(rest) == 1 and rest[0].type == "selector" else None
+        if member is None or member.type != "unconditional_assignable_selector" or _text(member) != ".notifier":
+            return False
+    arguments = argument.parent
+    if arguments is None or arguments.type != "arguments":
+        return False
+    listed = _named_without_comments(arguments)
+    if not listed or listed[0].id != argument.id or len(arguments.named_children) != len(listed):
+        return False
+    part = arguments.parent
+    if part is None or part.type != "argument_part" or _named_only(part) is None:
+        return False
+    call = part.parent
+    verb = None if call is None or call.type != "selector" else call.prev_named_sibling
+    member = None if verb is None or verb.type != "selector" else _named_only(verb)
+    if member is None or member.type != "unconditional_assignable_selector" or _text(member) not in _READ_MEMBERS:
+        return False
+    if len(listed) != (2 if _text(member) == ".listen" else 1) or any(a.type != "argument" for a in listed):
+        return False
+    receiver = verb.prev_named_sibling
+    if receiver is not None and receiver.type == "selector":
+        member = _named_only(receiver)
+        if member is not None and member.type == "argument_part":
+            return _scope_container(path, receiver, repo_dir)
+        if member is None or member.type != "unconditional_assignable_selector" or _text(member) != ".container":
+            return False
+        receiver = receiver.prev_named_sibling
+        return receiver is not None and receiver.type == "identifier" and ref_receiver(path, receiver, repo_dir)
+    if receiver is None or receiver.type != "identifier":
+        return False
+    return ref_receiver(path, receiver, repo_dir) or _container_local(path, receiver, repo_dir)
+
+
+def _scope_container(path: str, call: Node, repo_dir: str) -> bool:
+    """Whether selector ``call`` ends ``ProviderScope.containerOf(x)`` or
+    ``ProviderScope.containerOf(x, listen: false)``: riverpod's container,
+    with ``ProviderScope`` bound by a riverpod import, declared nowhere in
+    the file and no checkout type of the name."""
+    part = _named_only(call)
+    arguments = None if part is None else _named_only(part)
+    if arguments is None or arguments.type != "arguments":
+        return False
+    listed = _named_without_comments(arguments)
+    if len(arguments.named_children) != len(listed) or not listed or listed[0].type != "argument":
+        return False
+    if len(listed) == 2:
+        named = _named_without_comments(listed[1])
+        label = None if listed[1].type != "named_argument" or len(named) != 2 else _named_only(named[0])
+        if label is None or _text(label) != "listen" or named[1].type != "false":
+            return False
+    elif len(listed) != 1:
+        return False
+    member_selector = call.prev_named_sibling
+    member = None if member_selector is None or member_selector.type != "selector" else _named_only(member_selector)
+    if member is None or member.type != "unconditional_assignable_selector" or _text(member) != ".containerOf":
+        return False
+    head = member_selector.prev_named_sibling
+    if head is None or head.type != "identifier" or _text(head) != "ProviderScope":
+        return False
+    if head.parent is None or head.parent.type in _NOT_A_LOOKUP:
+        return False
+    before = head.prev_named_sibling
+    if before is not None and before.type in ("selector", *_COMMENTS):
+        return False
+    occurrences = _walk_occurrences(_root_of(head))
+    if any(dart_entry_accessors.declares(n) for n in occurrences("ProviderScope")):
+        return False
+    return dart_entry_accessors.riverpod_scope_closed(repo_dir) and riverpod_type_imported(path, "ProviderScope", repo_dir)
+
+
+def _container_local(path: str, receiver: Node, repo_dir: str) -> bool:
+    """Whether identifier ``receiver`` is a parameter or local of its member
+    declared exactly ``ProviderContainer``, riverpod's by its import, with no
+    other declaration of its name in the member and no checkout type of that
+    name or implementing it."""
+    if not dart_entry_accessors.riverpod_container_closed(repo_dir):
+        return False
+    occurrences = _walk_occurrences(_root_of(receiver))
+    name = _text(receiver)
+    member, start = _enclosing_member(receiver)
+    if member is None:
+        return False
+    declared = [n for n in occurrences(name) if start <= n.start_byte < member.end_byte and dart_entry_accessors.declares(n)]
+    if len(declared) != 1:
+        return False
+    found = declared[0]
+    kind = found.prev_named_sibling
+    holder = found.parent
+    if holder is None or holder.type not in ("formal_parameter", "initialized_variable_definition"):
+        return False
+    if holder.type == "formal_parameter":
+        parameter = _nearest_parameter(receiver, name)
+        kinds = [] if parameter is None else [c for c in parameter.named_children if c.type not in ("final_builtin", *_COMMENTS)]
+        if parameter is None or parameter.id != holder.id or len(kinds) != 2:
+            return False
+    if kind is None or kind.type != "type_identifier" or _text(kind) != "ProviderContainer":
+        return False
+    return riverpod_type_imported(path, "ProviderContainer", repo_dir)
+
+
+def riverpod_type_imported(path: str, name: str, repo_dir: str) -> bool:
+    """Whether type ``name`` in ``path`` is riverpod's by its imports: the
+    library declares no such name, an unprefixed, immediate import of a
+    riverpod package (outside the checkout) brings it, and no import of a
+    checkout library may bring one too (two libraries outside it bringing
+    different ones would make every use ambiguous, a compile error)."""
+    memo = source_index.transform_memo("dart_riverpod_imports")
+    key = (str(Path(path).resolve()), name)
+    if memo is not None and key in memo:
+        return memo[key]
+    answer = _riverpod_type_imported(Path(path).resolve(), name, repo_dir)
+    if memo is not None:
+        memo[key] = answer
+    return answer
+
+
+def _riverpod_type_imported(me: Path, name: str, repo_dir: str) -> bool:
+    program = dart_namespace.read(me)
+    if program is None:
+        return False
+    root = Path(source_index.checkout_root(repo_dir)).resolve()
+    scope = _scope(me, program, root)
+    if scope is None or scope.own is None or name in scope.own:
+        return False
+    targets = _Targets(scope.library, root, _checkout_packages(root))
+    riverpod = False
+    for imp in scope.imports:
+        if imp.prefix is not None or not imp.brings(name):
+            continue
+        leads = [targets.target(uri) for uri in imp.uris]
+        uri = imp.uris[0] if imp.uris else None
+        package = uri[len("package:"):].partition("/")[0] if uri and uri.startswith("package:") else None
+        if package in dart_entry_accessors.RIVERPOD_PACKAGES and not imp.deferred and leads == [_OUTSIDE]:
+            riverpod = True
+            continue
+        for lead in leads:
+            if lead == _OUTSIDE:
+                continue
+            if not isinstance(lead, Path) or targets.may_bring(lead, name):
+                return False
+    return riverpod
+
+
 def references(path, source, declarations, accessors, repo_dir):
     """The proven reads of ``declarations`` in ``path``, and its refusals.
 
@@ -1309,11 +1987,35 @@ def references(path, source, declarations, accessors, repo_dir):
     for decl in declarations:
         judgement.judge(decl)
     reads, refused = judgement.finish()
-    if scope.parts and (reads or refused):
+    if scope.parts and (reads or refused) and not _parts_silent(me, program, scope, root, declarations):
         # A part's reads would need its library's import edited, and a
         # part can declare what shadows a name: refused whole.
         return [], _whole_file(path, source, declarations)
     return reads, refused
+
+
+def _parts_silent(me: Path, program: Node, scope: _Scope, root: Path, declarations) -> bool:
+    """Whether ``me`` is the library itself and none of its parts spells a
+    name the declarations are read through: then every read and refusal is
+    in this file. The parts' top-level names are already in the scope's own
+    names (they shadow an import there too), and the stranded-import pass
+    counts what the parts spell, so a library with parts is judged like one
+    without. Every part must parse."""
+    if me != scope.library or scope.own is None:
+        return False
+    parts = _part_paths(program, me, root)
+    if parts is None:
+        return False
+    words = {d.name for d in declarations} | {d.owner for d in declarations if d.owner}
+    token = xk.mention_pattern(words)
+    for part in parts:
+        try:
+            text = part.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        if token.search(text) or dart_namespace.read(part) is None:
+            return False
+    return True
 
 
 def _whole_file(path: str, source: str, declarations) -> list[xk.Refusal]:
@@ -1427,15 +2129,30 @@ def rewrite_stranded_imports(path, content, declarations, references, repo_dir) 
     owners = {(d.owner, d.name) for d in declarations if d.owner is not None}
     routes: set[str | None] = set()
     for ref in references:
+        if getattr(ref, "provider", ""):
+            # `ref.watch(provider(Owner.X))`: the fold also takes the
+            # provider's one bare spelling, which its library's import brought.
+            declared.setdefault(Path(ref.provider_library).resolve(), set()).add(ref.provider)
+            routes.add(None)
         parts = (ref.owner or "").split(".")
         if ref.owner is None or (len(parts) == 1 and (ref.owner, ref.member) in owners):
             routes.add(None)
         else:
             routes.add(parts[0])
     targets = _Targets(me, root, _checkout_packages(root))
+    programs = [program]
+    for part in _part_paths(program, me, root) or ():
+        # The parts see the library's imports: what they spell keeps one.
+        part_program = dart_namespace.read(part)
+        if part_program is None:
+            return content
+        programs.append(part_program)
+    if any(c.type == "part_directive" for c in program.named_children) and _part_paths(program, me, root) is None:
+        return content
     names_spelled = [
         n
-        for n in xk.walk(program)
+        for tree in programs
+        for n in xk.walk(tree)
         if n.type in {"identifier", "type_identifier", "identifier_dollar_escaped"}
         and _in_import(n) is None
     ]

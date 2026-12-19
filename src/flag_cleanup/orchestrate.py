@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_key_mocks, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, trusted_sources, ts_isolation, ts_key_mocks, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -149,6 +149,8 @@ from flag_cleanup.pr_content import (
     note_removed_entries,
     note_removed_defaults,
     note_renamed_tests,
+    note_enum_entries,
+    note_key_module_mocks,
     note_rewritten_build_output,
     pr_body,
     pr_title,
@@ -482,9 +484,9 @@ def run(
             config.test_setters
         ), ts_key_names.declaring(config.code_keys()), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), trusted_loggers.declaring(config.trusted_loggers), ts_key_mocks.isolating(
+        ), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
             config.isolated_test_mocks
-        ):
+        ), ts_isolation.declaring(config.isolated_test_files):
             proposed = 0
             for candidate in resolved_client.removal_candidates(
                 config.org, config.project, config.staleness
@@ -788,6 +790,8 @@ def _process_candidate(
     note_call_site_comments(_bindings)
     note_flag_state_comments(_bindings)
     note_renamed_tests(_bindings)
+    note_enum_entries(_bindings)
+    note_key_module_mocks(_bindings)
     note_removed_defaults(_bindings)
     note_wrapper_findings(wrapper_findings)
     note_family_doubles(test_doubles)
@@ -1158,6 +1162,8 @@ def _process_candidate_for_pr(
         note_call_site_comments(bindings)
         note_flag_state_comments(bindings)
         note_renamed_tests(bindings)
+        note_enum_entries(bindings)
+        note_key_module_mocks(bindings)
         note_removed_defaults(bindings)
         # Logged on BOTH outcomes, not only alongside a pull request, because
         # `no-changes` is the one where the body cannot say it: a repository
@@ -1860,7 +1866,7 @@ def piranha_transform(
             # whole flag, which the handler below rolls back.
             if map_read or any(o.map_read for o in outcomes):
                 left = ts_flag_maps.survivors(
-                    [checkout_root(d) for d in config.directories], config.code_key(candidate.key)
+                    [checkout_root(d) for d in config.directories], config.code_key(candidate.key), config.flag_maps
                 )
                 if left:
                     raise UnsafeRewriteError(
@@ -2974,9 +2980,20 @@ def sort_residue(
     return replace(
         classify_residue(unprocessed, flag_key, config.accessors),
         outside=outside_mentions(config, flag_key),
+        generated_spelled=generated_spellings(config, flag_key),
         wildcard_stubbed=wildcard_stub_lines(config, diff),
         refusals=refusal_lines(config, diff),
     )
+
+
+def generated_spellings(config: Config, flag_key: str) -> tuple[str, ...]:
+    """Generated files of the checkout that still spell the key, for a run with
+    ``flag-maps``: the survivors check does not count them."""
+    if not config.flag_maps or not config.directories:
+        return ()
+    roots = [checkout_root(d) for d in config.directories]
+    found = ts_flag_maps.generated_spellings(roots, config.code_key(flag_key), config.flag_maps)
+    return tuple(os.path.relpath(path, roots[0]) for path in found)
 
 
 def refusal_lines(config: Config, diff: str) -> tuple[tuple[str, int, str], ...]:

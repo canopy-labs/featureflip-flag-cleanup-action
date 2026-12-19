@@ -2177,7 +2177,10 @@ def _mapped(specifier: str, checkout: _Checkout) -> bool:
         return False
     if any(k is None for k in keys.values()) or not specifier.isascii():
         return True
-    return any(p.search(specifier) for patterns in keys.values() for p in patterns)
+    from flag_cleanup import resolver_configs
+
+    # A key the search may be slow on counts as matching, unrun.
+    return any(resolver_configs.js_regex_may_match(p.pattern, specifier) for patterns in keys.values() for p in patterns)
 
 
 def _outside_comments(path: Path, data: bytes, hits: list[tuple[int, int]]) -> bool:

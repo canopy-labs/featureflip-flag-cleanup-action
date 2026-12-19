@@ -37,8 +37,11 @@ smaller:
   an import, since only a variable's count excludes those. Two ways of
   invoking a member spell nothing, an operator (``a + b``) and ``call``
   (``x()``), so an extension declaring either refuses;
-* a ``dart:`` library, another package, a conditional URI and anything
-  outside the checkout refuse, because the declarations are not in hand.
+* a ``dart:`` library, a package outside the checkout (or one of the
+  checkout that pub is not proven to resolve there, see
+  :func:`path_package`), a conditional IMPORT and anything outside the
+  checkout refuse, because the declarations are not in hand. A
+  conditional EXPORT brings the union of its alternatives' names;
   The one exception is the Featureflip Dart SDK itself (see
   :func:`audited_sdk`), whose namespace was read off every published
   version and is carried here as a table;
@@ -51,6 +54,7 @@ Library-private names (a leading ``_``) are dropped: they cannot be imported.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +62,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import tree_sitter_dart
+import yaml
 from tree_sitter import Language, Node, Parser
 
 from flag_cleanup import source_index
@@ -332,16 +337,21 @@ def locate(uri: str, importer: Path, root: Path) -> Path | None:
     """The file ``uri`` names, relative to ``importer``, if it is in ``root``.
 
     A relative URI resolves against the importer's directory. A ``package:``
-    URI resolves only for the importer's OWN package — the nearest
+    URI resolves for the importer's OWN package — the nearest
     ``pubspec.yaml`` above it, within ``root``, whose ``name`` matches —
-    to that package's ``lib/``. Every other scheme, ``dart:`` included,
-    is out of reach.
+    to that package's ``lib/``, and for a package of the checkout that pub
+    provably resolves it to (:func:`path_package`). Every other scheme,
+    ``dart:`` included, is out of reach.
     """
     if uri.startswith("package:"):
         package, _, rest = uri[len("package:"):].partition("/")
         home = package_root(importer, root)
-        if home is None or not rest or package_name(home) != package:
+        if home is None or not rest:
             return None
+        if package_name(home) != package:
+            home = path_package(package, home, root)
+            if home is None:
+                return None
         target = home / "lib" / rest
     elif ":" in uri.split("/", 1)[0]:
         return None
@@ -351,6 +361,289 @@ def locate(uri: str, importer: Path, root: Path) -> Path | None:
     if not target.is_relative_to(root) or not target.is_file():
         return None
     return target
+
+
+#: A pub workspace list entry spelled as a pattern: its members cannot be
+#: listed without pub's own glob rules.
+_GLOB = re.compile(r"[*?\[\]{}]")
+#: The dependency sections a package may name another package in.
+_DEPENDENCY_SECTIONS = ("dependencies", "dev_dependencies", "dependency_overrides")
+
+
+def path_package(name: str, home: Path, root: Path) -> Path | None:
+    """The directory of the checkout's package ``name`` that pub resolves
+    ``package:name/`` to for the package at ``home``; ``None`` unless that is
+    proven from the pubspecs alone.
+
+    ``home``'s pubspec must name ``name`` among its dependencies,
+    dev_dependencies or dependency_overrides. Then, when ``home`` is a pub
+    workspace (it lists ``workspace:``) or a ``resolution: workspace`` member
+    of the workspace whose root is the nearest pubspec above it and lists it,
+    the package is the workspace member named ``name``, since pub resolves a
+    dependency on a workspace package to that package whatever its source.
+    Otherwise, or when no member has that name, it is the directory of a
+    literal ``path:`` that ``home`` declares for ``name``. Either way the
+    directory must be inside ``root`` and its pubspec must say ``name:
+    name``.
+
+    Anything that may resolve it elsewhere leaves it unproven: an override
+    of ``name`` in ANY ``pubspec.yaml`` or ``pubspec_overrides.yaml`` of the
+    checkout, whatever its value (:func:`_contested`), ``name`` declared
+    with a ``path:`` in one pubspec of the checkout and any other source
+    in another, a ``pubspec_overrides.yaml`` beside any pubspec involved, a
+    nested workspace, a workspace entry written as a pattern, two members of
+    the name, or a pubspec that does not parse as a mapping.
+    """
+    memo = source_index.run_memo("dart_namespace.path_package")
+    key = (name, home, root)
+    if memo is not None and key in memo:
+        return memo[key]
+    found = _path_package(name, home, root.resolve())
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _path_package(name: str, home: Path, root: Path) -> Path | None:
+    if _contested(name, root):
+        return None
+    own = _pubspec(home, root)
+    if own is None or _has_overrides_file(home) or not any(
+        isinstance(own.get(section), dict) and name in own[section]
+        for section in _DEPENDENCY_SECTIONS
+    ):
+        return None
+    workspace = _workspace(home, own, root)
+    if workspace is _NOT_PROVEN:
+        return None
+    if workspace is not None:
+        members = workspace
+        named = _named_members(members, name)
+        if len(named) > 1:
+            return None
+        if named:
+            return named[0]
+    declared = _declared_path(own, name)
+    if declared is None:
+        return None
+    directory = (home / declared).resolve()
+    if not directory.is_relative_to(root) or directory == home.resolve():
+        return None
+    pubspec = _pubspec(directory, root)
+    if pubspec is None or pubspec.get("name") != name:
+        return None
+    return directory
+
+
+def _declared_path(pubspec: dict, name: str) -> str | None:
+    """The literal ``path:`` ``pubspec`` declares ``name`` from (no override
+    of it is left by then: :func:`_contested`)."""
+    sources = [
+        pubspec[section][name]
+        for section in ("dependencies", "dev_dependencies")
+        if isinstance(pubspec.get(section), dict) and name in pubspec[section]
+    ]
+    paths = {
+        source["path"]
+        for source in sources
+        if isinstance(source, dict) and set(source) == {"path"} and isinstance(source["path"], str)
+    }
+    if len(paths) != 1 or len(sources) != len([s for s in sources if isinstance(s, dict)]):
+        return None
+    return paths.pop()
+
+
+_NOT_PROVEN = object()
+
+#: Directories a census of the checkout's pubspecs does not enter.
+_CENSUS_SKIP = frozenset({".git"})
+
+
+def _contested(name: str, root: Path) -> bool:
+    """Whether a pubspec of the checkout may send ``package:name`` somewhere
+    other than the one place the rules here find: some ``pubspec.yaml`` or
+    ``pubspec_overrides.yaml`` anywhere in it (ignored files included, as a
+    ``pubspec_overrides.yaml`` usually is) overrides ``name``, whatever the
+    value; or ``name`` is declared from any source other than a literal
+    ``path:`` (hosted, git, sdk) by a package outside a workspace that holds
+    it: a package that depends on the importer's by ``path:`` resolves the
+    importer's ``package:name`` with its own declaration, and a ``path:``
+    declaration elsewhere makes a mixed one ambiguous. A file that does not
+    parse contests every name it spells.
+
+    The one other source not counted is a declaration by the root of a pub
+    workspace, or by a package the root's ``workspace:`` list names that
+    says ``resolution: workspace`` (:func:`_workspace`), when exactly one
+    member, itself saying ``resolution: workspace``, is named ``name``
+    (:func:`_named_members`), since pub resolves a dependency on a workspace
+    package to that member whatever its source."""
+    census = _census(root)
+    overridden, _, otherwise, opaque = census
+    if name in overridden:
+        return True
+    if any(not _in_own_workspace(name, home, root) for home in otherwise.get(name, ())):
+        return True
+    word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+    return any(text is _EVERY_NAME or word.search(text) for text in opaque)
+
+
+def _in_own_workspace(name: str, home: Path, root: Path) -> bool:
+    """Whether the package at ``home`` is in a pub workspace that has
+    exactly one member named ``name``, so pub resolves ``name`` there."""
+    own = _pubspec(home, root)
+    if own is None or _has_overrides_file(home):
+        return False
+    members = _workspace(home, own, root)
+    if members is None or members is _NOT_PROVEN:
+        return False
+    return len(_named_members(members, name)) == 1
+
+
+def _named_members(members, name: str) -> list[Path]:
+    """The directories of the workspace ``members`` whose package is
+    ``name`` (every member but the root says ``resolution: workspace``:
+    :func:`_workspace`)."""
+    return [directory for directory, pubspec in members if pubspec.get("name") == name]
+
+
+def _census(root: Path) -> tuple[frozenset[str], frozenset[str], dict[str, tuple[Path, ...]], tuple[str, ...]]:
+    """``(overridden, declared by path, {name: the package directories
+    declaring it from another source}, unparsable texts)`` over every pubspec
+    of the checkout, once per run."""
+    memo = source_index.run_memo("dart_namespace.census")
+    if memo is not None and root in memo:
+        return memo[root]
+    overridden: set[str] = set()
+    by_path: set[str] = set()
+    otherwise: dict[str, list[Path]] = {}
+    opaque: list[str] = []
+    for directory, subdirectories, names in os.walk(root):
+        subdirectories[:] = sorted(d for d in subdirectories if d not in _CENSUS_SKIP)
+        for file_name in ("pubspec.yaml", "pubspec_overrides.yaml"):
+            if file_name not in names:
+                continue
+            path = Path(directory) / file_name
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                opaque.append(_raw(path))
+                continue
+            try:
+                loaded = yaml.safe_load(text)
+            except yaml.YAMLError:
+                loaded = None
+            sections = ("dependency_overrides",) if file_name == "pubspec_overrides.yaml" else (
+                "dependencies", "dev_dependencies", "dependency_overrides"
+            )
+            if loaded is None and text.strip() and not text.lstrip().startswith("#"):
+                opaque.append(text)
+                continue
+            if loaded is not None and not isinstance(loaded, dict):
+                opaque.append(text)
+                continue
+            for section in sections:
+                entries = (loaded or {}).get(section)
+                if entries is None:
+                    continue
+                if not isinstance(entries, dict):
+                    opaque.append(text)
+                    break
+                for dependency, source in entries.items():
+                    dependency = str(dependency)
+                    if section == "dependency_overrides":
+                        overridden.add(dependency)
+                    elif isinstance(source, dict) and set(source) == {"path"}:
+                        by_path.add(dependency)
+                    else:
+                        otherwise.setdefault(dependency, []).append(Path(directory))
+    census = (
+        frozenset(overridden),
+        frozenset(by_path),
+        {name: tuple(homes) for name, homes in otherwise.items()},
+        tuple(opaque),
+    )
+    if memo is not None:
+        memo[root] = census
+    return census
+
+
+def _raw(path: Path) -> str:
+    """A pubspec that is not UTF-8 text, as text a name can still be found
+    in; a file that cannot be read at all contests every name."""
+    try:
+        return path.read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return _EVERY_NAME
+
+
+#: Stands for an unreadable pubspec: :func:`_contested` must find every
+#: name in it.
+_EVERY_NAME = "\0"
+
+
+def _workspace(home: Path, own: dict, root: Path):
+    """``None`` when ``home`` is in no pub workspace; else every package of
+    its workspace, root included, as ``(directory, pubspec)`` pairs; or
+    :data:`_NOT_PROVEN`."""
+    if "workspace" in own:
+        if own.get("resolution") is not None:
+            return _NOT_PROVEN  # a nested workspace
+        workspace_root, pubspec = home.resolve(), own
+    elif own.get("resolution") == "workspace":
+        workspace_root = None
+        directory = home.resolve().parent
+        while directory.is_relative_to(root):
+            if (directory / "pubspec.yaml").exists():
+                workspace_root = directory
+                break
+            if directory == root:
+                break
+            directory = directory.parent
+        if workspace_root is None:
+            return _NOT_PROVEN
+        pubspec = _pubspec(workspace_root, root)
+        if pubspec is None or pubspec.get("resolution") is not None or _has_overrides_file(workspace_root):
+            return _NOT_PROVEN
+    elif own.get("resolution") is not None:
+        return _NOT_PROVEN
+    else:
+        return None
+    entries = pubspec.get("workspace")
+    if not isinstance(entries, list):
+        return _NOT_PROVEN
+    members = [(workspace_root, pubspec)]
+    for entry in entries:
+        if not isinstance(entry, str) or _GLOB.search(entry):
+            return _NOT_PROVEN
+        directory = (workspace_root / entry).resolve()
+        member = _pubspec(directory, root) if directory.is_relative_to(root) else None
+        if (
+            member is None
+            or "workspace" in member
+            or member.get("resolution") != "workspace"
+            or _has_overrides_file(directory)
+        ):
+            return _NOT_PROVEN  # pub refuses a member without `resolution: workspace`
+        members.append((directory, member))
+    if home.resolve() not in {directory for directory, _ in members}:
+        return _NOT_PROVEN
+    return members
+
+
+def _has_overrides_file(directory: Path) -> bool:
+    overrides = directory / "pubspec_overrides.yaml"
+    return overrides.exists() or overrides.is_symlink()
+
+
+def _pubspec(directory: Path, root: Path) -> dict | None:
+    text = _read_text(directory / "pubspec.yaml", root)
+    if text is None:
+        return None
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def package_root(importer: Path, root: Path) -> Path | None:
@@ -441,6 +734,73 @@ def _library_names(
     )
 
 
+def may_export(path: Path, root: Path, name: str) -> bool | None:
+    """Whether the library at ``path`` may export the top-level ``name``:
+    ``False`` only when it provably does not, ``None`` when that cannot be
+    known.
+
+    Narrower than :func:`library_names`, and answerable more often: an
+    export whose ``show`` leaves ``name`` out (or whose ``hide`` names it)
+    cannot bring it, whatever library it names, even one outside the
+    checkout. Extension members are not names here; a type is asked about.
+    """
+    return _may_export(path, root, name, set(), 0)
+
+
+def _may_export(path: Path, root: Path, name: str, seen: set[Path], depth: int) -> bool | None:
+    if depth > _MAX_DEPTH:
+        return None
+    if path in seen:
+        return False  # an export cycle: its names arrive further up
+    seen = seen | {path}
+    program = read(path)
+    if program is None or any(c.type == "part_of_directive" for c in program.named_children):
+        return None
+    declared = declared_names(program)
+    if declared is None:
+        return None
+    if name in declared.names:
+        return True
+    unknown = False
+    for child in program.named_children:
+        if child.type == "part_directive":
+            part = _part_names(child, path, root)
+            if part is None:
+                return None
+            if name in part.names:
+                return True
+            continue
+        if child.type != "import_or_export":
+            continue
+        export = next((c for c in child.named_children if c.type == "library_export"), None)
+        if export is None:
+            continue
+        excluded = False
+        for combinator in (c for c in export.named_children if c.type == "combinator"):
+            listed = {
+                c.text.decode("utf-8", "replace") for c in combinator.named_children if c.type == "identifier"
+            }
+            keyword = combinator.children[0].type if combinator.children else ""
+            if keyword == "show":
+                excluded = excluded or name not in listed
+            elif keyword == "hide":
+                excluded = excluded or name in listed
+            else:
+                return None
+        if excluded:
+            continue
+        uris = _export_uris(export)
+        if uris is None:
+            return None
+        for uri in uris:
+            target = locate(uri, path, root)
+            answer = None if target is None else _may_export(target, root, name, seen, depth + 1)
+            if answer:
+                return True
+            unknown = unknown or answer is None
+    return None if unknown else False
+
+
 def read(path: Path) -> Node | None:
     try:
         source = path.read_bytes()
@@ -471,14 +831,20 @@ def _part_names(directive: Node, library: Path, root: Path) -> Namespace | None:
 def _exported_names(
     export: Node, library: Path, root: Path, seen: set[Path], depth: int
 ) -> Namespace | None:
-    uri = uri_of(export)
-    target = None if uri is None else locate(uri, library, root)
-    if target is None:
+    uris = _export_uris(export)
+    if uris is None:
         return None
-    namespace = _library_names(target, root, seen, depth + 1)
-    if namespace is None:
-        return None
-    names = namespace.names
+    names: frozenset[str] = frozenset()
+    members: frozenset[str] = frozenset()
+    for uri in uris:
+        target = locate(uri, library, root)
+        if target is None:
+            return None
+        namespace = _library_names(target, root, seen, depth + 1)
+        if namespace is None:
+            return None
+        names |= namespace.names
+        members |= namespace.members
     for combinator in (c for c in export.named_children if c.type == "combinator"):
         listed = {
             c.text.decode("utf-8", "replace")
@@ -492,7 +858,40 @@ def _exported_names(
             names = names - listed
         else:
             return None
-    return Namespace(names, namespace.members)
+    return Namespace(names, members)
+
+
+def _export_uris(export: Node) -> list[str] | None:
+    """Every URI an export may name: its one plain URI, or for a conditional
+    export (``export 'stub.dart' if (dart.library.io) 'io.dart';``) the
+    default and each alternative. Which one a build picks depends on the
+    platform, so the export is taken to bring the UNION of their names: a
+    superset of every platform's, which is the safe side (see the module
+    docstring)."""
+    plain = uri_of(export)
+    if plain is not None:
+        return [plain]
+    configurable = next((c for c in export.children if c.type == "configurable_uri"), None)
+    if configurable is None:
+        return None
+    nodes = []
+    for child in configurable.named_children:
+        if child.type == "uri" and not nodes:
+            nodes.append(child)
+        elif child.type == "configuration_uri" and nodes:
+            uris = [c for c in child.named_children if c.type == "uri"]
+            if len(uris) != 1:
+                return None
+            nodes.append(uris[0])
+        else:
+            return None
+    found = []
+    for node in nodes:
+        match = _QUOTED.match(node.text.decode("utf-8", "replace"))
+        if match is None:
+            return None
+        found.append(match.group(2))
+    return found if len(found) > 1 else None
 
 
 #: What an extension body holds besides its members' bodies.

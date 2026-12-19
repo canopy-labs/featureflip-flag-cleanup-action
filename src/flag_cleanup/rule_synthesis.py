@@ -914,11 +914,18 @@ def cross_file_key_rules(
             "`# xconst: bare` block"
         )
 
-    distinct: list[tuple[str | None, str, str]] = []
+    distinct: list[tuple[str | None, str, str, str]] = []
     for ref in references:
-        key = (ref.owner, ref.member, getattr(ref, "accessor", ""))
+        key = (ref.owner, ref.member, getattr(ref, "accessor", ""), getattr(ref, "provider", ""))
         if key not in distinct:
             distinct.append(key)
+    # A provider read (`ref.watch(provider(Owner.X))`) is the outer call: a
+    # first-argument clone for the provider's name would fold the inner call,
+    # a provider object, into `ref.watch(true)`.
+    providers = {key[3] for key in distinct if key[3]}
+    riverpod = [b for b in blocks if "# xconst: riverpod" in b]
+    if providers and not riverpod:
+        raise SynthesisError("a riverpod provider read needs a `# xconst: riverpod` block")
 
     enum_blocks: dict[str, list[str]] = {}
     for block in blocks:
@@ -940,8 +947,24 @@ def cross_file_key_rules(
     # A positioned accessor is not a first-argument one: the loops below see plain names only.
     accessors = tuple(a for a in accessors if a not in {_spelled(n, i) for n, i in positioned.items()})
 
+    accessors = tuple(a for a in accessors if plain_name(a) not in providers)
+
     clones: list[str] = []
-    for index, (owner, member, accessor) in enumerate(distinct):
+    for index, (owner, member, accessor, provider) in enumerate(distinct):
+        if provider:
+            for block in riverpod:
+                block = block.replace("__XCONST_PROVIDER__", _query_text(provider))
+                block = block.replace("__XCONST_OWNER__", _query_text(owner or ""))
+                block = block.replace("__XCONST_MEMBER__", _query_text(member))
+                clone = re.sub(
+                    r'^name = "(.*)"$',
+                    lambda m: f'name = "{m.group(1)}__{index}"',
+                    block,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
+                clones.append(_RULE_HEADER + "\n" + clone.removeprefix(_RULE_HEADER).strip() + "\n")
+            continue
         # `ns.Flags.X`: an entry read through a namespace of its file.
         nested = (
             enum_blocks.get("enum-nested")

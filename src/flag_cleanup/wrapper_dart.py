@@ -265,6 +265,27 @@ def _has_parts(root: Node) -> bool:
     return any(c.type in ("part_directive", "part_of_directive") for c in root.named_children)
 
 
+def _silent_parts(wrapper: wi.Wrapper, program: Node, root: Path) -> bool:
+    """Whether a private wrapper's library file is the only file that can
+    call it: the name starts with ``_`` (only the library and its parts see
+    it), ``program`` is the library rather than a part, and each of its parts
+    resolves inside the checkout, parses, and never spells the name."""
+    if not wrapper.name.startswith("_") or any(c.type == "part_of_directive" for c in program.named_children):
+        return False
+    library = Path(wrapper.path).resolve()
+    word = _word(wrapper.name)
+    for directive in program.named_children:
+        if directive.type != "part_directive":
+            continue
+        node = next((c for c in directive.named_children if c.type == "uri"), None)
+        uri = None if node is None else dart_namespace.uri_text(node)
+        part = None if uri is None else dart_namespace.locate(uri, library, root)
+        text = None if part is None else _read(str(part))
+        if text is None or parse(text).has_error or word.search(text):
+            return False
+    return True
+
+
 def discover(path: str, source: str, is_read: Callable[[Node], bool]) -> list[wi.Wrapper]:
     root = parse(source)
     found: list[wi.Wrapper] = []
@@ -416,6 +437,10 @@ class Index:
     owner_closed: bool = False
     #: The wrapper's library has parts, or is one.
     parts: bool = False
+    #: The wrapper is library-private, declared in the library file itself,
+    #: and every part of that library parses and never spells its name: then
+    #: every call is in the library file, and the parts change nothing.
+    silent_parts: bool = False
     #: A file mentioning a name could not be read, or holds it inside a
     #: region it could not parse: nothing about uniqueness can be trusted.
     unreadable: bool = False
@@ -462,6 +487,7 @@ class Index:
             index.unreadable = True
             return index
         index.parts = _has_parts(home[1])
+        index.silent_parts = index.parts and _silent_parts(wrapper, home[1], index.root)
         if top_level(wrapper):
             return index
         for definition in home[1].named_children:
@@ -540,7 +566,7 @@ def qualify(wrapper: wi.Wrapper, index: Index) -> tuple[wi.Wrapper | None, str |
     Then the name, and a member's class name, must each be declared once."""
     if index.unreadable:
         return None, wi.NAME_NOT_UNIQUE
-    if index.parts:
+    if index.parts and not index.silent_parts:
         return None, wi.IMPORT_UNRESOLVED
     if "override" in wrapper.annotations:
         return None, wi.OVERRIDABLE
@@ -1008,9 +1034,10 @@ def _judge(path: str, node: Node, root: Node, data: bytes, wrapper: wi.Wrapper, 
         return _occurrence(path, node, shown, wi.RECEIVER_UNPROVEN)
     if container is not None and container.type == "expression_statement" and _discard_moves_code(container):
         return _occurrence(path, node, shown, wi.RECEIVER_UNPROVEN)
-    if _has_parts(root):
+    if _has_parts(root) and not (index.silent_parts and Path(path).resolve() == Path(wrapper.path).resolve()):
         # A part shares its library's imports, and the stranded-import
-        # cleanup does not touch a library with parts.
+        # cleanup does not touch a library with parts. A private wrapper's
+        # call in its own library file needs no import.
         return _occurrence(path, node, shown, wi.IMPORT_UNRESOLVED)
     reason = _receiver_reason(path, node, head, member_selector, root, data, wrapper, index)
     if reason is None and _argument_does_work(arguments):

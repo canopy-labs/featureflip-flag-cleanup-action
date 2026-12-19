@@ -1296,11 +1296,11 @@ def _redirects(patterns: list[tuple[str | None, bool]], package: str) -> bool:
             if package == lowered or package.startswith(lowered.rstrip("/") + "/"):
                 return True
             continue
-        try:
-            if re.search(_js_pattern(text), package, re.IGNORECASE):
-                return True
-        except re.error:
-            return True
+        from flag_cleanup import resolver_configs
+
+        compiled = resolver_configs.js_regex_runnable(_js_pattern(text), package, re.IGNORECASE)
+        if compiled is None or compiled.search(package):
+            return True  # one this may not run cheaply may match
     return False
 
 

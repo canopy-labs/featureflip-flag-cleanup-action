@@ -47,9 +47,13 @@ store used to raise ``AttributeError`` and now sees the literal.
 from __future__ import annotations
 
 import ast
+import bisect
+import io
 import os
 import re
 import subprocess
+import sys
+import tokenize
 from pathlib import Path
 
 from flag_cleanup import python_fold, python_view, source_index
@@ -313,7 +317,7 @@ def _unseen_elsewhere(name: str, klass_name: str, after: str, path: str, repo_di
 
     The checkout is streamed, one file in memory at a time, and only the verdict is kept per
     (checkout, file, name, class) for the transform."""
-    if _DYNAMIC.search(after):
+    if _reaches_by_name(after, python=True, name=name):
         return False
     key = (source_index.checkout_root(repo_dir), str(Path(path).resolve()), name, klass_name)
     scans = _state()["scan"]
@@ -336,7 +340,7 @@ def _scan(root: Path, here: Path, name: str, klass_name: str) -> bool:
         if b"\0" in data[:8192]:
             continue
         text = data.decode("utf-8", errors="replace")
-        if name in text or (word.search(text) and _DYNAMIC.search(text)):
+        if name in text or (word.search(text) and _reaches_by_name(text, python=entry.suffix in (".py", ".pyi"), name=name)):
             return False
     return True
 
@@ -348,6 +352,114 @@ _DYNAMIC = re.compile(
     r"(?<![A-Za-z0-9_])(?:getattr|setattr|delattr|hasattr|attrgetter|getmembers|__getstate__|__delattr__|"
     r"__setattr__|__getattribute__|__dict__|(?:vars|dir)(?![A-Za-z0-9_]))"
 )
+
+
+_NAMED_ACCESS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+#: Names that run, build or look up code by a string: any use in a file this judges refuses.
+_CODE_BY_STRING_NAMES = frozenset({"eval", "exec", "compile", "__import__"})
+_CODE_BY_STRING_MEMBERS = frozenset({"methodcaller", "attrgetter", "import_module"})
+#: A literal attribute name that hands back the machinery itself.
+_MACHINERY = frozenset(
+    {
+        "getattr", "setattr", "delattr", "hasattr", "attrgetter", "methodcaller", "vars", "dir", "eval", "exec",
+        "compile", "builtins", "operator", "importlib", "import_module", "getmembers", "getattr_static",
+    }
+)
+#: Text in a string that spells a dynamic access, whatever runs the string later.
+_ACCESS_IN_STRING = ("__getattribute__", "getattr(", "__dict__", "__setattr__", "__delattr__", "attrgetter", "methodcaller")
+
+
+def _plain_literal(node: ast.AST, name: str) -> bool:
+    """One str literal naming an attribute that is neither the folded one, a dunder nor the machinery."""
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return False
+    value = node.value
+    if not value or name in value or value == name:
+        return False
+    return not any(
+        (part.startswith("__") and part.endswith("__")) or part in _MACHINERY for part in value.split(".")
+    )
+
+
+def _reaches_by_name(text: str, *, python: bool, name: str = "") -> bool:
+    """Whether ``text`` holds a dynamic attribute access this cannot rule out.
+
+    A Python file is refused for: any use of ``eval``, ``exec``, ``compile``, ``__import__``,
+    ``methodcaller``, ``attrgetter`` or ``import_module``; a string spelling ``__getattribute__``,
+    ``getattr(``, ``__dict__`` and the like; a star import from a module that is not the standard
+    library's (it could bind its own ``getattr``). Every token of :data:`_DYNAMIC` must then be the
+    callee of the builtin ``getattr``/``hasattr``/``setattr``/``delattr`` handed a second argument that
+    is one plain string literal (:func:`_plain_literal`: not a dunder, not the machinery such as
+    ``__dict__`` or ``getattr``, not the folded name), or pytest's ``monkeypatch.setattr`` with such a
+    literal. Any other spelling (a rebinding of the name, ``inspect.getattr_static``, ``vars``, a name
+    built at run time) keeps the refusal, as does a file that does not parse and any file that is not
+    Python and holds a token."""
+    matches = list(_DYNAMIC.finditer(text))
+    if not python:
+        return bool(matches)
+    try:
+        tree = python_view.parse(text)
+    except (SyntaxError, ValueError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and (node.id in _CODE_BY_STRING_NAMES or node.id in _CODE_BY_STRING_MEMBERS):
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _CODE_BY_STRING_MEMBERS:
+            return True
+        if isinstance(node, ast.alias) and (node.name.split(".")[-1] in _CODE_BY_STRING_MEMBERS | _CODE_BY_STRING_NAMES):
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and any(w in node.value for w in _ACCESS_IN_STRING):
+            return True
+        if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            module = (node.module or "").split(".")[0]
+            if node.level or module not in sys.stdlib_module_names:
+                return True
+    if not matches:
+        return False
+    starts = _line_starts(text.encode("utf-8"))
+    # Only a NAME token is code: the word in a comment or a string is no access.
+    try:
+        names = {
+            token.start
+            for token in tokenize.generate_tokens(io.StringIO(text).readline)
+            if token.type == tokenize.NAME and _DYNAMIC.match(token.string)
+        }
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return True
+    accepted: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _NAMED_ACCESS
+            and len(node.args) >= 2
+            and not any(isinstance(a, ast.Starred) for a in node.args)
+            and not any(k.arg is None for k in node.keywords)
+            and _plain_literal(node.args[1], name)
+        ):
+            accepted.add((node.func.lineno, node.func.col_offset))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setattr"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "monkeypatch"
+            and not any(isinstance(a, ast.Starred) for a in node.args)
+            and len(node.args) in (2, 3)
+            and _plain_literal(node.args[0 if len(node.args) == 2 else 1], name)
+            and all(k.arg == "raising" for k in node.keywords)
+        ):
+            # pytest's `monkeypatch.setattr(target, "name", value)` or
+            # `monkeypatch.setattr("pkg.mod.name", value)`: the name is a literal.
+            accepted.add((node.func.end_lineno, node.func.end_col_offset - len("setattr")))
+    for match in matches:
+        if (text.count("\n", 0, match.start()) + 1, match.start() - (text.rfind("\n", 0, match.start()) + 1)) not in names:
+            continue
+        offset = len(text[: match.start()].encode("utf-8"))
+        line = bisect.bisect_right(starts, offset)
+        if match.group(0) not in _NAMED_ACCESS or (line, offset - starts[line - 1]) not in accepted:
+            return True
+    return False
 
 
 # Re-exported so the caller needs one import for the pass and the marker it shares.

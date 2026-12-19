@@ -56,10 +56,12 @@ from flag_cleanup import (
     orchestrate,
     pr_content,
     source_index,
+    ts_isolation,
     ts_key_mocks,
     ts_key_names,
     ts_workspace,
     trusted_loggers,
+    trusted_sources,
     call_site_comments,
     comment_sentences,
     stale_comments,
@@ -70,12 +72,13 @@ from flag_cleanup.github_ops import GitHubApi, GitHubEnv, flag_key_from_branch
 from flag_cleanup.pr_event import PullRequestComment, commented_pull_request
 from flag_cleanup.run_context import github_env_from
 from flag_cleanup.residue import Residue
+from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
-from flag_cleanup.mock_stubs import INERT_OVERRIDE, PINNED_STUB
+from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, PINNED_STUB
 from flag_cleanup.ts_tests import (
     IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
     VACUOUS_ASSERTION,
@@ -625,9 +628,9 @@ def _regenerate(
             config.code_keys()
         ), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), trusted_loggers.declaring(config.trusted_loggers), ts_key_mocks.isolating(
+        ), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
             config.isolated_test_mocks
-        ), orchestrate.piranha_transform(
+        ), ts_isolation.declaring(config.isolated_test_files), orchestrate.piranha_transform(
             candidate, config, ledger, known_flag_keys
         ) as (
             diff,
@@ -934,7 +937,12 @@ def _dry_run_caveats(
     scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE, STALE_PREMISE, STALE_HELPER))
     identical_tests = sum(1 for _, kind, _ in bindings if kind == IDENTICAL_TEST)
     removed_defaults = sum(1 for _, kind, _ in bindings if kind == REMOVED_DEFAULT)
+    enum_entries = sum(1 for _, kind, _ in bindings if kind == REMOVED_ENUM_ENTRY)
+    enum_branches = sum(1 for _, kind, _ in bindings if kind == REMOVED_ENUM_BRANCH)
+    enum_data_paths = sum(1 for _, kind, _ in bindings if kind == ENUM_DATA_PATH)
     off_branch = sum(1 for _, kind, _ in bindings if kind == OFF_BRANCH_TEST)
+    key_mocks = sum(1 for _, kind, _ in bindings if kind == KEY_MODULE_MOCK)
+    accessor_mocks = sum(1 for _, kind, _ in bindings if kind == ACCESSOR_MODULE_MOCK)
     inert_overrides = sum(1 for _, kind, _ in bindings if kind == INERT_OVERRIDE)
     changed_ctor = sum(1 for _, kind, _ in bindings if kind == "changed constructor")
     unread_locals = sum(1 for _, kind, _ in bindings if kind == "unread local")
@@ -982,7 +990,12 @@ def _dry_run_caveats(
         - scaffolding
         - identical_tests
         - removed_defaults
+        - enum_entries
+        - enum_branches
+        - enum_data_paths
         - off_branch
+        - key_mocks
+        - accessor_mocks
         - inert_overrides
         - declared_loads
         - declared_calls
@@ -1051,6 +1064,25 @@ def _dry_run_caveats(
     if off_branch:
         notes.append(
             f"{off_branch} kept test(s) say they test the removed branch and may fail (reported)"
+        )
+    if key_mocks:
+        notes.append(
+            f"{key_mocks} test(s) replace the module this flag's key is declared in and may "
+            "behave differently after the removal (reported)"
+        )
+    if accessor_mocks:
+        notes.append(
+            f"{accessor_mocks} test(s) replace a module this flag's read goes through and may "
+            "behave differently after the removal (reported)"
+        )
+    if enum_entries:
+        notes.append(f"{enum_entries} unread enum entr{'y' if enum_entries == 1 else 'ies'} would be deleted")
+    if enum_branches:
+        notes.append(f"{enum_branches} branch(es) for a deleted enum entry would be deleted")
+    if enum_data_paths:
+        notes.append(
+            "stored or incoming data (JSON, request parameters, database rows) that names a deleted "
+            "enum entry would no longer decode; check it"
         )
     if cleaned:
         notes.append(f"{cleaned} stranded import(s)/local(s) would be cleaned up")
@@ -1237,6 +1269,11 @@ def _dry_run_caveats(
         notes.append(
             f"{len(residue.generated_comment_only)} generated file(s) would still name this flag in "
             "comments, to be fixed in their source and regenerated"
+        )
+    if residue.generated_spelled:
+        notes.append(
+            f"{len(residue.generated_spelled)} generated file(s) would still spell this flag, "
+            "to be regenerated from their source"
         )
     if residue.refusals:
         notes.append(

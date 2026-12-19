@@ -228,6 +228,12 @@ class Config:
     #: rooted at one (``logger.L().Warn(…)``) counts as a logging call for the key
     #: proof. Their word, not a proof; see :mod:`flag_cleanup.trusted_loggers`.
     trusted_loggers: tuple[str, ...] = ()
+    #: TypeScript and JavaScript: getters the customer declares read text from
+    #: outside the program, as ``<receiver>.<method>`` (``store.get``). A
+    #: ``flag-maps`` write keyed by the result of one counts as an override a
+    #: person sets by hand. Their word, not a proof; see
+    #: :mod:`flag_cleanup.trusted_sources`.
+    trusted_sources: tuple[str, ...] = ()
     #: Most pull requests one run may propose; ``0`` means no limit. A bound on
     #: blast radius rather than on correctness — see :data:`DEFAULT_MAX_PRS`.
     max_prs: int = DEFAULT_MAX_PRS
@@ -252,6 +258,11 @@ class Config:
     #: loads (or a setup file's) may reach a read. See
     #: :func:`flag_cleanup.ts_key_mocks.isolating`.
     isolated_test_mocks: bool = False
+    #: ``isolated-test-files``: TypeScript and JavaScript. Globs, relative to the
+    #: repository root, of the test files the customer declares run in a module
+    #: registry of their own, whatever the runner's configuration and scripts
+    #: say. See :func:`flag_cleanup.ts_isolation.declaring`.
+    isolated_test_files: tuple[str, ...] = ()
 
     def code_key(self, flag_key: str) -> str:
         """``flag_key`` as the code spells it: its alias, or itself."""
@@ -436,6 +447,7 @@ class Config:
                 _get(env, "FEATUREFLIP_TRUSTED_ACCESSORS", ""), accessors
             ),
             trusted_loggers=_parse_trusted_loggers(_get(env, "FEATUREFLIP_TRUSTED_LOGGERS", "")),
+            trusted_sources=_parse_trusted_sources(_get(env, "FEATUREFLIP_TRUSTED_SOURCES", "")),
             gates=gates,
             ignore=frozenset(_split_csv(_get(env, "FEATUREFLIP_IGNORE", ""), default=())),
             flags=frozenset(_split_csv(_get(env, "FEATUREFLIP_FLAGS", ""), default=())),
@@ -458,6 +470,7 @@ class Config:
             isolated_test_mocks=_parse_bool(
                 "FEATUREFLIP_ISOLATED_TEST_MOCKS", _get(env, "FEATUREFLIP_ISOLATED_TEST_MOCKS", "false")
             ),
+            isolated_test_files=_parse_isolated_test_files(_get(env, "FEATUREFLIP_ISOLATED_TEST_FILES", "")),
         )
 
 
@@ -749,6 +762,36 @@ def _parse_trusted_accessors(value: str, accessors: tuple[str, ...]) -> tuple[st
             "FEATUREFLIP_TRUSTED_ACCESSORS value(s) "
             f"{', '.join(repr(name) for name in unknown)} end in a name that is not "
             "among FEATUREFLIP_ACCESSORS; a trusted accessor must also be an accessor"
+        )
+    return tuple(dict.fromkeys(names))
+
+
+def _parse_isolated_test_files(value: str) -> tuple[str, ...]:
+    """Split and validate ``FEATUREFLIP_ISOLATED_TEST_FILES``: path globs relative to the
+    repository root, one per line or comma-separated. A glob that cannot be read would declare
+    nothing, silently, so it fails the run."""
+    from flag_cleanup import ts_isolation
+
+    entries = ts_isolation.split_patterns(value)
+    problems = [f"{entry!r} {why}" for entry in entries if (why := ts_isolation.pattern_problem(entry))]
+    if problems:
+        raise ConfigError("unsupported FEATUREFLIP_ISOLATED_TEST_FILES value(s): " + "; ".join(problems))
+    return tuple(dict.fromkeys(entries))
+
+
+def _parse_trusted_sources(value: str) -> tuple[str, ...]:
+    """Split and validate ``FEATUREFLIP_TRUSTED_SOURCES``: ``<receiver>.<method>``
+    entries (``store.get``). A bare name has no receiver to match, so it would trust
+    nothing, silently."""
+    from flag_cleanup import trusted_sources
+
+    names = _split_csv(value, default=())
+    invalid = [name for name in names if not trusted_sources.PATTERN.match(name)]
+    if invalid:
+        raise ConfigError(
+            "unsupported FEATUREFLIP_TRUSTED_SOURCES value(s): "
+            f"{', '.join(repr(name) for name in invalid)}; each must be a receiver and a "
+            "method joined by a dot (`store.get`)"
         )
     return tuple(dict.fromkeys(names))
 

@@ -19,6 +19,7 @@ JavaScript file's declaration file and an explicit ``baseUrl``.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,9 +80,16 @@ def bindings(root: Node, name: str) -> list[Node]:
     :func:`ts_syntax.binding_nodes`; import aliases and the three import forms
     it does not see are added. In ``import { a as b }`` only ``b`` is bound,
     and ``export { x }`` binds nothing."""
-    found: list[Node] = []
+    return bindings_of(root, (name,))[name]
+
+
+def bindings_of(root: Node, names: Iterable[str]) -> dict[str, list[Node]]:
+    """:func:`bindings` of each of ``names``, from one pass over the file."""
+    wanted = set(names)
+    found: dict[str, list[Node]] = {n: [] for n in wanted}
     for node in ts_syntax.binding_nodes(root):
-        if text(node) != name:
+        name = text(node)
+        if name not in wanted:
             continue
         parent = node.parent
         if parent is not None and parent.type == "export_specifier":
@@ -93,18 +101,20 @@ def bindings(root: Node, name: str) -> list[Node]:
             and parent.child_by_field_name("name") == node
         ):
             continue
-        found.append(node)
+        found[name].append(node)
     for node in cross_file_keys.walk(root):
         if node.type == "import_specifier":
             alias = node.child_by_field_name("alias")
-            if alias is not None and text(alias) == name:
-                found.append(alias)
+            if alias is not None and text(alias) in wanted:
+                found[text(alias)].append(alias)
         elif node.type in _IMPORT_HOLDERS:
-            found += [c for c in node.named_children if c.type == "identifier" and text(c) == name]
+            for c in node.named_children:
+                if c.type == "identifier" and text(c) in wanted:
+                    found[text(c)].append(c)
         elif node.type in ("assignment_expression", "augmented_assignment_expression"):
             target = _assigned_identifier(node.child_by_field_name("left"))
-            if target is not None and text(target) == name and target not in found:
-                found.append(target)
+            if target is not None and text(target) in wanted and target not in found[text(target)]:
+                found[text(target)].append(target)
     return found
 
 
@@ -628,6 +638,21 @@ class Files:
         made = File(key, source, root, _imports_of(root, key, self.repo_dir))
         self._cache[key] = made
         return made
+
+    def tree(self, path: str, source: str) -> Node:
+        """The parse tree of ``source`` at ``path``, without the imports a
+        :class:`File` resolves (each a lookup on disk): for a reader that
+        needs the syntax alone."""
+        key = _resolved(path)
+        cached = self._cache.get(key)
+        if cached is not None and cached.source == source:
+            return cached.root
+        root = self._trees.get((key, source)) if self._trees is not None else None
+        if root is None:
+            root = parse(source, key)
+            if self._trees is not None:
+                self._trees[(key, source)] = root
+        return root
 
     def class_named(self, name: str, file: File) -> TypeRef | None:
         """The class ``name`` means in ``file``: one declared at its top, or a

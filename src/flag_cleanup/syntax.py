@@ -2298,6 +2298,28 @@ def _swift_bindings_of(source: str, name: str) -> int:
     )
 
 
+def _go_literal_ifs_with_initializer(source: str) -> int:
+    """How many Go ``if`` statements carry an initializer and test a bare
+    boolean literal: ``if v := prime(); true {…}``.
+
+    The engine folds a literal ``if`` away, except when it has an initializer:
+    that runs whatever the condition is and may bind names the branches use,
+    so the engine leaves the statement standing rather than drop it. What is
+    left builds and is correct, but the flag is only half removed: the dead
+    branch stays, with everything it references.
+    """
+    count = 0
+    for node in _walk(_parse(source, "go")):
+        if node.type != "if_statement" or node.child_by_field_name("initializer") is None:
+            continue
+        condition = node.child_by_field_name("condition")
+        while condition is not None and condition.type == "parenthesized_expression" and condition.named_child_count == 1:
+            condition = condition.named_children[0]
+        if condition is not None and condition.type in ("true", "false"):
+            count += 1
+    return count
+
+
 def _go_literal_decided_conditions(source: str) -> int:
     """How many Go ``if`` and ``for`` conditions a literal OPERAND decides:
     ``x && false``, ``x || true``, through parentheses and nested chains of
@@ -2309,7 +2331,8 @@ def _go_literal_decided_conditions(source: str) -> int:
     the literal makes dead (the body under ``&& false``, the ``else`` under
     ``|| true``) stays with everything it references, and nothing downstream
     says so, because it builds and ``go vet`` is clean. A bare literal is not
-    counted here; ``literal_residues`` counts it.
+    counted here: beside an initializer, ``_go_literal_ifs_with_initializer``
+    counts it.
     """
     count = 0
     for node in _walk(_parse(source, "go")):
@@ -4447,6 +4470,12 @@ def refusal_reason(
                 "cannot parse, so the binding could not be analysed"
             )
         return reason
+    if language == "go" and _go_literal_ifs_with_initializer(after) > _go_literal_ifs_with_initializer(before):
+        return (
+            "the removal stopped part-way: an if with an initializer (`if v := prime(); true`) "
+            "was left testing the flag's value, because the initializer runs either way and "
+            "may bind names the branches use, so the if could not be removed without moving it"
+        )
     if language == "go" and _go_literal_decided_conditions(after) > _go_literal_decided_conditions(before):
         # The TS family refuses the same shape in `constant_condition_ifs`.
         return (

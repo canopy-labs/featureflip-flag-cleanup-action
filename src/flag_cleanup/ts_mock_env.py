@@ -1352,10 +1352,13 @@ def _transform(env: Env, path: Path, value: object, base: Path) -> None:
         if transformer not in _TRANSFORMERS:
             env.unknown(f"{shown}: the transformer {transformer} is not one this reads")
             continue
-        try:
-            matches_data = any(re.search(pattern, sample, re.ASCII) for sample in _DATA_SAMPLES) if js_regex_ok(pattern) else None
-        except re.error:
-            matches_data = None
+        from flag_cleanup import resolver_configs
+
+        compiled = [resolver_configs.js_regex_runnable(pattern, sample) for sample in _DATA_SAMPLES] if js_regex_ok(pattern) else [None]
+        if any(c is None for c in compiled):
+            matches_data = None  # one this may not run cheaply
+        else:
+            matches_data = any(c.search(sample) for c, sample in zip(compiled, _DATA_SAMPLES))
         if matches_data is None:
             env.unknown(f"{shown}: a transform pattern this cannot evaluate")
             continue

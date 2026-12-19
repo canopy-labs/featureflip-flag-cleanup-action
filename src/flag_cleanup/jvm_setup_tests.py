@@ -4,14 +4,15 @@
 answers the read with the value the flag no longer has, so every test of the
 class that does not stub the read itself runs the branch this run deletes.
 
-Only a class with exactly ONE test (not parameterised, not repeated) is decided:
-the setup stub becomes that test's own stub, so the test goes with it, and the
-file goes when that empties it. No judgement is made of whether the test reaches
-the read: deleting a test is always build-safe, and any reasoning about reach
-(names, calls, delegates, operators, constants spelled in another file) can be
-fooled. The cost is that a single test which never reaches the read is deleted
-too. With more tests the same rule would delete most of a class that a person
-would edit, which is a policy call this pass does not make: they refuse.
+A class with exactly ONE test (not parameterised, not repeated) is decided
+without judging reach: the setup stub becomes that test's own stub, so the test
+goes with it, and the file goes when that empties it.
+
+A Java class with SEVERAL tests deletes only the ones that can reach the read,
+by the closed proof in :mod:`flag_cleanup.jvm_reach` (which follows a few call
+shapes and declines on anything else); the others keep running without the stub.
+Kotlin classes with several tests still refuse: that deletion is a policy this
+pass does not make without the proof.
 
 Anything else refuses instead, leaving the stub for the refusal that was always
 there: a test or helper that stubs any mock itself (its order and receiver are
@@ -32,7 +33,7 @@ from tree_sitter import Node
 _CLASS_NODES = frozenset(
     {
         "class_declaration", "interface_declaration", "enum_declaration", "record_declaration",
-        "object_declaration", "companion_object",
+        "object_declaration", "companion_object", "annotation_type_declaration",
     }
 )
 _FUNCTION_NODES = frozenset({"method_declaration", "function_declaration"})
@@ -88,6 +89,7 @@ def plan(
     named_elsewhere: Callable[[str, tuple[int, int]], bool],
     stub: str,
     verification: str,
+    reach: Callable[[Node, Node, list[Node]], tuple[Node, ...] | None] | None = None,
 ) -> dict[int, Plan]:
     """statement id -> the :class:`Plan` of its class, for each stub of the
     removed value in a top-level test class's setup method that this can decide
@@ -121,6 +123,15 @@ def plan(
         owner = candidates.get(statement.id)
         if owner is None:
             continue
+        if reach is not None:
+            # Judged per stub: which tests reach the read depends on the mock it stubs.
+            verdict = _judge(
+                owner, data, statements, kind_of, enclosing_test, test_name, markers, named_elsewhere, checkout, stub,
+                statement, reach,
+            )
+            if verdict is not None:
+                plans[statement.id] = verdict
+            continue
         if owner.id not in verdicts:
             verdicts[owner.id] = _judge(
                 owner, data, statements, kind_of, enclosing_test, test_name, markers, named_elsewhere, checkout, stub
@@ -142,6 +153,8 @@ def _judge(
     named_elsewhere,
     checkout: tuple[str, str],
     stub: str,
+    statement: Node | None = None,
+    reach: Callable[[Node, Node, list[Node]], tuple[Node, ...] | None] | None = None,
 ) -> Plan | None:
     text = data[owner.start_byte:owner.end_byte].decode("utf-8", "replace")
     name = _name(owner, data)
@@ -180,7 +193,23 @@ def _judge(
             return None  # a kind of test this does not recognise
     # One test only: with several, "may reach" deletes most of a class that a
     # person would edit, which is a policy call this pass does not make.
-    if len(tests) != 1 or any(re.search(r"Parameterized|Repeated|Factory|Template", m) for m in markers(tests[0][0])):
+    if any(re.search(r"Parameterized|Repeated|Factory|Template", m) for t, _ in tests for m in markers(t)):
+        return None
+    if len(tests) > 1:
+        # Several tests: only the ones that can reach the read go
+        # (:mod:`flag_cleanup.jvm_reach`); the rest keep running.
+        if reach is None or statement is None:
+            return None
+        inside = [s for s in statements if owner.start_byte <= s.start_byte < owner.end_byte]
+        for s in inside:
+            if enclosing_test(s) is None and kind_of(s)[0] != stub:
+                return None
+        reached = reach(owner, statement, [t for t, _ in tests])
+        if reached is None:
+            return None
+        titles = {t.id: title for t, title in tests}
+        return Plan(owner, tuple((t, titles[t.id]) for t in reached))
+    if len(tests) != 1:
         return None
     inside = [s for s in statements if owner.start_byte <= s.start_byte < owner.end_byte]
     # Every statement of the read in the class is a stub: a verification or

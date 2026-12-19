@@ -51,6 +51,7 @@ module refuses the flag even when the helper cannot touch the client.
 from __future__ import annotations
 
 import json
+import bisect
 import os
 import re
 from collections.abc import Callable
@@ -59,7 +60,10 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_keys, cross_file_ts, mock_stubs, rule_synthesis, ts_key_mocks, ts_mock_config, ts_scope, ts_syntax
+from flag_cleanup import (
+    cross_file_keys, cross_file_ts, mock_stubs, resolver_configs, rule_synthesis, source_bytes, ts_key_mocks, ts_mock_config,
+    ts_scope, ts_syntax,
+)
 from flag_cleanup import wrapper_ts as wt
 from flag_cleanup.ts_scope import text as _text
 
@@ -91,6 +95,7 @@ _RUNNER_MODULES = {
     "bun:test": frozenset({"mock", "jest", "vi"}),
 }
 _RUNNER_GLOBALS = frozenset({"vi", "jest", "vitest"})
+_RUNNER_WORDS = {g: re.compile(rb"(?<![\w$])" + g.encode() + rb"(?![\w$])") for g in _RUNNER_GLOBALS}
 #: Spelled calls that write members of the object handed to them.
 _WRITERS = wt._MEMBER_STUBS - {"vi.mocked", "jest.mocked"}
 
@@ -166,6 +171,8 @@ class _Checkout:
         self.texts: dict[str, str] = {}
         self.listing: list[str] = []
         self.loaders: dict[str, set[str]] = {}
+        #: :func:`_spec_index`'s answer.
+        self.spec_index: "_SpecIndex | None" = None
         self.loads: dict[str, tuple[str, tuple[str | None, ...]]] = {}
         self.reexports: dict[str, tuple[str, frozenset[str]]] = {}
         self.resolved: dict[tuple[str, str], str | None] = {}
@@ -696,6 +703,9 @@ class _Alias:
     #: The bytes of the config's text the entry was read from (``(start,
     #: end)``), for a JavaScript or TypeScript config; ``None`` for JSON.
     span: tuple[int, int] | None = None
+    #: A regular-expression key's flags (``/…/i``): ``i`` is applied, any
+    #: other makes the key one this cannot evaluate.
+    flags: str = ""
 
     def __post_init__(self) -> None:
         if not self.home:
@@ -920,8 +930,10 @@ def _aliases_in(config: Path) -> tuple[list[_Alias], bool] | None:
                     continue
                 if find.type == "regex":
                     pattern = find.child_by_field_name("pattern")
+                    flags = find.child_by_field_name("flags")
                     found.append(_Alias(config, _text(pattern) if pattern is not None else "", True,
-                                        _path_value(pairs.get("replacement")), span=_span(entry)))
+                                        _path_value(pairs.get("replacement")), span=_span(entry),
+                                        flags=_text(flags) if flags is not None else ""))
                 else:
                     spelled = ts_mock_config.plain_string(find)
                     found.append(_Alias(config, spelled or "", spelled is None,
@@ -963,12 +975,16 @@ def _mapped(alias: _Alias, spec: str) -> str | None | bool:
     alias does not match it, ``True`` when it matches and the target is code
     this cannot read."""
     if alias.regex:
-        try:
-            match = re.search(alias.key, spec) if alias.key else None
-        except re.error:
-            return True  # JavaScript-only syntax (`(?<name>…)`, `\p{…}`, `[^]`): may match, anywhere
         if not alias.key:
             return True if alias.value is None else None
+        if set(alias.flags) - {"i"}:
+            return True  # a flag this does not evaluate (`u`, `v`, `s`, `y`, ...): it may match
+        # The key is the checkout's: run only when Python reads it as
+        # JavaScript does and the search is provably cheap; else it may match.
+        compiled = resolver_configs.js_regex_runnable(alias.key, spec, re.IGNORECASE if "i" in alias.flags else 0)
+        if compiled is None:
+            return True
+        match = compiled.search(spec)
         if match is None:
             return None
         if alias.value is None:
@@ -1053,6 +1069,14 @@ _LOADER_RUNNERS = {
 _GLOBAL_ROOTS = frozenset({"globalThis", "window", "self", "global", "top", "parent", "frames"})
 #: Globals that load or run code, read as a global object's member.
 _GLOBAL_LOADERS = frozenset({"vi", "jest", "vitest", "System", "eval", "Function", "require", "__non_webpack_require__"})
+#: The node kinds :func:`_loader_doubt` reads, and the identifier names it
+#: can doubt (besides a file's runner objects): every other node it answers
+#: False for, so :func:`_known_loads` does not ask.
+_DOUBTED_MEMBERS = frozenset({"member_expression", "subscript_expression"})
+_DOUBTED_IDENTIFIERS = frozenset({
+    "identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern", "property_identifier",
+})
+_DOUBTED_NAMES = _RUNNER_LOADERS | _GLOBAL_ROOTS | frozenset({"System", "eval", "Function"})
 #: Where a runner object's name is no use of the object.
 _RUNNER_NAME_HOLDERS = frozenset(
     {"import_specifier", "namespace_import", "import_clause", "nested_type_identifier", "type_query"}
@@ -1083,9 +1107,19 @@ def _known_loads(
     runners = _runner_objects(root)
     system: list[bool] = []  # whether the file binds `System`, once asked
     scopes: dict[str, list[Node]] = {}  # the scopes declaring each global name, once asked
+    # The names :func:`_loader_doubt` can doubt an identifier by; any other
+    # one (and any node kind it does not read) it answers False for, untouched.
+    doubted_names = _DOUBTED_NAMES | runners
     for node in cross_file_keys.walk(root):
         kind = node.type
-        doubt = _loader_doubt(node, runners, root, system, found, scopes, path)
+        if kind in _DOUBTED_MEMBERS:
+            doubt = _loader_doubt(node, runners, root, system, found, scopes, path)
+        elif kind == "pair_pattern" or (kind == "shorthand_property_identifier_pattern" and _text(node) == "constructor"):
+            doubt = _constructor_taken(node, root, path)
+        elif kind in _DOUBTED_IDENTIFIERS:
+            doubt = _text(node) in doubted_names and _loader_doubt(node, runners, root, system, found, scopes, path)
+        else:
+            doubt = False
         if doubt:
             unknown = _doubted(doubts, node)
             continue
@@ -1111,11 +1145,11 @@ def _known_loads(
             function = node.child_by_field_name("function")
             if function is not None and function.type == "import":
                 arguments = mock_stubs.ts_arguments(node)
-                spec = _folded_spec(arguments[0], root, path) if arguments else None
-                if spec is None or spec in _LOADER_RUNNERS:
+                specs = _folded_specs(arguments[0], root, path) if arguments else None
+                if specs is None or any(spec in _LOADER_RUNNERS for spec in specs):
                     unknown = _doubted(doubts, node)  # `(await import("vitest")).vi`: a runner object no import names
                     continue
-                found.append(spec)
+                found.extend(specs)
         elif kind in (
             "identifier", "property_identifier", "shorthand_property_identifier",
             "shorthand_property_identifier_pattern",
@@ -1138,11 +1172,11 @@ def _known_loads(
                     continue  # `const require = createRequire(import.meta.url)`: each use is judged as `require`'s
                 if parent.type == "call_expression" and parent.child_by_field_name("function") == node:
                     arguments = mock_stubs.ts_arguments(parent)
-                    spec = _folded_spec(arguments[0], root, path) if arguments else None
-                    if spec is None or spec in _LOADER_RUNNERS:
+                    specs = _folded_specs(arguments[0], root, path) if arguments else None
+                    if specs is None or any(spec in _LOADER_RUNNERS for spec in specs):
                         unknown = _doubted(doubts, node)
                         continue
-                    found.append(spec)
+                    found.extend(specs)
                     continue
                 if parent.type == "import_require_clause":
                     string = next((c for c in parent.named_children if c.type == "string"), None)
@@ -1771,6 +1805,38 @@ def _folded_spec(node: Node | None, root: Node, path: str | None) -> str | None:
     return relative if relative.startswith("..") else "./" + relative
 
 
+def _folded_specs(node: Node | None, root: Node, path: str | None, depth: int = 0) -> list[str] | None:
+    """The specifiers a load's argument may name: :func:`_folded_spec`'s one,
+    or each branch of a conditional whose every branch is a string literal
+    (a substitution-free template included) or such a conditional itself
+    (``native ? "./a.ts" : web ? "./a.web.ts" : "./a"``). A conditional with
+    any other branch is ``None``: computed."""
+    stripped = _stripped(node)
+    if stripped is None or stripped.type != "ternary_expression":
+        spec = _folded_spec(node, root, path)
+        return None if spec is None else [spec]
+    if depth > 8:
+        return None
+    specs: list[str] = []
+    for field in ("consequence", "alternative"):
+        branch = _stripped(stripped.child_by_field_name(field))
+        if branch is None:
+            return None
+        if branch.type == "ternary_expression":
+            inner = _folded_specs(branch, root, path, depth + 1)
+        elif branch.type == "string" or (
+            branch.type == "template_string" and all(c.type == "string_fragment" for c in branch.named_children)
+        ):
+            spec = _folded_spec(branch, root, path)
+            inner = None if spec is None else [spec]
+        else:
+            inner = None
+        if inner is None:
+            return None
+        specs += inner
+    return specs
+
+
 def _path_call(method: str, arguments: list[Node], root: Node, path: str | None, depth: int) -> str | None:
     values = [_folded(a, root, path, depth + 1) for a in arguments]
     if not values or any(v is None for v in values):
@@ -1797,7 +1863,11 @@ def _runner_objects(root: Node) -> frozenset[str]:
     ``import`` binds from a runner module (``vi as v``, a namespace, a
     default)."""
     spelled = root.text or b""  # root-text-ok: a word search, no offsets
-    names = {g for g in _RUNNER_GLOBALS if g.encode() not in spelled or not ts_scope.bindings(root, g)}
+    # A binding of `vi` is an identifier token spelled `vi`, so the name as a
+    # whole word: `view` or `provider` binds none.
+    spelled_globals = [g for g in _RUNNER_GLOBALS if _RUNNER_WORDS[g].search(spelled)]
+    bound = ts_scope.bindings_of(root, spelled_globals) if spelled_globals else {}
+    names = {g for g in _RUNNER_GLOBALS if g not in bound or not bound[g]}
     for statement in root.named_children:
         if statement.type != "import_statement" or any(c.type == "type" for c in statement.children):
             continue
@@ -1848,11 +1918,13 @@ def _member_root(node: Node) -> Node | None:
     return current
 
 
-def _direct_call_arguments(member: Node) -> list[Node] | None:
+def _direct_call_arguments(member: Node, reparse: bool = False) -> list[Node] | None:
     """The arguments ``member`` is called with directly, under an ``await``
     or through the two parses of a generic call (``await v.importActual<T>("x")``
     is a call whose function is ``await v.importActual``, and
-    ``v.importActual<typeof import("x")>("x")`` two comparisons)."""
+    ``v.importActual<typeof import("x")>("x")`` two comparisons). With
+    ``reparse``, also the comparisons a member follows
+    (``v.importActual<…>("x").m``, :func:`_reparsed_generic_call`)."""
     callee = member
     if callee.parent is not None and callee.parent.type == "await_expression":
         callee = callee.parent
@@ -1868,10 +1940,74 @@ def _direct_call_arguments(member: Node) -> list[Node] | None:
     ):
         right = outer.child_by_field_name("right")
         inner = next((c for c in right.named_children if c.type != "comment"), None) if right is not None else None
+        if right is not None and right.type in ("member_expression", "call_expression") and reparse:
+            return _reparsed_generic_call(callee, right)
         if right is None or right.type != "parenthesized_expression" or inner is None:
             return None
         return [c for c in inner.named_children if c.type != "comment"] if inner.type == "sequence_expression" else [inner]
     return None
+
+
+def _reparsed_generic_call(callee: Node, right: Node) -> list[Node] | None:
+    """The arguments of a generic call the grammar split into two
+    comparisons with a member or call after it: as an object property's
+    value, ``{ g: jest.requireActual<typeof import("x")>("x").g }`` reads as
+    ``(… < typeof import("x")) > ("x").g`` in ``.ts`` and ``.tsx`` alike
+    (engine 0.75.0's grammars). The exact bytes from ``callee`` to the
+    parenthesized group that starts ``right`` are parsed again, alone, as
+    ``.ts``, where a statement of one call parses as one. Only a parse with no
+    error that is one call of ``callee``'s text with type arguments,
+    covering every byte, whose first argument is a string, a
+    substitution-free template or a conditional of those, counts; its
+    arguments (nodes of that parse) are returned. Anything else is None."""
+    group = right
+    while group.type in ("member_expression", "call_expression", "subscript_expression"):
+        nxt = group.child_by_field_name("object") if group.type != "call_expression" else group.child_by_field_name("function")
+        if nxt is None:
+            return None
+        group = nxt
+    if group.type != "parenthesized_expression":
+        return None
+    span = source_bytes.of(callee)[callee.start_byte : group.end_byte]
+    try:
+        reparsed = ts_syntax._parse(span.decode("utf-8"), "ts")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if reparsed.has_error:
+        return None
+    statements = [c for c in reparsed.named_children if c.type != "comment"]
+    if len(statements) != 1 or statements[0].type != "expression_statement":
+        return None
+    expressions = [c for c in statements[0].named_children if c.type != "comment"]
+    if len(expressions) != 1 or expressions[0].type != "call_expression":
+        return None
+    call = expressions[0]
+    function = call.child_by_field_name("function")
+    if (
+        call.start_byte != 0 or call.end_byte != len(span) or function is None
+        or _text(function) != _text(callee) or call.child_by_field_name("type_arguments") is None
+    ):
+        return None
+    arguments = mock_stubs.ts_arguments(call)
+    if not arguments or not _literal_specifiers(arguments[0]):
+        return None
+    return arguments
+
+
+def _literal_specifiers(node: Node | None, depth: int = 0) -> bool:
+    """Whether ``node`` is a string, a substitution-free template, or a
+    conditional every branch of which is one (no name, so nothing a
+    reparsed node would look up in another tree)."""
+    node = _stripped(node)
+    if node is None or depth > 8:
+        return False
+    if node.type == "string":
+        return True
+    if node.type == "template_string":
+        return all(c.type == "string_fragment" for c in node.named_children)
+    if node.type == "ternary_expression":
+        return all(_literal_specifiers(node.child_by_field_name(f), depth + 1) for f in ("consequence", "alternative"))
+    return False
 
 
 def _outermost(node: Node) -> Node:
@@ -2018,14 +2154,22 @@ def _global_copy(node: Node, root: Node, scopes: dict[str, list[Node]]) -> Node 
                 if name not in names:
                     names.add(name)
                     pending.append(name)
-        scopes["\0copies"] = [d for ds in found.values() for d in ds if _text(d.child_by_field_name("name") or d) in names]
+        copies: dict[str, list[Node]] = {}
+        for ds in found.values():
+            for d in ds:
+                held = _text(d.child_by_field_name("name") or d)
+                if held in names:
+                    copies.setdefault(held, []).append(d)
+        scopes["\0copies"] = copies  # by the name each declares, in file order within a name
     name = _text(node)
-    candidates = [d for d in scopes["\0copies"] if _text(d.child_by_field_name("name") or d) == name]
+    candidates = scopes["\0copies"].get(name, [])
     if not candidates:
         return None
     key = "\0bound:" + name
     if key not in scopes:
-        scopes[key] = ts_scope.bindings(root, name)
+        # Every copy's name at once: one pass over the file, not one a name.
+        for held, bound in ts_scope.bindings_of(root, scopes["\0copies"]).items():
+            scopes.setdefault("\0bound:" + held, bound)
     if any(d.child_by_field_name("name") == node for d in candidates):
         return None  # the declaration itself
     binding = _binding_in_scope(node, scopes[key])
@@ -2227,6 +2371,13 @@ def _handed_on(
             verdict = _taken_without_handing_on(outer, parent, root, scopes, path)
             if verdict is not None:
                 return verdict
+            if _handed_to_a_dispatcher(outer, parent, root):
+                return False
+        if parent.type == "required_parameter" and parent.child_by_field_name("value") == outer:
+            formal = parent.parent
+            function = formal.parent if formal is not None and formal.type == "formal_parameters" else None
+            if function is not None and _dispatches_only(function, parent.child_by_field_name("pattern")):
+                return False  # `function send(t: EventTarget = window) { t.dispatchEvent(e) }`
     if parent.type in ("member_expression", "subscript_expression") and parent.child_by_field_name("object") == outer:
         return False
     if parent.type == "unary_expression" and _text(parent).startswith(("typeof", "void")):
@@ -2258,13 +2409,100 @@ def _handed_on(
     return True
 
 
+#: Methods the global object may be the receiver of in a function it is
+#: handed to (user ruling 2026-12-18). An ALLOW-list: each only fires or
+#: registers event listeners (functions the checkout writes, which the walk
+#: reads where they are written) and loads nothing itself. A name joins it
+#: only with a reason it cannot run or load code: ``setTimeout`` (a string),
+#: ``open``, ``postMessage``, ``importScripts`` can.
+_DISPATCHERS = frozenset({"dispatchEvent", "addEventListener", "removeEventListener"})
+
+
+def _dispatches_only(function: Node, param: Node | None) -> bool:
+    """Whether ``param``, a plain-name parameter of ``function``, is only
+    ever the receiver of a direct, non-optional call of a fixed-name method
+    in :data:`_DISPATCHERS`: every mention of its name in the function (a
+    shadowing one included), in its body and in the defaults of its other
+    parameters (``g = target``), is that, so it is never read bare, bound
+    again, written, spread, returned or handed on; and the function never
+    mentions ``arguments``, which would hand it on by position."""
+    if param is None or param.type != "identifier":
+        return False
+    name = _text(param)
+    body = function.child_by_field_name("body")
+    if body is None:
+        return False
+    mentions = []
+    params = function.child_by_field_name("parameters")
+    nodes = [*(cross_file_keys.walk(params) if params is not None else ()), *cross_file_keys.walk(body)]
+    for node in nodes:
+        if node == param:
+            continue
+        if node.type in ("identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"):
+            if _text(node) == "arguments":
+                return False
+            if _text(node) == name:
+                mentions.append(node)
+    for mention in mentions:
+        member = mention.parent
+        if mention.type != "identifier" or member is None or member.type != "member_expression":
+            return False
+        if member.child_by_field_name("object") != mention or any(c.type in ("optional_chain", "?.") for c in member.children):
+            return False
+        prop = member.child_by_field_name("property")
+        call = member.parent
+        if prop is None or prop.type != "property_identifier" or _text(prop) not in _DISPATCHERS:
+            return False
+        if call is None or call.type != "call_expression" or call.child_by_field_name("function") != member:
+            return False
+        if any(c.type in ("optional_chain", "?.") for c in call.children):
+            return False
+    return True
+
+
+def _handed_to_a_dispatcher(outer: Node, arguments: Node, root: Node) -> bool:
+    """Whether the global object is a plain argument (no spread) of a call,
+    by its name, of the one function declaration of the file so named (never
+    written, every mention of its name a direct call of it), whose parameter
+    at that position only dispatches events (:func:`_dispatches_only`)."""
+    call = arguments.parent
+    if call is None or call.type != "call_expression" or any(c.type in ("optional_chain", "?.") for c in call.children):
+        return False
+    callee = call.child_by_field_name("function")
+    if callee is None or callee.type != "identifier":
+        return False
+    named = [c for c in arguments.named_children if c.type != "comment"]
+    if outer not in named or any(c.type == "spread_element" for c in named):
+        return False
+    index = named.index(outer)
+    name = _text(callee)
+    declarations: list[Node] = []
+    for node in cross_file_keys.walk(root):
+        if node.type in ("identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern") and _text(node) == name:
+            parent = node.parent
+            if parent is not None and parent.type == "function_declaration" and parent.child_by_field_name("name") == node:
+                declarations.append(parent)
+            elif not (parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node):
+                return False  # written, read bare, handed on, or bound some other way
+    if len(declarations) != 1:
+        return False
+    params = declarations[0].child_by_field_name("parameters")
+    listed = [c for c in params.named_children if c.type != "comment"] if params is not None else []
+    if index >= len(listed) or listed[index].type != "required_parameter":
+        return False
+    return _dispatches_only(declarations[0], listed[index].child_by_field_name("pattern"))
+
+
 def _bound_around(root: Node, node: Node, scopes: dict[str, list[Node]]) -> bool:
     """Whether a declaration whose scope holds ``node`` binds its name (a
     local ``self`` or a ``window`` parameter is not the global). A ``var``
     is read as living in its block, which only makes fewer names bound."""
     name = _text(node)
     if name not in scopes:
-        found = ts_scope.bindings(root, name)
+        if "\0roots" not in scopes:  # the global object's names, all from one pass
+            scopes["\0roots"] = ts_scope.bindings_of(root, _GLOBAL_ROOTS)  # type: ignore[assignment]
+        roots: dict[str, list[Node]] = scopes["\0roots"]  # type: ignore[assignment]
+        found = roots[name] if name in roots else ts_scope.bindings(root, name)
         scopes[name] = []
         sites = scopes.setdefault("\0sites", [])
         for bound in found:
@@ -2322,7 +2560,10 @@ def _loader_doubt(
       (``globalThis[k](…)``, ``window[k].importActual(…)``), and the global
       object handed on or copied (:func:`_handed_on`: ``const g = globalThis``);
     * ``System`` the file does not bind (SystemJS's ``System.import``);
-    * code built from a string (:func:`_evaluates_code`)."""
+    * code built from a string (:func:`_evaluates_code`), a function's
+      ``constructor`` (``Function``) put to use included
+      (:func:`_constructor_used`; a destructured one is
+      :func:`_constructor_taken`, asked by :func:`_known_loads`)."""
     kind = node.type
     scopes = {} if scopes is None else scopes
     if _evaluates_code(node):
@@ -2332,6 +2573,8 @@ def _loader_doubt(
 
         code = ts_evaluated_code.evaluated_code(node, root, path)
         return code is None or not ts_evaluated_code.loads_nothing(code)
+    if kind in ("member_expression", "subscript_expression") and _constructor_used(node, root, path):
+        return True  # `(() => {}).constructor(src)`: every function's constructor is `Function`
     if kind in ("member_expression", "subscript_expression"):
         is_member, name = _member_name(node)
         obj = _stripped(node.child_by_field_name("object"))
@@ -2352,11 +2595,11 @@ def _loader_doubt(
             # `V.vi.importActual`, `g.vi.importActual`, `(vi as any).importActual` are not.
             receiver = node.child_by_field_name("object")
             tracked = receiver is not None and receiver.type == "identifier" and _text(receiver) in runners
-            arguments = _direct_call_arguments(node) if kind == "member_expression" and tracked else None
-            spec = _folded_spec(arguments[0], root, path) if arguments else None
-            if spec is None:
+            arguments = _direct_call_arguments(node, reparse=True) if kind == "member_expression" and tracked else None
+            specs = _folded_specs(arguments[0], root, path) if arguments else None
+            if specs is None:
                 return True
-            found.append(spec)
+            found.extend(specs)  # a conditional of literals loads one of them: each counts
         elif is_member and name in _MODULE_MOCKS and obj is not None and obj.type == "identifier" and _text(obj) in runners:
             # `vi["mock"](…)`, `(0, vi.mock)(…)`, `const m = vi.mock`: a
             # module mock the mock walk does not see as one.
@@ -2398,6 +2641,38 @@ def _loader_doubt(
                 system.append(_binds_system(root))
             return not system[0]
     return False
+
+
+def _constructor_used(member: Node, root: Node, path: str | None) -> bool:
+    """Whether ``member`` reads ``constructor`` (a literal key, one built
+    from literals, or one spelled with an escape) and puts it to a use that
+    may run it: ``ts_async_reads.constructor_runs``, shared with the
+    exact-member walk. A constructor read for ``.name``, compared, under
+    ``typeof`` or switched on runs nothing."""
+    from flag_cleanup import ts_async_reads
+
+    return ts_async_reads.names_constructor(member, lambda index: _folded(index, root, path)) and ts_async_reads.constructor_runs(member)
+
+
+def _constructor_taken(node: Node, root: Node, path: str | None) -> bool:
+    """Whether a destructuring takes a value's ``constructor`` under a name
+    (``const { constructor: make } = f``, ``({ constructor }) => …``): a
+    ``Function`` the name may hold, by a key a literal names or builds."""
+    if node.type == "shorthand_property_identifier_pattern":
+        return _text(node) == "constructor"
+    key = node.child_by_field_name("key")
+    if key is None:
+        return False
+    if key.type == "computed_property_name":
+        inner = next((c for c in key.named_children if c.type != "comment"), None)
+        if inner is not None and inner.type in ("string", "template_string") and any(
+            c.type == "escape_sequence" for c in inner.named_children
+        ):
+            return True
+        return _folded(inner, root, path) == "constructor"
+    if key.type == "string" and any(c.type == "escape_sequence" for c in key.named_children):
+        return True
+    return (ts_mock_config.plain_string(key) if key.type == "string" else _text(key)) == "constructor"
 
 
 def _factory_parameter(node: Node, root: Node, runners: frozenset[str]) -> bool:
@@ -2473,8 +2748,11 @@ def _binds_system(root: Node) -> bool:
 
 
 def _evaluates_code(node: Node) -> bool:
-    """``eval`` or ``Function`` named anywhere but as a property key or the
-    right side of ``instanceof``, or a ``.eval`` member (``globalThis.eval``):
+    """``eval`` or ``Function`` named anywhere but as a property key, the
+    right side of ``instanceof``, a type matcher's argument or (``Function``)
+    ``Function.prototype`` held or read for a named member other than its
+    ``constructor`` (``ts_async_reads.function_prototype_inert``), or a
+    ``.eval`` member (``globalThis.eval``):
     code built from a string, which can load anything (a direct ``eval`` in
     a CommonJS module or under Jest sees ``require``)."""
     if node.type == "identifier" and node.child_count == 0 and _text(node) in ("eval", "Function"):
@@ -2485,6 +2763,12 @@ def _evaluates_code(node: Node) -> bool:
                 return False
         if _matcher_argument(node):
             return False  # `expect.any(Function)`: a type to compare against, never called
+        if _text(node) == "Function":
+            from flag_cleanup import ts_async_reads
+
+            # `Function.prototype` held, `Function.prototype.toString`: a function's
+            # prototype like any other, whose `.constructor` is judged where it is used
+            return not ts_async_reads.function_prototype_inert(node)
         return True
     if node.type in ("member_expression", "subscript_expression"):
         return _member_name(node)[1] in ("eval", "Function") and _may_be_a_window(node.child_by_field_name("object"))
@@ -2776,10 +3060,9 @@ def product_imported(repo_dir: str) -> frozenset[Path]:
         lowered = path.name.lower()
         if "config" in lowered or "workspace" in lowered or _test_like(path, text):
             continue  # a config's or a test's loads do not make a module product code
-        file = state.files.file(listed, text)
-        if file is None:
-            continue
-        specs, _unknown = _known_loads(file.root)
+        # The tree alone: resolving every import of the file (a File) is
+        # work this pass never reads.
+        specs, _unknown = _known_loads(state.files.tree(listed, text))
         for spec in specs:
             if "config" not in spec.lower():
                 continue
@@ -2895,6 +3178,25 @@ class _Context:
     def segments(self) -> set[str]:
         return {_segment(m) for m in (*self.modules, *self.keys, *self.hooks)}
 
+    def plainly(self, spec: str | None, path: str, module: str) -> bool:
+        """Whether the literal ``spec`` loads ``module`` from ``path`` by the
+        resolver alone: it resolves there, and every runner alias that matches
+        it (a ``moduleNameMapper`` entry, a ``resolve.alias``) sends it to that
+        same file. A computed specifier, one no resolver reads, or one an alias
+        sends elsewhere (or somewhere this cannot read) is not plain."""
+        if spec is None:
+            return False
+        target = _resolve(path, spec, self.repo_dir)
+        if target is None or str(Path(target).resolve()) != module:
+            return False
+        for alias in self.aliases:
+            applied = _apply(alias, spec)
+            if applied is None:
+                continue
+            if not isinstance(applied, str) or str(Path(applied).resolve()) != module:
+                return False
+        return True
+
     def module(self, spec: str | None, path: str) -> str | None:
         """The route module ``spec`` loads from ``path``, else None. An alias
         a runner config maps it through counts; a specifier this cannot
@@ -2943,7 +3245,10 @@ class _MockApi:
     def __init__(self, file: ts_scope.File) -> None:
         #: Calls of a ``require`` that ``createRequire`` made: loads, like ``require``'s.
         self.made: frozenset[int] = _made_loads(file)
-        self.objects: set[str] = {n for n in _RUNNER_GLOBALS if not ts_scope.bindings(file.root, n)}
+        spelled = file.root.text or b""  # root-text-ok: a word search, no offsets
+        named = [n for n in _RUNNER_GLOBALS if _RUNNER_WORDS[n].search(spelled)]
+        bound = ts_scope.bindings_of(file.root, named) if named else {}
+        self.objects: set[str] = {n for n in _RUNNER_GLOBALS if not bound.get(n)}
         self.functions: dict[str, str] = {}
         for imported in file.imports:
             runner = _RUNNER_MODULES.get(imported.specifier or "")
@@ -3002,6 +3307,9 @@ class _MockApi:
             return None
         prop = function.child_by_field_name("property")
         receiver = function.child_by_field_name("object")
+        # `(vi as any).mock(…)`, `vi!.mock(…)`: the runner's own mock all the same.
+        while receiver is not None and receiver.type in wt._TRANSPARENT:
+            receiver = wt._operand(receiver)
         while receiver is not None and receiver.type == "member_expression":
             tail = receiver.child_by_field_name("property")
             if tail is not None and _text(tail) == "mock":  # `t.mock.module(...)`
@@ -3137,11 +3445,15 @@ class _Bound:
 
 def _bound_from_loads(
     file: ts_scope.File, ctx: _Context, api: _MockApi
-) -> tuple[dict[str, _Bound], list[tuple[Node, str]]]:
-    """``({local name: what it holds}, [(load node, route module)])``: the
-    names ``file`` binds from route modules, and each load it makes of one
-    whose value no declaration binds whole (``(await import("./c")).client``)."""
+) -> tuple[dict[str, _Bound], list[tuple[Node, str]], list[Node]]:
+    """``({local name: what it holds}, [(load node, route module)], [load
+    node])``: the names ``file`` binds from route modules, each load it makes
+    of one whose value no declaration binds whole
+    (``(await import("./c")).client``), and each load of a conditional of
+    literals two of whose branches are route modules (:func:`_folded_specs`),
+    which is followed as neither."""
     bound: dict[str, _Bound] = {}
+    ambiguous: list[Node] = []
     for imported in file.imports:
         if imported.type_only:
             continue
@@ -3156,19 +3468,52 @@ def _bound_from_loads(
             bound[imported.local] = _Bound(hit, imported.imported if imported.imported not in ("=",) else None)
     loose: list[tuple[Node, str]] = []
     for node in cross_file_keys.walk(file.root):
-        if node.type != "call_expression" or not _load_call(node, api):
+        value = node  # the expression whose value is the loaded module
+        if node.type == "member_expression" and _member_name(node)[1] in _RUNNER_LOADERS:
+            direct = _direct_call_arguments(node)
+            if direct is None:
+                # A generic load the grammar split (`{ g: vi.importActual<…>("./c").g }`),
+                # read again alone (:func:`_reparsed_generic_call`): its value is in no
+                # declaration, so it is followed as a load no declaration binds whole.
+                split = _direct_call_arguments(node, reparse=True)
+                for spec in (_folded_specs(split[0], file.root, file.path) or []) if split else []:
+                    module = ctx.module(spec, file.path)
+                    if module is not None:
+                        loose.append((node, module))
+                continue
+            parent = node.parent
+            if parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+                continue  # a plain call, judged below
+            # A generic call the grammar reads another way, whose value is the
+            # module all the same: `await v.importActual<T>("x")` (a call of
+            # `await v.importActual`) or `v.importActual<typeof import("x")>("x")`
+            # (two comparisons). It is bound like any load
+            # (`const real = jest.requireActual<…>("./c")`).
+            value = parent.parent if parent is not None else None
+            if value is None or not direct:
+                continue
+            arguments = direct
+        elif node.type != "call_expression" or not _load_call(node, api):
             continue
-        if node.parent is not None and node.parent.type == "unary_expression" and _text(node.parent).startswith("typeof"):
-            continue  # `typeof import("./x")`, a type the grammar reads as a call
-        arguments = mock_stubs.ts_arguments(node)
+        else:
+            if node.parent is not None and node.parent.type == "unary_expression" and _text(node.parent).startswith("typeof"):
+                continue  # `typeof import("./x")`, a type the grammar reads as a call
+            arguments = mock_stubs.ts_arguments(node)
         if not arguments:
             continue
-        spec = _folded_spec(arguments[0], file.root, file.path)
-        if spec is None:
+        specs = _folded_specs(arguments[0], file.root, file.path)
+        if specs is None:
             continue  # a dynamic load (`import(pathToFileURL(p).href)`): not followed
-        module = ctx.module(spec, file.path)
-        if module is None:
+        modules = list(dict.fromkeys(m for m in (ctx.module(spec, file.path) for spec in specs) if m is not None))
+        if not modules:
             continue
+        if len(modules) > 1:
+            # `import(native ? "./a" : "./b")`, both route modules: the value is
+            # one of them, and a name it binds is followed as neither.
+            ambiguous.append(value)
+            continue
+        module = modules[0]
+        node = value
         holder = node.parent
         while holder is not None and (holder.type == "await_expression" or holder.type in wt._TRANSPARENT):
             holder = holder.parent
@@ -3188,7 +3533,7 @@ def _bound_from_loads(
                     bound[_text(value)] = _Bound(module, _text(label) if label is not None else None)
             elif n.type == "identifier" and _text(n) not in bound:
                 bound[_text(n)] = _Bound(module, None)
-    return bound, loose
+    return bound, loose, ambiguous
 
 
 def _written_through(node: Node) -> bool:
@@ -3355,6 +3700,32 @@ def _module_mocks(file: ts_scope.File, ctx: _Context, api: _MockApi) -> list[tup
     return found
 
 
+#: The module mocks that put something in a module's place for the tests that
+#: load it, which :func:`refusals` lists rather than refuses.
+_LISTED_MOCKS = frozenset({"mock", "doMock", "unstable_mockModule", "setMock", "module"})
+
+
+def _replaces(node: Node, api: "_MockApi") -> bool:
+    """Whether the module mock ``node`` (from :func:`_module_mocks`) is a
+    runner's own call that replaces the module, spelled through the runner's
+    API: not ``createMockFromModule``, a loader, or a respelled one."""
+    generic = _misparsed_generic_call(node)
+    if generic is not None:
+        method = api.method_of(generic[0])
+    elif node.type == "call_expression":
+        method = api.method(node)
+    else:
+        return False
+    return method in _LISTED_MOCKS
+
+
+def _mock_arguments(node: Node) -> list[Node]:
+    generic = _misparsed_generic_call(node)
+    if generic is not None:
+        return generic[1]
+    return mock_stubs.ts_arguments(node) if node.type == "call_expression" else []
+
+
 def _mock_misses_reads(module: str, spec: str | None, arguments: list[Node], file: ts_scope.File, ctx: _Context) -> bool:
     """Whether a module mock of ``module`` cannot reach any read: ``module``
     only re-exports a route module, no read imports through it, and the mock
@@ -3402,6 +3773,18 @@ _FACTORY_LOADS = re.compile(
     r"(?<![\w$])(?:importOriginal|importActual|requireActual|importMock|requireMock|require|arguments)(?![\w$])"
     r"|(?<![\w$.])import\s*\("
 )
+
+
+def _replaced_from_nothing(node: Node, api: "_MockApi", arguments: list[Node], module: str) -> bool:
+    """:func:`_mock_from_nothing`, or ``setMock``'s object loading nothing
+    (another call's object is its options: ``{ spy: true }``)."""
+    generic = _misparsed_generic_call(node)
+    method = api.method_of(generic[0]) if generic is not None else api.method(node) if node.type == "call_expression" else None
+    if method == "setMock" and len(arguments) == 2:
+        value = _stripped(arguments[1])
+        if value is not None and value.type == "object":
+            return not _FACTORY_LOADS.search(_text(value))
+    return _mock_from_nothing(arguments, module)
 
 
 def _mock_from_nothing(arguments: list[Node], module: str) -> bool:
@@ -4240,7 +4623,10 @@ def _runner_target(runner, reader: str, spec: str, repo_dir: str, env, ts_mock_e
             flags = find.flags if isinstance(find, ts_mock_env.Regex) else ""
             if not isinstance(pattern, str) or not ts_mock_env.js_regex_ok(pattern) or set(flags) - {"i"}:
                 return None
-            match = re.search(pattern, spec, re.ASCII | (re.IGNORECASE if "i" in flags else 0))
+            compiled = resolver_configs.js_regex_runnable(pattern, spec, re.IGNORECASE if "i" in flags else 0)
+            if compiled is None:
+                return None  # a key this may not run cheaply: the load is unknown
+            match = compiled.search(spec)
             if match is None:
                 continue
             filled = re.sub(r"\$(\d+)", lambda m: match.group(int(m.group(1))) or "", replacement)
@@ -4569,22 +4955,62 @@ def _texts(files: ts_scope.Files) -> dict[str, str]:
     return _state(files.repo_dir).texts
 
 
+@dataclass
+class _SpecIndex:
+    """Every literal specifier of the checkout's files, by the two keys
+    :func:`_loaders_of` matches a module on: the specifier's
+    :func:`_segment`, and its last ``/``-separated part reversed (sorted, so
+    the parts ending with a given segment are one run of the list)."""
+
+    by_segment: dict[str, list[tuple[str, str]]]
+    by_tail: dict[str, list[tuple[str, str]]]
+    tails: list[str]
+    every: list[tuple[str, str]]
+
+
+def _spec_index(files: ts_scope.Files) -> _SpecIndex:
+    state = _state(files.repo_dir)
+    if state.spec_index is None:
+        by_segment: dict[str, list[tuple[str, str]]] = {}
+        by_tail: dict[str, list[tuple[str, str]]] = {}
+        every: list[tuple[str, str]] = []
+        for loader, text in _texts(files).items():
+            for spec in _file_specs(loader, text, files):
+                pair = (loader, spec)
+                every.append(pair)
+                by_segment.setdefault(_segment(spec), []).append(pair)
+                by_tail.setdefault(spec.rstrip("/").rsplit("/", 1)[-1][::-1], []).append(pair)
+        state.spec_index = _SpecIndex(by_segment, by_tail, sorted(by_tail), every)
+    return state.spec_index
+
+
 def _loaders_of(path: str, files: ts_scope.Files) -> set[str]:
+    """Every file with a literal load that resolves to ``path``. A load is
+    tried when its specifier's :func:`_segment` is the module's, or the
+    specifier ends with that segment; both are looked up in
+    :func:`_spec_index` (a segment holds no ``/``, so a specifier ends with
+    it exactly when its last ``/``-separated part does)."""
     cache = _state(files.repo_dir).loaders
     if path in cache:
         return cache[path]
     segment = _segment(path)
+    index = _spec_index(files)
+    if not segment or "/" in segment:
+        candidates = index.every
+    else:
+        candidates = list(index.by_segment.get(segment, ()))
+        backwards = segment[::-1]
+        at = bisect.bisect_left(index.tails, backwards)
+        while at < len(index.tails) and index.tails[at].startswith(backwards):
+            candidates.extend(index.by_tail[index.tails[at]])
+            at += 1
     found: set[str] = set()
-    for loader, text in _texts(files).items():
-        if loader == path:
+    for loader, spec in candidates:
+        if loader == path or loader in found:
             continue
-        for spec in _file_specs(loader, text, files):
-            if _segment(spec) != segment and not spec.rstrip("/").endswith(segment):
-                continue
-            target = _resolve(loader, spec, files.repo_dir)
-            if target is not None and str(Path(target).resolve()) == path:
-                found.add(loader)
-                break
+        target = _resolve(loader, spec, files.repo_dir)
+        if target is not None and str(Path(target).resolve()) == path:
+            found.add(loader)
     cache[path] = found
     return found
 
@@ -4599,9 +5025,11 @@ def _file_specs(path: str, text: str, files: ts_scope.Files) -> list[str]:
     hit = kept.get(path)
     if hit is not None and hit[0] == text:
         return hit[1]
-    file = files.file(path, text) if path.endswith(ts_scope.FAMILY_EXTENSIONS) else None
-    if file is not None and not file.root.has_error:
-        specs = wt._loaded_specifiers(file.root, path)
+    # The tree alone: a File would also resolve every import (a lookup on
+    # disk each), which this reader does not need, for every file of the checkout.
+    root = files.tree(path, text) if path.endswith(ts_scope.FAMILY_EXTENSIONS) else None
+    if root is not None and not root.has_error:
+        specs = wt._loaded_specifiers(root, path)
     else:
         specs = [m.group(2) for m in wt._LOADS.finditer(text)]
     kept[path] = (text, specs)
@@ -4779,10 +5207,15 @@ def _config_refusals(ctx: _Context, configs: list[Path]) -> tuple[dict[str, str]
             continue
         for alias in entries:
             segment = _literal_segment(alias)
-            if alias.key == "" and alias.value is None:
+            if (alias.key == "" and alias.value is None) or set(alias.flags) - {"i"}:
                 out.setdefault(str(config), f"{rel} has a module map this cannot read, which may replace a module the flag's read goes through")
                 continue
-            if segment is None or segment not in segments:
+            if segment is None:
+                continue
+            if "i" in alias.flags:  # `/^\.\/CLIENT$/i` names `./client` too
+                if segment.lower() not in {s.lower() for s in segments}:
+                    continue
+            elif segment not in segments:
                 continue
             target = _apply(alias, alias.key) if not alias.regex else (
                 _target_file(alias.config.parent, alias.value) if alias.value is not None and "$" not in alias.value else True
@@ -4889,8 +5322,8 @@ def _folded_route_load(path: str, source: str, files: ts_scope.Files, ctx: "_Con
             or (function.type == "member_expression" and _member_name(function)[1] in (_RUNNER_LOADERS | _MODULE_MOCKS))
         )
         arguments = mock_stubs.ts_arguments(node) if loader else []
-        spec = _folded_spec(arguments[0], file.root, file.path) if arguments else None
-        if spec is not None and ctx.module(spec, file.path) is not None:
+        specs = _folded_specs(arguments[0], file.root, file.path) if arguments else None
+        if specs is not None and any(ctx.module(spec, file.path) is not None for spec in specs):
             return True
     return False
 
@@ -5121,18 +5554,24 @@ def refusals(
     resolution: cross_file_keys.Resolution,
     wrappers: frozenset[str] = frozenset(),
     treatment: bool | None = None,
+    listed: list[tuple[str, str, str]] | None = None,
 ) -> dict[str, str]:
     """``{path: reason}`` for each test, support, setup or runner config file
     that drives a client (or the key) a read of ``flag_key`` goes through
     (see the module docstring). ``wrappers`` is kept for callers; a wrapper is
-    a declaration holding a read, and calling one is never a drive."""
+    a declaration holding a read, and calling one is never a drive.
+
+    Given ``listed``, a module mock of a module the flag's key is declared in
+    (or forwarded through) is not a reason: it is appended there as a
+    :data:`mock_stubs.KEY_MODULE_MOCK` row instead, for the pull request to
+    name, even when the module also holds the client."""
     state = _checkout(repo_dir)
     state.refresh()
     # Every package question this asks, the route walk's included, is kept for
     # the run: the answers depend on files `refresh` watches, and it drops
     # them with the rest when one changes.
     with cross_file_ts.keeping_package_answers(state.packages):
-        return _refusals(state, repo_dir, paths, flag_key, accessors, resolution, treatment)
+        return _refusals(state, repo_dir, paths, flag_key, accessors, resolution, treatment, listed)
 
 
 def _refusals(
@@ -5143,6 +5582,7 @@ def _refusals(
     accessors: tuple[str, ...],
     resolution: cross_file_keys.Resolution,
     treatment: bool | None,
+    listed: list[tuple[str, str, str]] | None = None,
 ) -> dict[str, str]:
     found = plan(repo_dir, paths, flag_key, accessors, resolution)
     route = found.route
@@ -5268,8 +5708,45 @@ def _refusals(
         ):
             for node, module in _module_mocks(file, ctx, api):
                 line, text = _line(node, source)
+                if listed is not None and module in ctx.keys:
+                    # The module the flag's key lives in: removed anyway, and the test listed.
+                    arguments = mock_stubs.ts_arguments(node) if node.type == "call_expression" else []
+                    spelled = wt._mock_specifier(arguments[0]) if arguments else None
+                    listed.append((
+                        Path(os.path.relpath(path, repo_dir)).as_posix(),
+                        mock_stubs.KEY_MODULE_MOCK,
+                        mock_stubs.MockedModule.of(spelled or rel(module), line),
+                    ))
+                    continue
+                arguments = _mock_arguments(node)
+                spelled = wt._mock_specifier(arguments[0]) if arguments else None
+                if (
+                    listed is not None and not module.startswith("?") and ctx.on_route(module)
+                    and _replaces(node, api) and ctx.plainly(spelled, path, module)
+                    and _replaced_from_nothing(node, api, arguments, module)
+                ):
+                    # A module the read goes through (the accessor's, a
+                    # client's, a hook's), replaced by a factory, an object or
+                    # an automock under a specifier the resolver alone reads,
+                    # built without the original: the flag is removed and the
+                    # test listed. A specifier an alias or a mapper may send
+                    # elsewhere, a factory handed or loading the original, a
+                    # spying option and a manual mock still refuse.
+                    listed.append((
+                        Path(os.path.relpath(path, repo_dir)).as_posix(),
+                        mock_stubs.ACCESSOR_MODULE_MOCK,
+                        mock_stubs.MockedModule.of(spelled or rel(module), line),
+                    ))
+                    continue
                 reasons.append((line, f"line {line} replaces {rel(module)} (`{text}`), a module the read at {read} goes through"))
-            bound, loose = _bound_from_loads(file, ctx, api)
+            bound, loose, ambiguous = _bound_from_loads(file, ctx, api)
+            for node in ambiguous:
+                line, text = _line(node, source)
+                reasons.append((
+                    line,
+                    f"line {line} loads one of several modules the read at {read} goes through (`{text}`), "
+                    "and what it binds is followed as neither",
+                ))
             for node, module in loose:
                 if ctx.kind(module) != "client" and not _spied(node, api):
                     continue  # a key's or a hook's module, held or read: only a spy or a write changes it

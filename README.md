@@ -822,10 +822,12 @@ entries dropped.
 | `test-setters` | `FEATUREFLIP_TEST_SETTERS` | *(none)* | Go only: comma-separated names of the functions your tests set a flag with, such as `Set` for `featureflag.Set(orgID, Flag, true)`. A test that pins the flag being removed to the value that stays loses that line, and a test that pins it to the value that goes is deleted, the same way a mocked read is resolved. A call is touched only when it is proven: the callee is a package-level function of your repository (`Set(...)` in its own package or `pkg.Set(...)` through an import of a package of the repository, never a method; see [Go workspaces](#go-workspaces-and-modules-that-import-each-other) for an import of another module) declared with a `bool` parameter, the call is a statement of its own with exactly one argument spelling the flag's key and one `true` or `false` literal, and every other argument is a name, a member read or a literal. A test that sets the flag both ways, a setter in a `defer`, a method call and any call that is not proven are left in place, and the constant they name stays. Plain names only, as for `accessors`. |
 | `trusted-accessors` | `FEATUREFLIP_TRUSTED_ACCESSORS` | *(none)* | Python only, for now: comma-separated qualified names (`myapp.features.has`) of accessors you declare return the flag's value for the key they are handed. A call that resolves through the file's imports to exactly one of them is folded without judging the accessor's body; every other check still runs. Each must end in a name listed in `accessors`. On your word, not a proof: a wrong declaration produces wrong removals. See [Wrapping the SDK](#wrapping-the-sdk). |
 | `trusted-loggers` | `FEATUREFLIP_TRUSTED_LOGGERS` | *(none)* | Go only, for now: comma-separated logging entry points you declare harmless, each the import path of a package and its logging function joined by a dot (`github.com/acme/app/pkg/logger.L`). When a wrapper is judged, a call rooted at one, through an import of exactly that path (`logger.L().Warn(ctx, "…", zap.String("flag", key))`), counts as a logging call; what it is handed is still judged. On your word, not a proof: a wrong declaration produces wrong removals. See [Wrapping the SDK](#wrapping-the-sdk). |
+| `trusted-sources` | `FEATUREFLIP_TRUSTED_SOURCES` | *(none)* | TypeScript and JavaScript, with `flag-maps`: comma-separated getters you declare read text from outside your code, each a receiver and a method joined by a dot (`store.get`). A flag-map write keyed by the result of one (an override a person sets by hand) is inert once the flag is gone, like one keyed by `localStorage.getItem`; the receiver's first name must be bound by an import in the file. On your word, not a proof: a wrong declaration produces wrong removals. See [`flag-maps`](#flag-maps-trusted-sources). |
 | `key-aliases` | `FEATUREFLIP_KEY_ALIASES` | *(none)* | `featureflip-key=code-key` entries, one per line or comma-separated, for code that spells a flag's key differently from Featureflip (`experimental-agents=experimental.agents`). The removal searches the code for the right-hand spelling; everything else about the flag keeps its Featureflip key. See "Keys spelled differently in your code" below. |
-| `flag-maps` | `FEATUREFLIP_FLAG_MAPS` | *(none)* | TypeScript and JavaScript: comma-separated names of objects whose keys are flag keys (`featureToggles, unleashToggles`), so that `state.featureToggles[KEY]` (or `state.featureToggles.KEY`, for a key that is a plain identifier) is a read of the flag where it is a boolean condition (`if`, `while`, ternary, `!`, `&&`, `||`). Every object with a listed name is treated as the flag map, so use a distinctive name; a write to it refuses the flag. |
+| `flag-maps` | `FEATUREFLIP_FLAG_MAPS` | *(none)* | TypeScript and JavaScript: comma-separated names of objects whose keys are flag keys (`featureToggles, unleashToggles`), so that `state.featureToggles[KEY]` (or `state.featureToggles.KEY`, for a key that is a plain identifier) is a read of the flag where it is a boolean condition (`if`, `while`, ternary, `!`, `&&`, `||`). Every object with a listed name is treated as the flag map, so use a distinctive name; a write to it refuses the flag. The maps you name must hold flag values only: a function stored in one that looks keys up by a computed name is not followed, so name such a map only if it holds no such function. |
 | `workspace-packages` | `FEATUREFLIP_WORKSPACE_PACKAGES` | `off` | TypeScript and JavaScript monorepos: `follow` follows an import of another package of your repository by name (`import { FLAG } from "@acme/flags"`) to that package's source; `off` leaves it `import-unresolved`. Set `follow` only if no bundler, test runner, Babel plugin or loader in your build maps a workspace package to a different implementation than its source. See "Workspace packages" below. Any other value fails the run (exit 2). |
-| `isolated-test-mocks` | `FEATUREFLIP_ISOLATED_TEST_MOCKS` | `false` | TypeScript and JavaScript: `true` declares that each test file runs in a module registry of its own (the Jest and Vitest default) and that no setup file loads your application code under a test's mocks. A test that replaces the module declaring a flag's key constant then refuses the flag only when its own imports, or a setup file's, may reach a read of that constant. On your word, not a proof: a wrong declaration produces wrong removals. See [Declared in another file](#declared-in-another-file). |
+| `isolated-test-mocks` | `FEATUREFLIP_ISOLATED_TEST_MOCKS` | `false` | TypeScript and JavaScript: `true` declares that each test file runs in a module registry of its own (the Jest and Vitest default) and that no setup file loads your application code under a test's mocks. A test that replaces the module declaring a flag's key constant is then listed in the pull request only when its own imports, or a setup file's, may reach a read of that constant (such a test never stops the removal). On your word, not a proof: a wrong declaration leaves a test off that list. See [Declared in another file](#declared-in-another-file). |
+| `isolated-test-files` | `FEATUREFLIP_ISOLATED_TEST_FILES` | *(none)* | TypeScript and JavaScript: comma- or newline-separated path globs, relative to the repository root, of the test files you declare run in a module registry of their own (`packages/**/*.unit.test.ts`), whatever your runner configuration and scripts say. This and `isolated-test-mocks` are the only ways an accessor's own test is deleted: the Action infers no runner's isolation. Another test file's mocks, spies and writes are set aside for the files the globs name and for no other file. On your word, not a proof: a wrong declaration produces wrong removals. See [Declared in another file](#declared-in-another-file). |
 | `ignore` | `FEATUREFLIP_IGNORE` | *(none)* | Comma-separated flag keys to always skip. |
 | `flags` | `FEATUREFLIP_FLAGS` | *(none)* | Comma-separated flag keys this run may propose, as an ALLOWlist — leave unset to consider every candidate. Does not re-propose a flag that already has a pull request — to re-run against one whose pull request is already open or closed, comment `@featureflip-cleanup rerun` on it instead, see [Re-run a removal from a comment](#re-run-a-removal-from-a-comment). `ignore` wins when a key is in both. |
 | `base-branch` | `FEATUREFLIP_BASE_BRANCH` | the repository's default branch | Base branch each removal PR targets. Unset means "look it up" — see below. In the archive modes, the only branch a removal's merge counts on: give them the same value as the cleanup workflow. |
@@ -1749,6 +1751,20 @@ the key to a read:
   function literal, reached through a type alias, a value field, `new`, `var` or a type
   argument, or built by your production code. Some packages named this way never read
   the flag; none that may is left out.
+  When a shared test helper builds the store, sets the flag to the value that goes, and
+  hands the store to one constructor whose result the helper returns in a keyed field of a
+  struct the tests use, the tests that can reach a read of the flag through that field are
+  deleted together with the pin, and the pull request lists every deleted test by name. The
+  proof is closed: the store appears only as the setter's receiver and that one constructor
+  argument; the constructor keeps the argument in one lowercase field that only methods of
+  its type read; the tests use the struct's field only as the receiver of a method call; and
+  every function that reaches such a method is found by name. Anything else (a benchmark,
+  fuzz or example reaching the read, `TestMain`, `init` or a package-level variable
+  reaching it, a suite method, `reflect`, the service handed to another function, a
+  second literal of the struct, a store used in a closure, a method of any test type that reaches the read, since it may be run through an interface such as `Stringer` or `http.Handler`, a function that stays but names a deleted test, a reaching function or method used other than as the callee of a direct call (passed, assigned, stored, or taken as a value), or a test about to be deleted that writes a package variable, a field or element reached from one, or an outer variable) leaves the flag refused. So does state a deleted test could change for a kept test to read. The functions the deleted tests reach are followed (a bare name, `pkg.F` of your repository, a method by name), and the deleted tests are removed only when everything reached stays inside a closed set of shapes. A reached function or method may write only locals it allocated itself (`x := T{}`, `make`, `new`, a literal, `var x T`), or a field of its own copy of a struct passed by value (`p.f = x`, `p.f++`, one level deep, for a struct of your repository declared once in its directory, at the top level, with no type parameters, that embeds nothing): a write through a pointer parameter or the receiver, deeper into a parameter, to a captured or package variable, or by `delete`, `clear`, `copy` or `append` on one keeps the flag refused. Every method of every package the deleted tests reach is followed, not only the methods they call by name, since a library can call one without its name being spelled (`sort.Sort` calls `Swap`, `fmt` calls `String`, `json.Marshal` calls `MarshalJSON`); a package is reached when reached code names it, or a reached package's types hold or embed one of its types. Every package of your repository linked into the test binary (imported by the test directory, directly or not, blank imports included) is reached as well, since a library can hand a test a value one of them registered in its `init` (`sql.Register`, then `sql.Open`). Every directory a build may read for an import is loaded, every package clause in it, so a generator beside a package or a replaced module cannot hide one; an import whose source cannot be told, or a function whose body is elsewhere (`//go:linkname`, assembly), keeps the test. A reached file that imports a package with `.` keeps the flag refused, since that package's names are spelled bare. `init` and `TestMain` (functions, not methods) run before any test and are exempt. A package-level variable such as a map, a slice or a pointer may be mentioned only to be read: compared, used as a condition, measured with `len` or `cap`, returned when it holds `errors.New("…")` or a verb-free `fmt.Errorf("…")` that nothing reassigns and that no other package-level declaration in its directory shares a name with, passed to a call that cannot run your code or write through its argument (`strings.Join`, and the `slices` and `maps` functions `Contains`, `Index`, `Equal`, `Compare`, `BinarySearch`, `Max`, `Min`, `IsSorted`, `Clone`, `Keys`, `Values`, `All`), or ranged over by a loop that only reads what it binds; a field or element of it counts the same way. Passing it to any other call, binding or returning it, putting it in a literal, calling a method on it, or taking its address keeps the flag refused. A reached function or test that touches process-wide state keeps the flag refused too: `os.Setenv`, `Unsetenv`, `Clearenv` or `Chdir`, `flag.Set`, the `net/http` defaults, `log.Set*`, `slog.SetDefault`, `signal`, `rand.Seed`, `runtime.GOMAXPROCS` or `SetFinalizer`, `debug.Set*`, `otel.Set*`, Prometheus registration, `expvar.Publish`, `viper.Set*`, `zerolog.SetGlobalLevel`, `zap.ReplaceGlobals`, `sql.Register` and `gob.Register`. A global value such as `flag.CommandLine` or `http.DefaultTransport` may only be asked (`Parsed`, `NArg`, `Arg`, `Name`, `Clone`, `String`, called at once, or compared with `nil`); it may be bound once by a type assertion (`t, ok := http.DefaultTransport.(*http.Transport)`) when every use of `t` is such a question too. A test
+  that reaches the read through the helper goes whether or not it also writes a store of its own; one that never touches the helper and pins the flag itself keeps its own setter, and a subtest that reaches the read
+  deletes its whole parent test. When the value that stays is `true`, tests that never set
+  the flag are not touched and the flag stays refused.
 - **Test code**, judged only for a call in test code, is in Go a `_test.go`
   file or a file under `testdata/`, and a method whose receiver type no
   production code can make a value of: the type is unexported, and named
@@ -2260,7 +2276,14 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
      - reads `.constructor` but for `.name`, a comparison, a `const` only
        read, or a static of the class (`this.constructor.findMatches(…)`,
        any name that `Object`, `Function` and `Reflect` and their
-       prototypes do not have);
+       prototypes do not have). A `const ctor = o.constructor` is also fine
+       when every use of it is a `===`/`!==` operand or a `ctor.prototype`
+       that is itself only compared, asked `hasOwnProperty(…)` or
+       `isPrototypeOf(…)` directly, or handed to a function of the same file
+       whose parameter is only ever the argument of
+       `Object.prototype.toString.call(…)` (the is-plain-object idiom);
+       called, constructed, handed on, returned, spread, written or bound
+       again, it still counts;
      - reaches Node's module registry: `require.cache` (but
        `Object.keys(require.cache)` and `delete require.cache[key]`),
        `require.main` (but `require.main === module`), `module.children`,
@@ -2371,7 +2394,12 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    (`<T extends boolean | string>(f: Feature<T>) => T | undefined`; not
    `<T extends boolean = any>`, which a bare reference instantiates as `any`); an
    unconstrained type parameter, `any`, `unknown` or an alias of another file
-   proves nothing. That holds only
+   proves nothing. The type is evidence only where the compiler checked the
+   value against it, so it proves nothing when the value holds a type
+   assertion anywhere (`impl as any`, `<any>make()`, `c ? a : (b as any)`,
+   `(k) => load(k) as any`; `as const` is no such assertion), or a
+   `@ts-ignore` or `@ts-expect-error`, or the file is `// @ts-nocheck`.
+   `satisfies` and `!` keep it. That holds only
    when the whole annotation is such a function type, or a union of them with
    `null` or `undefined`: a function type inside a union with anything else
    (`((k: string) => Promise<boolean>) | ((k: string) => boolean)`), a generic
@@ -2420,6 +2448,13 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    `const r = t.isOn(f); return r === undefined ? true : r`). It returns a
    Promise only when a read it makes does, so it counts only when one of
    those reads would itself be refused for a Promise.
+   A function value under `as`, `satisfies`, `!`, `<T>(…)` or parentheses
+   (`isOn: ((flag) => …) as Client["isOn"]`) is judged as the function it
+   wraps, for a relay and for any other declaration: these are erased when
+   the code is compiled, and their type is not taken as evidence either way,
+   so an `async` function under a cast still counts. A type assertion also
+   keeps a declared function type on the name from vouching for the value
+   (above).
    Every name a destructuring or a parameter declares counts as a value
    handed in, which may be anything, whatever the pattern: `{ enabled }`,
    `{ a: enabled }`, `[enabled]`, `[...enabled]`, a nested pattern, one with
@@ -2440,11 +2475,33 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    long as the project's own type-check passes. Where the type-check is
    switched off or may have let an untyped value through, the type proves
    nothing: a file marked `// @ts-nocheck`, a hook body holding
-   `@ts-ignore` or `@ts-expect-error`, and a hook that returns (directly,
-   through a `const` of its body, a spread or the member itself) a value
-   from an import whose module declares no types (an untyped JavaScript
-   module, or a package that is not installed or ships no types) or
-   `useContext` of a context created without a type argument or with `any`.
+   `@ts-ignore` or `@ts-expect-error`, and a return type naming `any` or
+   `unknown`. What the hook returns must also be a value the compiler
+   checked against that type, so only these count, through parentheses,
+   `!`, `satisfies`, a ternary's arms and either side of `&&`, `||` and `??`: an object
+   literal with no computed or escaped key, getter or setter, and no other
+   entry that mentions `this` (its `enabled` a function that is not `async`,
+   a generator or generic and returns only literals, comparisons, `!`,
+   `typeof` or arithmetic, or a `const` holding such a function, or a
+   top-level function of the file; each spread judged like a returned
+   value); a literal; a `const` declared in the hook's own body with a type
+   naming no `any` or `unknown`, holding one of these, that the body only
+   returns or reads members of; and a call of a hook proven the same way.
+   Each of these is a new object on every call, so no other code can reach
+   the one a reader destructures. A `const` of the module or one imported,
+   holding the object every call returns, proves nothing: any code that
+   gets hold of it (`Object.assign(useInfos(), patch)`, a namespace import,
+   `import.meta.glob`) could replace the member unchecked. Neither does a
+   hook whose file calls `eval` or `Function`. Anything else proves
+   nothing: a parameter, a `let`, a `declare const` (it has no value the
+   compiler checked), a global (`JSON.parse(raw)`), a member read
+   (`store.infos`), `useContext(…)` (no provider's `value` is checked
+   against the context's type here), a function of an installed package (its declaration file
+   may not be the one your compiler uses), any other call, and a type
+   assertion anywhere in the value (`loaded as Infos`, `<Infos>loaded`,
+   `c ? typed : (loaded as Infos)`, a `const` it returns, a function it
+   hands out) or around the hook itself (`const useInfos: UseInfos =
+   (() => loaded) as UseInfos`); `as const` is none.
    A JavaScript file, a declaration file, an optional member, a `let`, a
    renamed or defaulted binder and an optional call prove nothing either. The same holds for a name destructured from a
    parameter under its declared type (`({ enabled }: { enabled: (key:
@@ -2570,6 +2627,23 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    a module handed on through a value the action does not follow back (an
    array built first and spread into a package's function later) is counted
    only when a copier is spelled by name.
+
+   A method-call write onto a value a package made is not such a write
+   (`intro.set(withTiming(1))` with `const intro = useSharedValue(0)`). Its
+   receiver must be bound by a `const` (the name, or a binder of its
+   destructuring pattern without a default) whose value is a plain call
+   (no `?.`, no type arguments) of a name imported, as a value, from a
+   package outside your repository, by the test that lets an `export *`
+   from a package be skipped ("Declared in another file"). Every argument of that call must be a number,
+   `true`, `false`, `null`, or an arrow or function expression whose every
+   free name is such a package import, with no `this`, `arguments`,
+   `import()`, `import.meta`, `new.target` or string in it: a string can
+   name a module to a loader. Every other use of the binding must be the
+   object of a member access (`intro.get()`), or an argument, or an element
+   of an array argument, of a call of such a package import
+   (`useEffect(fn, [intro])`). A return, an assignment, a shorthand
+   property, an export, JSX, or a call of a function of your repository
+   keeps the write counting.
 
    A call through a namespace import or a `require` of the module
    (`labs.isSet('k')` with `const labs = require('../shared/labs')`) is
@@ -2908,16 +2982,6 @@ be followed. The evidence is any one of these:
   (`@launchdarkly/node-server-sdk`, ConfigCat's `getValueAsync`) are deliberately
   not on the list;
 - the call reaches a declaration in your repository annotated `boolean` (or `boolean | undefined`);
-- the wrapper returns a call through a React context created in the same file:
-  `ctx.isEnabled(k)` with `const ctx = useContext(Ctx)` (or `useContext(Ctx)!`),
-  `useContext(Ctx).isEnabled(k)`, or `isEnabled(k)` with
-  `const { isEnabled } = useContext(Ctx)`, where `const Ctx = createContext<T>(…)`
-  comes from React and every member of that name in `T` (an object type, an
-  interface or type alias of the file or of a relative import, or a class of the
-  file) is declared, not optional, to return exactly `boolean`
-  (`createContext<{ isEnabled: (k: string) => boolean } | undefined>(undefined)`).
-  A context with no type argument, typed `any`, or typed by a package's type, is
-  not evidence;
 - the wrapper declares its own return type as `boolean` or another primitive or
   literal type (`boolean | undefined`, `'on' | 'off'`), on the function or on the
   `const` it is assigned to, or, in a JavaScript file, by a JSDoc `@return {boolean}`.
@@ -3313,6 +3377,79 @@ known value (`toggles['a' + 'b'] = …`, `toggles[parts.join('-')] = …`,
 **A map written through a dynamic key anywhere is never eligible.** A Redux
 reducer such as `state.featureToggles[action.key] = action.value` may write the
 flag whatever its key is, so the run refuses the flag when it finds one.
+
+Two such writes are let through, because they are overrides that do nothing
+once the flag is gone:
+
+* a plain `=` write whose key comes only from outside your code: a
+  `URLSearchParams` the same file builds (its `get`, or the key and value its
+  `forEach` hands a callback), `location.search` and the other parts of
+  `location`, `localStorage.getItem`/`sessionStorage.getItem`, or
+  `process.env`. It may pass through `const` bindings, a `for … of`, array
+  destructuring and string methods that only take characters from it
+  (`substring`, `slice`, `split`, `trim`, `toLowerCase`, …), never a
+  concatenation, a `replace` or a call to a function of yours (a storage
+  wrapper such as `store.get(…)` keeps the refusal unless you declare it in
+  [`trusted-sources`](#flag-maps-trusted-sources)). A string literal mixed
+  in (`getItem('t') || ''`) must not hold the key;
+* a write in a test helper whose key is a parameter, or a list in one
+  (`withToggles({ enable: ['a', 'b'] })`), when the helper lives in a test
+  file or a `test`/`tests`/`__tests__`/`testing` directory, and every mention
+  of its name in the checkout is its one declaration, an import or re-export
+  that does not rename it, or a direct call passing string literals. None of
+  those calls may pass this flag's key.
+
+Once a write is let through, every read of a listed map by a key the line does
+not spell must be one the run can follow too: a key from outside your code that
+is only compared, as the whole condition of an `if` holding the override
+(`if (state !== featureToggles[key]) { featureToggles[name] = state; }`), or
+the elements of a `const` array of the file that is only iterated
+(`required.every((t) => featureToggles[t])`). Any other such read refuses the
+flag.
+
+<a id="flag-maps-trusted-sources"></a>**A getter of your own can be declared an
+outside source** (`trusted-sources`). A storage wrapper that reads
+`localStorage` through your own class (and falls back to memory) is a call to a
+function of yours, so the run cannot tell that its result is text a person set.
+Name it by its receiver and method, joined by a dot:
+
+```yaml
+with:
+  flag-maps: featureToggles
+  trusted-sources: store.get
+```
+
+A write keyed by the result of `store.get(…)` then counts like one keyed by
+`localStorage.getItem(…)`, and the same bindings and string methods carry the
+key to the write. The receiver's first name must be bound by an import in that
+file (not a local, a parameter or a second binding). What the call is handed is
+not judged: it names the storage slot, not the key. On your word, not a proof:
+if the getter can return a key your program chose, a wrong declaration
+produces wrong removals.
+
+**Generated data files are listed, not counted.** A file in a data format
+(`.txt`, `.yaml`, `.yml` or `.toml`) that declares itself generated does not make
+the key count as still spelled after the fold, provided every spelling
+of a listed flag map's name in the checkout (any file type, as an identifier or
+inside a string) is one the run can prove reads it by a literal key: `map['key']`
+or `map.key` in a parsed code file, with no non-literal index right after it; the
+map's own declaration, or an import or export specifier of exactly its name; or a
+TypeScript type; a literal read counts only where its value is used (a test, an operand, an argument, a returned or assigned value), so a call on it (`map.get(k)`, `(map.get as any)(k)`, `map.get!(k)`), `new`, a further member or index, an assignment to it, `++` and `delete` are not reads; a name written through an escape (`\u0054`) counts as a spelling, and a file that is not UTF-8 text (or holds a NUL byte, in a code file) declines. A destructure, an alias, a parameter of that name, a bare
+reference, an argument, a spread, a string spelling, or any spelling in a file the
+run does not parse may read the map by a key taken from any file the program
+loads. A map name assembled at run time (`'feature' + 'Toggles'`) is not seen: that is a limit of this check, so keep a distinctive name
+in `flag-maps`. The data file is then judged like a hand-written
+one. It declares itself with a comment, in the comment syntax of
+its type (`#` for YAML and TOML), whose first words are `Code generated … DO NOT
+EDIT.`, `@generated`, or `This file was automatically generated` /
+`auto-generated` / `autogenerated`, in the first lines; with a `.gen.` part in
+its name; or by your `.gitattributes` marking it `linguist-generated`. The run
+never edits one. The pull request lists each as needing regeneration, and
+removing the flag from its source is yours to do. A mention elsewhere in a file
+(a sentence, a comment further down, a string) does not make a file generated.
+A generated file that holds code or declarations (TypeScript, a `.d.ts`,
+JavaScript, Vue, Svelte, HTML, Go), a JSON file, or a CI workflow file is judged
+exactly like a hand-written one.
 
 **What this cannot see:** a key built from pieces at runtime and never spelled
 whole anywhere (a template, a concatenation or a join that reaches the map by a
@@ -3889,7 +4026,23 @@ refuses:
   `setMock`, with or without a factory), however the mock object is reached
   (`vi`, `jest`, `vitest`, `import { vi as v }`, `const { mock } = vi`,
   `vi.mock<typeof import("./client")>(...)`, Bun's `mock.module`), and
-  `enableAutomock()`. A
+  `enableAutomock()`. A module mock of the module declaring the flag's key
+  constant (or a barrel forwarding it) is the exception, even when that
+  module holds the client too: it does not refuse, and the pull request lists
+  the test instead (see [Declared in another file](#declared-in-another-file)).
+  So is a module mock of any other route module (the accessor's, a client's,
+  a hook's), when it is the runner's own call (`vi.mock`, `vi.doMock`,
+  `jest.mock`, `jest.doMock`, `jest.unstable_mockModule`, `jest.setMock`,
+  `mock.module`, typed or not), names the module by a literal the resolver
+  reads there and that every runner alias and `moduleNameMapper` entry
+  matching it sends to the same file, and builds the module without the
+  original: no factory (and no `__mocks__` file beside the module), a factory
+  taking no parameter that loads nothing, or `setMock`'s object loading
+  nothing. The flag is removed, the mock is left as it is, and the test is
+  listed in the same section of the pull request, once per file and module.
+  A mock spelled any other way, one an alias may send elsewhere, a manual
+  mock, `{ spy: true }`, and a factory handed or loading the original still
+  refuse, as below. A
   factory returning an object that only spreads the real module and
   replaces exports the read does not go through is fine. The real module is
   the factory's own argument (`...(await importOriginal())`) or
@@ -4016,7 +4169,12 @@ an object key, `options.require?.length`, `(rule.require ?? []).every(…)` and 
 declaring its own `require` are none), SystemJS's
 `System.import`, webpack's `__non_webpack_require__`, any `eval` or `Function`
 (code built from a string, `globalThis["eval"]` and a computed member of the
-global object whose value is called, too; an `eval` method of a value the file
+global object whose value is called, too; a function's `constructor`, which is
+`Function`, put to any use but a comparison, `typeof`, a `switch` value or a
+`.name` read, `(() => {}).constructor(source)`,
+`fn["constructor"]` and `const { constructor } = fn` included;
+`Function.prototype` held as a value, or read for a named member other than
+its `constructor` such as `Function.prototype.toString`, is none; an `eval` method of a value the file
 binds itself, such as `redis.eval(script)`, is none, unless it is reached
 through `defaultView`, `contentWindow` or another window), the global object
 handed on or copied (`window.top` or `window.self` included; a plain
@@ -4027,7 +4185,12 @@ library, `t.mock.method(globalThis, …)`, `expect(window)`,
 not called and `Reflect.set`/`has`/`deleteProperty` with it, `globalThis.fetch.bind(globalThis)` (or `originalFetch.call(globalThis, …)` on a `const`
 copy of it), `const { setTimeout } = window`
 and a `const` copy, `const host = globalThis as …`, whose every use is one of
-these are fine) and a
+these are fine, and so is the global object handed, as an argument or as a
+parameter's default, to a function the file declares whose parameter is only
+ever the receiver of a direct `dispatchEvent(…)`, `addEventListener(…)` or
+`removeEventListener(…)` call, as in
+`function send(type, target = window) { target.dispatchEvent(new Event(type)) }`;
+held in an object, such as `{ opener: window }`, it still counts) and a
 runner's loader (`importActual`, `requireActual`, `importMock`, `requireMock`)
 anywhere but as `vi.importActual("./x")` called directly with a literal on
 `vi`, `jest` or a name imported for one, or a module mock factory's parameter
@@ -4043,7 +4206,14 @@ the flag, since the module it loads or mocks may be the client. A specifier
 built only from literals (`"./cli" + "ent"`, a template whose parts are
 literals, `["./a", "b"].join("/")`, `path.join(__dirname, "client")`) is read
 as the path it builds, like a literal one, whether or not the test spells the
-module's name, and so is a module mock's (`vi.mock("./cli" + "ent", …)`). A name
+module's name, and so is a module mock's (`vi.mock("./cli" + "ent", …)`). A
+conditional whose every branch is a string literal (or such a conditional:
+`native ? "./storage.ts" : "./storage.web.ts"`) given to `require`, `import()`
+or a runner's loader is read as a load of each branch; any other branch keeps
+it computed. A generic loader call written as an object property's value
+(`{ g: jest.requireActual<typeof import("./x")>("./x").g }`), which the parser
+reads as two comparisons, is parsed again on its own and read as that load
+when the parse is one clean call with such a specifier. A name
 is read only through the declaration in scope where it is used. Loads are read from the parsed file, so a string or a
 comment that only spells `import(name)` is none; a file that does not parse is
 read by its text. A relative import of a data file (`../swagger.json`, styles,
@@ -4133,6 +4303,18 @@ no return type written or exactly `Promise<boolean>`. Its own tests go with
 it, and a test that drives it refuses the flag, as for a synchronous wrapper.
 A class's or an object's `async` method, and one returning such a read, is
 not inlined.
+
+A wrapper's own test is deleted only when no test file that could share a module
+registry with it uses the wrapper's object. A spy, mock or write in another
+test file is set aside only when the file holding the test runs in a registry of
+its own, and the Action never infers that for any runner (Jest's `runner` option, Vitest's
+`isolate`, `singleFork`, `threads: false`, a pool, a command only your CI runs or a
+configuration at any name can each switch it off, and none of that can be ruled out
+from the repository). It is isolated
+when you set `isolated-test-mocks`, or when you name the file in `isolated-test-files`. Any other test is kept and listed
+in the pull request. A test file any other file of the checkout names, by path or file
+name, is never set aside either, since a configuration that names it may run it as a
+setup file of the others.
 
 TypeScript's class types are structural. Anything with the same members can
 stand in for a class, so a written type proves nothing on its own. The
@@ -4578,7 +4760,10 @@ a statement label, a record field or any other place that is not an
 expression, a call made only for its value that is the whole body of a
 braceless `if`, `else`, `for`, `while` or `do`, a labelled statement or the
 only statement of a `case` (deleting it would hand its place to the next
-statement), and every call in a library with `part` files or in a part.
+statement), and every call in a library with `part` files or in a part,
+except a private wrapper (`_enabled`): declared in the library file itself, it
+is inlined there when every part parses and none spells its name, since only
+the library and its parts can call it.
 
 A class anything in the repository extends, implements or mixes in, that is
 `abstract`, `sealed`, `interface` or a `mixin class`, or that itself has an
@@ -6013,9 +6198,59 @@ whose lambda has, among its top-level `&&` conditions, `t.Namespace ==
 field of `typeof` entries nothing else touches. A type a source generator
 adds to that namespace is not seen.
 
-Served `false`, the flag is **refused**, with the file and line named. The
-gated action can't be reached then, but deleting it reaches routes and tests
-this run can't see, so that's left to you.
+Served `false`, the gated code can never run, so it is **deleted** when this
+run can prove that nothing else needs it, and the flag is refused, naming the
+file and the first thing outside the proof, otherwise. The attribute may be on
+an action (a method of a class) or on a controller class that derives from
+nothing but `Controller` or `ControllerBase`, is not `partial`, `abstract`,
+`static`, generic or nested, and shares its file with no other type.
+
+* An action goes with its attributes and doc comment, and so does every
+  private method with no attribute of its own that only deleted code uses
+  (repeated until nothing more qualifies). Its name, and its route name if it
+  has one, must be spelled nowhere else but in tests this run deletes: no other
+  call, `nameof`, string or `cref`. A private field or constructor parameter
+  that nothing reads any more is listed in the pull request, not deleted.
+* A controller goes whole, with its file. Its name must be spelled nowhere else
+  but in tests this run deletes and in a registration that names only it
+  (`services.AddScoped<C>();`, deleted). Types only the controller used are
+  kept and listed as now unused.
+* A test is deleted only when the deleted code is its only subject: a test
+  method taking a `SutProvider<C>` whose every use of `.Sut` is a call of the
+  deleted action (any member, for a deleted controller), or a test of the gate
+  attribute itself that the run recognises. A test class left with no test
+  goes whole when the rest of it is private helpers. Any other string, call or
+  route that spells the deleted code refuses the flag. So does a test that may
+  reach the deleted endpoint over HTTP: an HTTP-verb call (`GetAsync`,
+  `PostAsJsonAsync`, `SendAsync` and the like) in a test file whose address is
+  not a string literal, or is a literal that could be one of the deleted
+  code's routes. The refusal says to delete that test by hand.
+* An action is deleted only when its controller's bases are `Controller`,
+  `ControllerBase` or plain classes of your repository that declare no member of
+  that name; a controller that lists an interface (or any other base) refuses,
+  and so does any interface of your repository with a member of that name.
+* The action's name must not be spelled on anything that could be the deleted
+  code: a controller with a subclass in your repository, an action named like a
+  member of `Controller`/`ControllerBase` (`Redirect`, `View`, `Ok`, ...), any
+  call, member access or `nameof` of the action's name on any receiver (but a
+  test's `SutProvider<Other>.Sut`, or `Other.Name` as in `nameof`, of another class), an
+  extension method of that name, and a `using` (or `global using`) alias that
+  names the controller all refuse the flag.
+* The controller's name (and, for a whole controller, its name without the
+  `Controller` suffix; for an action, `.Action`) must not appear as a whole
+  word inside any C# string literal outside the deleted code (`Type.GetType("App.C")`,
+  `"C.Action"`), nor in any other text file of the repository (`.cshtml`,
+  `.razor`, `.json`, `.xml`, `.config`, `.csproj`, ...). C# comments are exempt.
+  And `Controller`/`ControllerBase` count as the MVC base types only while your
+  repository declares or aliases no type of either name.
+* A client outside your C# code that calls the removed endpoint by URL (a
+  script, a health probe, a front end) was already turned away by the gate; after
+  the removal it gets a 404 instead. Only the status code changes, and the run
+  does not look for such clients.
+* A kept action whose route is `{id}/{field}` or similar can answer a URL that
+  the deleted gate used to turn away; the run does not model that.
+
+Everything deleted is listed in the pull request.
 
 An attribute with more than one argument (`[FeatureGate("a", "b")]`,
 `[FeatureGate(RequirementType.Any, "a")]`) is left alone, since what remains
@@ -7261,6 +7496,17 @@ as before. The negated forms count too in Ruby, PHP and Swift:
 `$this->assertNotTrue(true)`, `assertNotFalse(false)`, `assertNotSame`/`assertNotEquals`
 of two equal literals, and `XCTAssertNotEqual(true, true)`.
 
+In Python, a test whose only assertions are `assert False` written by the fold from
+`assert <read> is True`, `assert <read> is False`, `assert <read>` or `assert not <read>` (the
+read being the call handed the flag's key) is deleted whole, with the comment directly
+above it, and listed in the pull request. Besides that assertion the test may hold only the
+read's own setup: assignments of a literal, a name, an attribute chain, a container of those or a
+constructor (`user = UserFactory()`), and a docstring. Any other statement (a call such as
+`check.equal(...)`, `resp.raise_for_status()`, `obj.full_clean()` or an imported helper, a `with`, a loop,
+a condition) keeps the refusal, as do a skipped or parametrized test or class, a CRLF file, and a test whose
+deletion would leave a class or the module with no test, a helper or constant of the file unused, or its name
+spelled elsewhere in the checkout.
+
 In Ruby, PHP and Swift, a test whose only assertions are ones the removal made fail is
 deleted whole instead, and the pull request lists it by title among the tests testing
 the branch being removed. That is an RSpec `it`/`specify`/`example`/`scenario`, a
@@ -7693,7 +7939,7 @@ behaviour above: the declaration is left in place and nothing is deleted.
 | Language | Read forms resolved |
 | --- | --- |
 | C# | A `const string` in a class, struct, record or interface, including one nested in another type (`FeatureFlags.Checkout.NAME`, spelled from the outermost type). `Owner.NAME`, with `Owner`'s namespace enclosing the reader or imported by a `using` in the file, in the enclosing namespace block, as a `global using`, or as a `<Using>` item in a project file; `Alias.NAME` under `using Alias = Ns.Owner;` at file level (or `global using`, or a project `<Using Alias="...">`); bare `NAME` under `using static Ns.Owner;` at file level. The read is the first argument of a `BoolVariation(...)` call, of an awaited `GetBooleanValueAsync(...)`, or of an accessor you named. A read spelled with its namespace from the global namespace down (`Ns.Owner.NAME`) is resolved too, when nothing nearer can bind the first part: no namespace or type of that name inside an enclosing namespace, no `using` alias of it, no imported type of it and no type of it in the global namespace. A file that spells the owner both ways (`Ns.Owner.NAME` and `Owner.NAME`), `global::Ns.Owner.NAME`, a `partial` owner, and a constant declared `static readonly` are left alone, and the declaration is kept. A type taken whole keeps every key constant it owns, since reflection reaches a constant without spelling it: `typeof(Owner)` (but not as a logging category, `GetLogger(typeof(Owner))`, `ForContext(typeof(Owner))`, `CreateLogger(typeof(Owner))`), `nameof(Owner)`, `Owner` as a type argument (`All<Owner>()`, but not a logger's or an equality contract's: `ILogger<Owner>`, `Logger<Owner>`, `CreateLogger<Owner>()`, `ForContext<Owner>()`, `IEquatable<Owner>`, `IComparable<Owner>`), or a string holding its qualified name (`Type.GetType("Ns.Owner")`, `"Ns.Owner, Assembly"`, `"Ns.Outer+Owner"`) or exactly its simple name (`t.Name == "Owner"`), in any file, the owner's own included, each refused as `unsupported-form`. The same holds for an outer type of a nested owner, a repository type deriving from the owner, and, except in a string, an alias of either. Types are matched by name, so a same-named type in another namespace keeps the declaration too. In a Razor view, XAML, VB, F# or other .NET file the Action does not parse, any spelling of one of those types not followed by a member access (`typeof(Owner)`, `GetType(Owner)`, `typeof<Owner>`, `{x:Type local:Owner}`, `"Ns.Owner"`) keeps it the same way; `Owner.OTHER` there reads only `OTHER`. Not seen: a name assembled from parts (`"Ns." + name`), escapes in the string, `GetType()` on an instance, a scan of every type (`assembly.GetTypes()`), and a derived type outside the checkout |
-| Dart | A top-level `const` or `final`, or a `static const`/`static final` member of a class, mixin or extension type. Bare `NAME` through an `import` of the declaring file (a relative URI or `package:` of the reader's own package), `show` and `hide` honoured; `p.NAME` through `import '...' as p`; `Owner.NAME` and `p.Owner.NAME` for a member. The read is the first argument of a non-null-aware `boolVariation(...)` call or of an accessor you named. A read through a re-exporting library, a conditional or deferred import, another package of the repository, a typedef, or from a `part` file is left alone, and the declaration is kept. A file that imports or exports `dart:mirrors`, the declaring file included, keeps every key constant of the run, refused as `unsupported-form`: `reflectClass(Owner).declarations`, a library's top-level constants through any class of it, and `currentMirrorSystem().libraries` all reach a constant without spelling it. An import the fold leaves unused is removed, and a `show` naming the deleted constant is trimmed |
+| Dart | A top-level `const` or `final`, or a `static const`/`static final` member of a class, mixin or extension type. Bare `NAME` through an `import` of the declaring file (a relative URI, `package:` of the reader's own package, or `package:` of another package of the repository that pub resolves there: see below), `show` and `hide` honoured; `p.NAME` through `import '...' as p`; `Owner.NAME` and `p.Owner.NAME` for a member. The read is the first argument of a non-null-aware `boolVariation(...)` call or of an accessor you named. A read through a re-exporting library, a conditional or deferred import, another package of the repository pub is not proven to resolve there, a typedef, or from a `part` file is left alone, and the declaration is kept. Another package of the repository is followed when the reader's `pubspec.yaml` names it under `dependencies`, `dev_dependencies` or `dependency_overrides` and either the reader's package belongs to a pub workspace (it lists `workspace:`, or says `resolution: workspace` and the nearest `pubspec.yaml` above it lists it) with a member of that name, or it gives a literal `path:` inside the repository whose `pubspec.yaml` has that `name:`. An override of the name in any `pubspec.yaml` or `pubspec_overrides.yaml` of the repository (whatever its value, and ignored files included), the name declared from any source other than a literal `path:` (hosted, git, sdk) by a package outside the pub workspace holding it (a declaration by the root of a pub workspace, or by a package its `workspace:` list names, is not counted when every member says `resolution: workspace` and exactly one has that name), a `pubspec_overrides.yaml` beside any pubspec involved, a nested workspace, a workspace entry written as a pattern and two members of the name leave it unresolved. A conditional export (`export 'a.dart' if (dart.library.io) 'b.dart';`) brings every alternative's names. A read in a library that has `part` files is resolved only when none of its parts spells the constant's name or its owner's, and every part parses; an import the parts still use stays. A file that imports or exports `dart:mirrors`, the declaring file included, keeps every key constant of the run, refused as `unsupported-form`: `reflectClass(Owner).declarations`, a library's top-level constants through any class of it, and `currentMirrorSystem().libraries` all reach a constant without spelling it. An import the fold leaves unused is removed, and a `show` naming the deleted constant is trimmed |
 | Go | A package-level `const` declaring one name with a plain double-quoted string, typed (`const NewCheckout Key = "..."`) or not, alone or as one entry of a `const ( ... )` block. Bare `NAME` in any other file of the same package (the same directory and the same `package` clause, test files of that clause included); `pkg.NAME` for an exported constant from another package of the same module, or of another module of the repository that imports it as described in [Go workspaces](#go-workspaces-and-modules-that-import-each-other), where `pkg` is the import's alias or, for an unaliased import, the package clause, which must then match the import path's last segment (a `/vN` segment or `.vN` suffix dropped) so the import can be removed once its last use folds. An external test package (`package flags_test`) is another package and reads it the same way. The read is the first argument of a `BoolVariation(...)` call, the second of an OpenFeature `Boolean(ctx, ...)` call, the first or second of an accessor you named, or the slot you named for an accessor written with its key's index (`GetFlagEnabled[2]`), in a call with no comment among its arguments. A package-level `var NAME = NewBoolFlag("key", fallback)` (a call to a plain function name or `pkg.Name` whose first argument is the key as a double-quoted string, alone or one entry of a `var ( ... )` block) is a flag handle only when the constructor is one function declared in your repository, with no type parameters and an unnamed result, whose first parameter is the key as a `string` that the body only reads, and whose other parameters, if it has any, include a `bool` (a constructor taking only an int, a string or a JSON value besides the key builds another type of flag). Its last statement must be its only `return` (a function literal's aside), returning `T{…}` or `&T{…}`, or a local declared once at the top of the body as `f := T{…}` or `var f = T{…}`. `T` must be a struct type declared in your repository with no embedded field, and the literal must set every field: the key parameter in exactly one, and in each of the others only a parameter declared `bool` or a literal that is not a string or a rune (`true`, `false`, `nil`, a number). A field of any other type could be the one your reads use, so a named string type, a `[]byte`, a struct or a string literal keeps the handle. After its declaration the local may only be read field by field (`f.name` as a value) and returned: assigning it or a field, taking an address, calling a method or using a method value, or handing the whole local to anything keeps the handle. Anything else the constructor does is allowed: registering the flag in a store or a fallback map, or logging it. Deleting the declaration then skips the rest of that body for this flag only, and the pull request lists each such handle, since code that lists or counts every registered flag (a test asserting the set, say) sees one fewer. Such a constructor must still run for another key, so another package-level `var` of the same package must be initialised by a call of it, outside test files, cgo files and files with a build constraint; a handle that is its last such call is kept as `constructor-last-call`, since nothing would run the rest of its body any more. And when anything in the repository still mentions the key after the rewrite, the whole removal is refused, since that code may depend on what the constructor did for it (an `init` checking the store for the key, say). The handle's own call may not call anything or receive from a channel in its other arguments (`NewBoolFlag("key", Default())`, `<-ready`), since deleting it would stop that running; a conversion to a basic type (`bool(x)`) and a function listed in `side-effect-free-calls` are allowed, and any other is kept as `handle-argument-call`. A constructor from a dependency or the standard library, or one not declared exactly once, is kept as `constructor-unresolved`, and one outside the rules above, or in a package that declares its own `bool` or `string`, as `constructor-unproven`, each reported at the declaration. A handle is read as `ff.BoolFlag(ctx, pkg.NAME)` through an accessor you named and resolved the same way, so a handle of another type (`NewIntFlag`, `NewStringFlag`) read through its own accessor is a `not-a-read` mention that keeps it; a handle handed to a local closure that only forwards it (`boolFlag := func(f featureflags.BoolFlag) bool { return flags.BoolFlag(ctx, f) }`, then `boolFlag(featureflags.NAME)`) is read as the accessor call the closure stands for, and the closure is deleted once no call is left; that holds when the closure's body is just that one call with its parameter as the key (the receiver and other arguments names, selectors or literals, the call on one line, no comment), every other mention of the closure in the function is a direct call with one argument (not reassigned, not handed on, not under `go` or `defer`), and each name the body reads means the same thing at the call; otherwise the call stays a `not-a-read` mention that keeps the handle; a file that also mentions the handle in a way that keeps it (`NAME.Fallback()`, a registry) is left untouched, closure included; `NAME.Fallback()` returns the constructor's default, which is neither the flag's value nor something the tool proves from your code, so it is kept as `handle-fallback` at that call; the handle must not be mentioned anywhere else in its file (`not-a-read`), and any assignment, address-of, method call or other use of it elsewhere keeps it. Left alone, and the declaration kept: a constant in a `const ( ... )` block that uses `iota` or has an entry with no value (removing one entry could change the others, since `iota` counts entries and an entry with no value repeats the one above), a `var`, a raw string, a read from a file of another module (one with its own `go.mod`) unless every build of it reads this repository's copy (see [Go workspaces](#go-workspaces-and-modules-that-import-each-other)), a read through a dot import, a qualifier or bare name a local variable, parameter or constant shadows (any spelling of it in the file), a file that also declares a local or parameter named like the import's qualifier anywhere, any other use of the name (a log line, a map entry, a typed key's method), a read under `go` or `defer`, a discarded read whose arguments call something or receive from a channel, one in parentheses, or one in an `if`, `switch` or `for` header, and any read in an external test package that declares a named `Example` function. An example function named after the constant (`ExampleNewCheckout`, `ExampleNewCheckout_suffix`) in a test file of its package keeps the declaration, since `go vet` resolves that name. A second package-level declaration of the name in the same package, such as one per build constraint (`keys_linux.go` beside `keys_darwin.go`), keeps both (`name-not-unique`). Strings, comments and other file types are not mentions: Go cannot reach a constant by name at run time. An exported constant is deleted once every read in the repository has folded, as it is when it is read only in its own file, so if your module is a library other modules import, read the deletion in the diff before merging. A declaration kept by another file's mention (a test seeding a store with it, say) keeps only itself: Go cannot assign a constant, so the reads of it in its own file still fold, and the pull request lists the mention that kept it |
 | Java | `Owner.NAME`, with `Owner` in the same package or imported (`import pkg.Owner;`, `import pkg.*;`); bare `NAME` under `import static pkg.Owner.NAME;` or `import static pkg.Owner.*;`. The read is the first argument of a `boolVariation(...)` call or of an accessor you named |
 | Kotlin | `Owner.NAME` for a `const val` in a top-level `object`, or in the `companion object` of a top-level class (`Owner` is the class; `Owner.Companion.NAME`, or `Owner.Keys.NAME` for a companion named `Keys`, works too), with `Owner` imported or in the same package. A star import of another package (`import androidx.work.*`) beside the read leaves it alone, except when `Owner` is imported by name: that import wins over any star import, so the read is still followed unless a package or class the star import names in your repository declares something called `Owner`. Bare `NAME` (or its `as` alias) under `import pkg.Owner.NAME`, `import pkg.Owner.Companion.NAME` or `import pkg.NAME`, or in the same package for a top-level `const val`. The read is the first argument of a `boolVariation(...)` call, of an OpenFeature `getBooleanValue(...)` call in a file that imports something from `dev.openfeature` (in any other file, a same-key `getBooleanValue` refuses the flag), or of an accessor you named. A subclass of the class can read a companion's constant without naming it, so a constant read that way is kept |
@@ -7752,29 +7998,72 @@ slot's name installed on `Object.prototype`, which the write itself would
 call.
 
 A test that replaces the module declaring a TypeScript or JavaScript key
-constant, or a module re-exporting from it, refuses the flag (`unsafe-rewrite`,
-naming the call): `vi.mock("./keys", () => ({ K: "other" }))`, the same with
-`vi.doMock`, `jest.mock`, `jest.doMock` or `jest.unstable_mockModule`,
-`jest.setMock`, a mock of a specifier that is not a literal, and a mock with no
-factory that loads a `__mocks__` file beside the module. Under such a test the
-read sees another key, so folding it as this flag's would change what the test
-exercises. By default this holds for a test that never reaches the read too:
-whether a mock acts only in its own test file depends on how your runner is
-configured, which cannot be proven from the repository alone. A mock with no
-factory and no `__mocks__` file keeps the constant's value and changes nothing.
+constant, or a module re-exporting from it, does not stop the removal: the flag
+is removed and the pull request lists each such test, with the line and the
+module it replaces, for you to check. The mocks are `vi.mock("./keys", () =>
+({ K: "other" }))`, the same with `vi.doMock`, `jest.mock`, `jest.doMock` or
+`jest.unstable_mockModule`, `jest.setMock`, a mock of a specifier that is not a
+literal, and a mock with no factory that loads a `__mocks__` file beside the
+module, wherever it sits (a test file, a helper it imports, a setup file). This
+counts too when that module also holds the client your reads go through
+(`jest.mock("@/analytics", factory)` where the module exports both). Under such
+a test a read may see another key, or another answer, than the code declares,
+so the test may behave differently after the removal: run your test suite. The
+mock itself is left exactly as it is, even when its factory names the removed
+constant (`{ NewCheckout: "new-checkout" }`); delete that entry by hand if your
+type checker asks. The exception is a typed mock (`vi.mock(import("./keys"),
+factory)`) whose factory still names the removed constant, which would no
+longer build: that refuses the flag (`unsafe-rewrite`). By default every such
+test is listed, including one that never reaches the read: whether a mock acts
+only in its own test file depends on how your runner is configured, which
+cannot be proven from the repository alone. A mock with no factory and no
+`__mocks__` file keeps the constant's value and is not listed. A test that
+mocks only the client module (not the key's) still refuses the flag, as
+[Wrapping the SDK](#wrapping-the-sdk) describes.
 
 **When your tests are isolated, you can say so** with `isolated-test-mocks:
 true`. You then declare that each test file runs in a module registry of its
 own (the Jest and Vitest default: no `isolate: false`, no `--no-isolate`, no
 shared-registry pool), that no test file is loaded by another file, and that
 your setup files do not load application code under a test's mocks. A key
-module's mock then refuses the flag only when the test file holding it may
-reach a file reading one of the flag's key constants:
+module's mock is then listed only when the test file holding it may reach a
+file reading one of the flag's key constants:
 
 ```yaml
 with:
   isolated-test-mocks: true
 ```
+
+**When only some of your tests are isolated, name them** with
+`isolated-test-files`, a list of path globs relative to the repository root:
+
+```yaml
+with:
+  isolated-test-files: |
+    packages/**/*.unit.test.ts
+    apps/web/src/**/*.test.tsx
+```
+
+A glob names a file only by what it states: each named file runs in a module
+registry of its own, so no other test file is loaded into it, whether as a setup
+file or an import. A setup file that loads test files by a computed path
+(`globSync`, `readdirSync`, `import.meta.glob`, `require.context`, a
+`--setupFiles` list your CI builds) is what this declaration promises against,
+and the Action cannot see it. A test file is treated as isolated, whatever your
+runner configuration says. This and `isolated-test-mocks` are the only ways the Action
+deletes an accessor's own test, because it never infers a runner's isolation,
+Jest's included. It is a word about those files only: every other test
+file keeps its test, and a refusal that has nothing to do with isolation stays.
+Globs match no more than `picomatch` does with its defaults: `*` and `**` never
+match a path segment that starts with a dot unless the glob's own segment does.
+A glob is built from letters, digits and `._@+-`, `/`, `*` and `?` inside a
+segment, `**` as a whole segment, and `{a,b}` of non-empty literal
+alternatives (no `/`, wildcard or nesting, and not starting a segment with a dot
+unless every alternative does). Character classes, extglobs, escapes, empty
+alternatives, `..`, an absolute path and `!` fail the run at start. A declared
+test file that itself imports a test file, or an import the Action cannot name
+(an unresolved specifier, a wildcard alias, a computed or template specifier,
+`import.meta.glob`, `require.context`), keeps its test.
 
 Reach is still worked out from the repository, and fails closed: the test
 file's imports are followed through files of your repository (aliases, a
@@ -7786,9 +8075,9 @@ member such as `FLAGS.x`) counts as reading it, and so does the declaring
 module when it holds a flag read or spells the name again. Setup files are not
 excused: when any setup file's imports may reach such a read, when the setup
 files cannot be read from your runner config, or when a config loads another
-module of your repository that names one, every mock counts as before. So does
-a mock in a file that is not named as a test (`*.test.*`, `*.spec.*` or under
-`__tests__`), in a setup file or a module one loads, in any file under a
+module of your repository that names one, every mock is listed as before. So
+is a mock in a file that is not named as a test (`*.test.*`, `*.spec.*` or
+under `__tests__`), in a setup file or a module one loads, in any file under a
 `__mocks__` directory, in a test file another file may load (an import of it,
 an import no resolver reads whose last segment names it, a runner alias whose
 target names it, an `import.meta.glob` or `require.context` that may match it
@@ -7799,8 +8088,8 @@ may spell one shared registry (any `isolate` option not written as a literal
 input says. **This is your word, not a
 proof.** If a test file's mocks can act in another test's registry (a shared
 registry the Action does not see, a test file loaded by a computed import, a
-setup file that loads application code), a read that test reaches is folded as
-if the mock were not there, and the removal is wrong.
+setup file that loads application code), a test the list leaves out may behave
+differently after the removal.
 
 A TypeScript or JavaScript key constant imported through a barrel, by
 `import { NAME }` or by a destructuring `const { NAME } = require("./barrel")`
@@ -7843,9 +8132,43 @@ there as a real directory, is not the name of any `package.json` in the
 checkout (build directories and ignored ones included, `node_modules` not),
 is not pointed at a path or workspace by `overrides`, `resolutions` or
 `pnpm.overrides` (`link:`, `file:`, `portal:`, `workspace:`), and no `tsconfig`
-`paths`, `baseUrl`, bundler or test-runner alias can reach it. A Babel config
-(`.babelrc*`, `babel.config.*`, a `babel` key) or a `jest.moduleNameMapper` in a
-`package.json` anywhere switches the skip off. Any doubt keeps the chain
+`paths`, `baseUrl`, bundler or test-runner alias can reach it. A `tsconfig` that
+extends a published base read from the action's audited copy (see "A
+published shared config") is read here too, and so is `moduleSuffixes`: the
+package name itself is never suffix-resolved, but a file a `baseUrl`, a `paths`
+target or a lookup beside the importer could land on is looked for under every
+suffix any config above the importer sets (`flags.ios.ts`). A
+`jest.moduleNameMapper` in a `package.json` switches the skip off when one of
+its keys, as a regular expression, matches the specifier or its package name,
+or when a key does not compile or a value is not a string or a list of
+strings. A key (or a `module-resolver` regular-expression alias below) is
+never run when it could backtrack without end or mean something else to
+JavaScript than to the action: over 256 characters, a quantified group
+holding a quantifier or an alternation, more than four quantifiers or more
+than two unbounded ones (a bound over 16 counts as unbounded), a brace that
+is not a plain `{n}`, `{n,}` or `{n,m}` quantifier (Python reads `{,n}` as
+one, JavaScript as text), a backreference, a named group, a lookbehind, `\p{…}`, `\u{…}` or another
+escape the two engines do not share. Such a key counts as matching, and so
+does any key for a specifier over 512 characters or one holding a newline or
+a non-ASCII character. Every Babel config of the checkout (`.babelrc`, `.babelrc.json`,
+`babel.config.js`, `.cjs`, `.mjs` or `.json`, a `babel` key in a
+`package.json`) is read as a literal: JSON, or a script whose only statement
+exports an object, or a function returning one after nothing but
+`api.cache(…)` calls. Its presets must be among
+`@react-native/babel-preset`, `metro-react-native-babel-preset`,
+`babel-preset-expo`, `@babel/preset-env`, `@babel/preset-typescript` and
+`@babel/preset-react`; its plugins among `@babel/plugin-transform-*`,
+`@babel/plugin-proposal-*`, `react-native-reanimated/plugin`,
+`react-native-worklets/plugin`, `nativewind/babel`,
+`module:react-native-dotenv` and `babel-plugin-transform-remove-console`
+(short names are expanded as Babel expands them), or `module-resolver`,
+whose `alias` keys must not match the package (a plain key matches the
+name and its subpaths, a `^` key is a regular expression) and whose `root`
+folders hold nothing named like it. Any other preset or plugin (a plugin
+written in the config file itself included), `extends`, presets or plugins
+inside `env` or `overrides`, an option the action does not know, a value
+computed at run time, `.babelrc.js` and `babel.config.ts` switch the skip
+off. Any doubt keeps the chain
 `import-unresolved`, apart from a workspace package of your repository, which is
 followed to its source with `workspace-packages: follow` (below). A renamed re-export (`export { OLD as NEW } from`) is followed under
 its new name: the importers of `NEW` are found and folded, and when the
@@ -8104,6 +8427,31 @@ written or with `.js` being a file too, and, for a package named alone, a
 `tsconfig` field, a `main` naming any other file, or an `index.js`,
 `index.json` or `index.node` (Node's `require.resolve`, which
 `vite-tsconfig-paths` reads `extends` with, takes those first).
+
+**A published shared config.** A config may also extend a package from the
+registry that the checkout does not install (`"extends":
+"@react-native/typescript-config"`). The action carries the options a few
+such packages publish, read from each release's own tarball and recorded with
+its `sha512` integrity, and uses them only for the one version your
+lockfiles pin. Every `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`,
+`pnpm-lock.yaml` and `bun.lock` from the config's directory up to the
+repository root is read, and together they must pin the package to exactly
+one version the action carries, as a plain registry release: not an alias, a
+link, a git or file dependency, and not patched (a `patches/` file for it, or
+pnpm's `patchedDependencies`). An integrity a lockfile records for it must
+be that tarball's. No lockfile, a `bun.lockb`, two versions, or any other
+package or version leaves the config unreadable, as before. The packages
+carried are `@react-native/typescript-config` 0.88.1. A published config that
+sets `baseUrl`, `paths` or another option holding a path is never carried.
+
+`moduleSuffixes` is read as the compiler reads it: `./keys` (or `@/keys`
+through `paths`) under `[".ios", ""]` is `keys.ios.ts` if it exists, else
+`keys.ts`, trying each suffix within each extension and in a folder's
+`index` too. A bundler picks the file for its platform instead, so a module
+with more than one of those files (`keys.ios.ts` and `keys.ts`) resolves to
+nothing, and the reads through it are judged as if it could not be followed.
+A `#/…` specifier resolves only through a `paths` entry; a Babel
+`module-resolver` alias is not read.
 
 An import that goes through a file which is gitignored and absent from the
 checkout (a generated barrel such as `index.generated.ts`, or a barrel
@@ -8431,14 +8779,14 @@ client.boolVariation(Flags.NEW_CHECKOUT.key(), ctx, false);
 | Language | Entry | Read forms resolved |
 | --- | --- | --- |
 | C# | a member of an `enum` that isn't nested in a type, named exactly like the key | `nameof(Flags.X)`, `Flags.X.ToString()`, and `Flags.X` as the one argument of an [attribute gate](#wrapping-the-sdk). `ToString()` returns the name of the member holding the value, so it is resolved only when every member of the enum has a value of its own, worked out from integer literals and the implicit next value (`X = 1 << 3`, `Y = X` or two members sharing a value leave it alone), and no member carries an attribute. `ToString("G")`, `ToString().ToLower()` and `$"{Flags.X}"` are not resolved (`not-a-read`). A Moq setup naming the key this way, or through a constant of another file (`Setup(x => x.IsEnabled(Flags.X.ToString()))`, `Setup(x => x.IsEnabled(Keys.X))`), is resolved like one naming the key itself; the entry, or a constant whose only other mention is such a setup, is kept |
-| Dart | a public top-level enhanced `enum` with exactly one constructor, a `const` one, that stores the parameter holding the key in a `final` field declared without an initializer (`this.key`, `{required this.key}`, or `key = k` in its initializer list); the entry passes the key as a plain string and has no type arguments | `Flags.X.key` when the field is public, or a public getter or method with no parameters whose whole body returns the field (`Flags.X.flagKey()`); `p.Flags.X.key` through `import ... as p`. The enum's own field wins over a mixin's or an extension's member of the same name, so neither stops the read. A dot shorthand (`.X`, anywhere in the checkout), `.name`, `.index`, `case Flags.X:` and a read inside the enum's own library are not resolved (`unsupported-form` or `not-a-read`) |
+| Dart | a public top-level enhanced `enum` with exactly one constructor, a `const` one, that stores the parameter holding the key in a `final` field declared without an initializer (`this.key`, `{required this.key}`, or `key = k` in its initializer list); the entry passes the key as a plain string and has no type arguments | `Flags.X.key` when the field is public, or a public getter or method with no parameters whose whole body returns the field (`Flags.X.flagKey()`); `p.Flags.X.key` through `import ... as p`. The enum's own field wins over a mixin's or an extension's member of the same name, so neither stops the read. A dot shorthand (`.X`, anywhere in the checkout), `.name`, `.index`, `case Flags.X:` and a read inside the enum's own library are not resolved (`unsupported-form` or `not-a-read`). The entry passed whole as the only argument of an accessor you named, called on a receiver (`flags.isEnabled(Flags.X)`), is read too, in two cases. An entry holding the key as above, as its first constructor argument or in a field named `key` or `flagName`, is read when the accessor passes `flag.key` (the proven spelling) to `boolVariation` or to an accessor you named. An entry holding no key string whose NAME is exactly the key (`newCheckout` for the key `newCheckout`; case and spelling must match, nothing is converted) is read when the accessor looks the entry up in a field of its own class declared `Map<Flags, bool>` (`_flags[flag]`, optionally `?? false`): the map is taken to hold that flag's value. Either way the enum must declare no `with` or `implements`, and every declaration of the accessor's name in your repository the entry could be passed to must pass: a method or function whose first parameter is the enum (a test fake included), with that one parameter and a body that is `=> e` or `{ return e; }`, where `e` is that read, `a && b` or `a || b` with all but one side `true`/`false` for this entry, a `switch (flag)` expression whose arms name other entries of the enum or are `_` (the first `_` arm is judged), or `m(flag)`, `this.m(flag)` or `field.m(flag)` on a method of the same class or of your class `field` is declared with, every override in your subclasses included. A body that names this entry (`FeatureFlag.songs => _configured`), compares or reads anything else from the entry (`flag == X`, `flag.name`, `'ff_${flag.name}'`), adds another condition (`_ready && …`), or answers a constant for it, leaves the read alone, and so does any other declaration of the name taking `Object`, `Enum`, `dynamic`, an untyped parameter, an unbounded type parameter or a typedef, a field or getter of that name typed other than `bool`, `int`, `double`, `num`, `String`, or `Future`, `Stream`, `List`, `Map`, `Set` or `Iterable` with any type arguments (none of which can be called), and a Dart file spelling the name that does not parse. A library's member of that name taking such a type is not seen. The names are closed: every declaration in your repository of the accessor's name, and of each method the proof forwards through, must be one it judged or one the entry cannot be handed to by the rules above. A record type's field of the name (one spelled in a parameter's or a local's type included), an extension type's representation field, a named constructor, or a member of another class of that name that could take the entry leaves the read alone. A local variable, local function or parameter of the name does not: `recv.name(...)` never reaches one, and the proof counts it only where it could shadow a bare call the proof follows. A parameter type written with an import prefix (`ff.Flags flag`) counts as the enum only when `ff` imports the enum's own file, and leaves the read alone otherwise. A mixin a subclass applies, a `class X = Base with M;` and a subclass written through a `typedef` are judged as overrides. The enum and every class the proof forwards through must be the only type of its name in your repository, and `Map` and `bool` must not be declared there at all: a second class, typedef or type parameter of the name leaves the read alone. With more than one accessor named, an entry is read only when every accessor it could be handed to is proven for it: one that treats the entry specially leaves its reads through the others alone too. A family provider whose function takes another enum of your repository is not one the entry can be handed to. A generated riverpod family provider named as an accessor (`isFeatureEnabledProvider`) is read as `ref.watch(isFeatureEnabledProvider(Flags.X))` or `ref.read(...)`, spelled exactly so with nothing after the call, for an entry whose NAME is the key, when all of these hold. The provider is declared once, in a generated `.g.dart` part of its library, as `final isFeatureEnabledProvider = IsFeatureEnabledFamily._();` under `@ProviderFor(isFeatureEnabled)`. `isFeatureEnabled` is a top-level function annotated `@riverpod` (or `@Riverpod(...)` without `dependencies:`), declared `bool isFeatureEnabled(Ref ref, Flags flag)`, not `async`, whose body does not name the entry and is `=> e` or a block of `final x = ref.watch(P);` locals then `return e;`, where `e` looks the entry up as `x[flag]` or `ref.watch(P)[flag]` (optionally `?? false`, or combined as above) in a provider `P` generated the same way for a `@riverpod` notifier class extending its generated base whose only `build()` returns exactly `Map<Flags, bool>`, or for a `@riverpod` function `Map<Flags, bool> g(Ref ref)`. Outside your tests (a package's top-level `test/`, `integration_test/` and `test_driver/` directories; nothing under `lib/` is a test, whatever its name), every use of either provider only reads it: the family called with one argument, or the map provider (or its `.notifier`), is the only argument of `watch` or `read`, or the first argument of `listen` followed by its callback, called on a proven `ref`, on that `ref`'s `.container`, on `ProviderScope.containerOf(context)` or `ProviderScope.containerOf(context, listen: false)` (`ProviderScope` from a riverpod import and declared nowhere in your repository), or on a local or parameter declared `ProviderContainer`. A provider held in a variable, passed to anything else, put in a list, torn off, reached through an import prefix, or read with `.override...`, `.select(...)` or `.future` there leaves every read through it alone. `ref` is a parameter declared `WidgetRef` or `Ref`; the first parameter, untyped or declared with a riverpod `...Ref` type, of a closure passed directly as the first argument of `Provider`, `StateProvider`, `FutureProvider` or `StreamProvider` (bare, `.autoDispose`, `.family` or `.autoDispose.family`); or, read in an instance member of a class that directly `extends ConsumerState<...>` and has no `ref` of its own, that class's `ref`, when each mixin it applies (spelled without a prefix) is either from a package outside your repository (taken not to declare `ref`) or your repository's only type of that name, a `mixin` declaring no `ref`, and when no top-level `ref` is declared in its library or its parts, or may be brought by an import of a library in your repository (a package outside your repository is taken not to export one). The type, and the provider class, comes from an unprefixed import of `flutter_riverpod`, `hooks_riverpod`, `riverpod` or `riverpod_annotation`, no import of a library in your repository may also export a type of that name (one re-exporting with a `show` that leaves it out does not count), and your repository declares no type named `WidgetRef`, `Ref`, `ConsumerState` or `ProviderContainer` and nothing extending, implementing or mixing in `WidgetRef`, `Ref` or `ProviderContainer` (the last only for a read through a container). A provider returning `Future<bool>`, `Stream<bool>`, `bool?` or an `AsyncValue`, `.select(...)`, `listen`, `.future`, `refresh`, `invalidate`, a second argument and a provider of that name declared in the reading file leave the read alone. The import of the provider's library is removed when the fold leaves it unused. Every other use of the entry (`case Flags.X:`, `flag == Flags.X`, a map key, `Flags.values`, a bare or `?.` accessor call, a test) is left alone and listed, and the entry is left in place for you to delete |
 | Java | a top-level `enum` with exactly one constructor that assigns the parameter holding the key to a `final` field, and never writes that parameter (`key = key.trim();` makes the entry `enum-unproven`); the entry has no body | `Flags.X.key()` through a non-private method whose whole body is `return key;` (any name), or `Flags.X.key` when the field is not private; bare `X.key()` / `X.key` under `import static pkg.Flags.X;` or `.*`. The entry passed whole to an accessor you named (`isFeatureEnabled(Flags.X)`, or bare `X` under the imports above) is read as that entry's key when the entry passes the key as its first constructor argument, or to a property named `key` or `flagName`, and your repository declares a function or method of that name whose first parameter is the enum's type or an interface the enum implements. Every other declaration of that name in your repository must take a first parameter the entry cannot be passed to, such as a `String`; one taking `Any`, `Object`, `Enum`, a type parameter or a vararg, an accessor the repository does not declare, and a Kotlin or Java file mentioning the accessor that does not parse leave the read alone (`not-a-read`). Every one of those declarations must pass on its own, a test fake included, and none may have a Kotlin default argument that runs code (it runs on every call that leaves it out): in its body the parameter may appear only as a read of the key (`flag.key`, `flag.key()`, `getKey()`) that then reaches a read untouched, as a wrapper handed the key as a `String` must (see [Wrapping the SDK](#wrapping-the-sdk); so `"android_" + flag.key`, `when (flag.key)` and a helper that compares it leave the read alone), or as the whole argument of a call that can only run your repository's own functions (unqualified, on `this`, or on a name declared with one of your types), each of which must pass the same way; and it must read the key or hand the entry on like that at least once. Anything else leaves the read alone (`not-a-read`): comparing the entry (`flag == X`, `when (flag)`, `switch`), which would let one entry skip the key, any other property or method of the entry (`name`, `ordinal`, `toString()`, `defaultValue`, a second key-like property) except as a whole argument, beside the entry's key at the flag's position, of a known SDK's typed boolean read (`ldClient.boolVariation(flag.key(), context, flag.defaultValue())`, whose signature types it and whose fold drops it), putting it in a string, copying it, capturing it in a lambda or a scope function (`with(flag) { … }`, `listOf(flag)`), or handing it to a library call. A declaration without a body is judged through its implementations, and refuses when its interface has a single abstract method, since a lambda or a method reference can implement it unseen. A Kotlin function renamed with `@JvmName` counts under both names. In Kotlin, a call can also run a value of that name, so nothing else in your repository may be named like the accessor: a property, parameter or local holding a function, a class or object with an `invoke` operator, or an import of that name from a package that does not declare the function. The entry itself is kept |
 | Kotlin | a top-level `enum class Flags(val key: String)` with no secondary constructor; the entry passes the key positionally and has no body | `Flags.X.key`; bare `X.key` under `import pkg.Flags.X`, or `Y.key` under `import pkg.Flags.X as Y`. Only an alias of the entry's own import counts: `F.X.key` under `import pkg.Flags as F` is not resolved (`unsupported-form`). The entry passed whole to an accessor you named (`isFeatureEnabled(Flags.X)`, or bare `X` under the imports above) is read as that entry's key when the entry passes the key as its first constructor argument, or to a property named `key` or `flagName`, and your repository declares a function or method of that name whose first parameter is the enum's type or an interface the enum implements. Every other declaration of that name in your repository must take a first parameter the entry cannot be passed to, such as a `String`; one taking `Any`, `Object`, `Enum`, a type parameter or a vararg, an accessor the repository does not declare, and a Kotlin or Java file mentioning the accessor that does not parse leave the read alone (`not-a-read`). Every one of those declarations must pass on its own, a test fake included, and none may have a Kotlin default argument that runs code (it runs on every call that leaves it out): in its body the parameter may appear only as a read of the key (`flag.key`, `flag.key()`, `getKey()`) that then reaches a read untouched, as a wrapper handed the key as a `String` must (see [Wrapping the SDK](#wrapping-the-sdk); so `"android_" + flag.key`, `when (flag.key)` and a helper that compares it leave the read alone), or as the whole argument of a call that can only run your repository's own functions (unqualified, on `this`, or on a name declared with one of your types), each of which must pass the same way; and it must read the key or hand the entry on like that at least once. Anything else leaves the read alone (`not-a-read`): comparing the entry (`flag == X`, `when (flag)`, `switch`), which would let one entry skip the key, any other property or method of the entry (`name`, `ordinal`, `toString()`, `defaultValue`, a second key-like property) except as a whole argument, beside the entry's key at the flag's position, of a known SDK's typed boolean read (`ldClient.boolVariation(flag.key(), context, flag.defaultValue())`, whose signature types it and whose fold drops it), putting it in a string, copying it, capturing it in a lambda or a scope function (`with(flag) { … }`, `listOf(flag)`), or handing it to a library call. Two Kotlin shapes are accepted besides: a property the enum stores (a constructor `val`, or a body `val` with no getter or delegate, in an enum whose entries have no bodies) handed as the default of a documented store read whose key position holds the entry's key (`preferences.getBoolean(feature.key, feature.defaultValue)` on Android's `SharedPreferences`), which the store answers only when it holds nothing under the key; and a provider selector, `providers.filter { it.hasFeature(feature) }`, optionally sorted by `sortedBy(Provider::priority)` or `sortedByDescending { it.priority }`, then `.firstOrNull()?.isFeatureEnabled(feature)`, then `?: feature.defaultValue` (a stored property as above) or `?: true`/`?: false`, as the whole body (`.first()` is refused: it throws when no provider answers, and the fold would remove that). The providers must be a `val` initialised by a standard list or set factory or class called with no arguments (`CopyOnWriteArrayList<E>()`, `mutableListOf<E>()`), of one interface of yours that no lambda can implement, named in the file by its own package or an explicit import, and no file of yours may spell that interface's class literal (`E::class`, `E.class`: a proxy or reflection may implement it unseen); the providers' forwarded member and predicate must take the entry as their only parameter; every implementation in your repository of the forwarded member must pass this same proof handed the entry, so whichever provider answers reads the key, even one that answers from a local override; every implementation of the predicate must be pure (log lines with plain arguments, then a value built from `true`/`false`, `!`, `&&`, `||`, `if` and `when` over those, the entry compared with an entry of its own enum, and a documented store read or lookup of its key such as `preferences.contains(feature.key)`); a sort key must be a property your interface declares as a `val` of a plain type that no class of yours gives a getter; and your repository must declare no function named `filter`, `sortedBy`, `sortedByDescending`, `first`, `firstOrNull` or like the collection factory. The selector's file must have no star import, import none of those step names, and import the collection type or factory only from `java.util`, `java.util.concurrent` or `kotlin.collections`: an import outranks Kotlin's default imports. Anything else in that shape leaves the read alone. A declaration without a body is judged through its implementations, and refuses when its interface has a single abstract method, since a lambda or a method reference can implement it unseen. A Kotlin function renamed with `@JvmName` counts under both names. In Kotlin, a call can also run a value of that name, so nothing else in your repository may be named like the accessor: a property, parameter or local holding a function, a class or object with an `invoke` operator, or an import of that name from a package that does not declare the function. The entry itself is kept |
 | PHP | a string-backed `enum Flags: string` declared at the top of its file or of a braced namespace, with `case X = 'key';` as a plain string | `Flags::X->value` (or the import alias, a fully qualified `\Ns\Flags::X->value`, or `Flags::X->value` in the enum's own namespace). `?->value`, `->name` and methods of the enum are not resolved (`unsupported-form`); a read inside the enum's own file is not resolved either, nor is a Twig, Latte or Smarty template or Symfony YAML (`!php/enum`, an `enum('...')` expression) or XML configuration that names the case |
 | Python | a top-level `class Flags(StrEnum)`, `(str, Enum)`, `(Enum)` or Django `(models.TextChoices)` whose body holds only members (literals, `auto()`, or for `TextChoices` a `"key", "Label"` or `"key", _("Label")` pair), a docstring and public methods, with no metaclass and no decorator but `@unique`; the member is `X = "key"` as a plain string | `Flags.X.value` through `from pkg.flags import Flags` (or `as F`), `import pkg.flags` (`pkg.flags.Flags.X.value`), `import pkg.flags as m` (`m.Flags.X.value`) or `from pkg import flags` (`flags.Flags.X.value`). A bare `Flags.X` passed as the key is not resolved (`not-a-read`): a `(str, Enum)` member formats as `Flags.X`, and a wrapper receiving the member may read `.name` or `.value` from it. `.name`, `.label` and methods are `unsupported-form`, as is a read inside the enum's own file |
 | Python (plain class) | a top-level `class Flags:` (or `Flags(object)`) with no decorator or metaclass whose body is only a docstring, `pass` and `NAME = literal` assignments, annotated or not, each name once, with the member as `X = "key"` as a plain string and no method. Python lets any code assign to a class, so the whole checkout is checked: a store to the class (`Flags.X = ...`, `del Flags.X`, `setattr(Flags, ...)`, `mock.patch.object(Flags, ...)`, `mock.patch("pkg.Flags.X", ...)`), the class handed on (`configure(Flags)`, `F = Flags`, `[Flags]`), or the class rebound refuses the entry and every read of it (`unsupported-form`); calling, subscripting, iterating and annotating with it are fine | `Flags.X` as the key, through the same imports as an enum member, and in the class's own file. `Flags.X.upper()` and `Flags.X.value` are `unsupported-form`; `Flags.X` passed anywhere but as the key is `not-a-read`. A class with no base and no method that fails the proof (a decorator, a computed value) is reported as `enum-unproven` at the member; a class with a method or a base is not reported. A class that names it among its bases, and a store of an attribute named like one of its members through any object (`type(f).X = ...`, `f.__class__.X = ...`, `setattr(b, "X", ...)`), refuse the entry, and so does any string that is only the class's name (`getattr(fm, "Flags")`, `"app.flags.Flags"`). A computed attribute name (`setattr(type(f), attr, v)`), and a module reached by a computed name (`getattr(mod, mod.__all__[0])`, `vars(mod)[n]`), cannot be seen |
 | Swift | a case of an `enum` declared at the top level or nested in a struct, class, enum or actor, in a module read from `Package.swift` or an Xcode project; the enum and every type around it are not `private` or `fileprivate`, carry no attribute and sit outside `#if`, and the case is alone in its `case` clause with no associated values. Either a raw value, `enum Flags: String` (or `Swift.String`) with `case X = "key"` as a plain single-line string, or a computed `var key: String` (any name; not `static`, `private` or `fileprivate`, no attribute, outside `#if`, declared in the enum's own body) whose getter is one `switch self` whose arms name the enum's cases as `.X` only (no binding, `where`, `_` or other member; `default:` is fine) and whose arm for `X` is `return "key"` or just `"key"`. A raw-value enum's other conformances must be protocols the repository declares or `Equatable`, `Hashable`, `Comparable`, `CaseIterable`, `Codable`, `Encodable`, `Decodable`, `CodingKey`, `Sendable`, `Identifiable`, `CustomStringConvertible` or `CustomDebugStringConvertible`, and nothing in the repository may declare a `rawValue` the enum could pick up instead of its own: in the enum's body, in a protocol it conforms to, or in any extension at all, of any type and however it is spelled (an extension of an unrelated type counts too). With either shape, no member of the enum, and no member of an extension that could reach it, may carry an attribute other than `@available`, `@objc`, `@nonobjc`, `@discardableResult`, `@inlinable`, `@usableFromInline`, `@inline`, `@frozen`, `@preconcurrency`, `@warn_unqualified_access`, `@_disfavoredOverload`, `@Sendable` or `@MainActor` (the last only while the repository declares no macro named `MainActor`): an attached macro there may add members | `Flags.X.rawValue`, or `Flags.X.key` through the property, with `Flags` resolved as a constant's owner is: in the enum's module with no import, from another module after a plain `import` that allows the access. Also `Outer.Flags.X.rawValue` for a nested enum, and `Module.Flags.X.rawValue` when no type, member or local named like the module is in scope. An implicit member (`.X`, anywhere in the repository, `case .X:` included), `Flags.X` passed as a value, another member of the case (`.hashValue`), a read inside the enum's own file, and a read in a module holding an extension of the enum that declares a member named like the accessor are not resolved (`unsupported-form` or `not-a-read`). Neither is a read whose `Flags` (or `Module.Flags`) a typealias in the repository may stand for: one in the reading module, at the top level or inside a type, and for `Module.Flags` one declared anywhere (`import-unresolved`) |
-| TypeScript / TSX / JavaScript | an `export enum` (or `export const enum`) declared once in its file, with `X = "key"`; or an `export const Flags = { X: "key" } as const` object, or an `export class Flags { static readonly X = "key" }` (see below) | `Flags.X` (or the alias's text) through `import { Flags }`, `const { Flags } = require(...)` or `const { Flags: F } = require(...)` (read as `F.X`); `ns.Flags.X` through `import * as ns` or `const ns = require(...)`. A read of an entry off an object that spreads the enum (`ax.features.X` after `features: { ...Flags, enabled }`, or `useAnalytics().features.X` when the hook builds such an object) is not followed: it is refused as `import-unresolved` at its line, and the entry is reported as left. `import { Flags }` is also followed through a barrel and a workspace package (`export * from "./flags"`, `import { Flags } from "@acme/shared"`) as a key constant's import is; its reads fold, and the entry is kept, since the barrel's re-export hands the enum on |
+| TypeScript / TSX / JavaScript | an `export enum` (or `export const enum`) declared once in its file, with `X = "key"`; or an `export const Flags = { X: "key" } as const` object, or an `export class Flags { static readonly X = "key" }` (see below) | `Flags.X` (or the alias's text) through `import { Flags }`, `const { Flags } = require(...)` or `const { Flags: F } = require(...)` (read as `F.X`); `ns.Flags.X` through `import * as ns` or `const ns = require(...)`. A read of an entry off an object that spreads the enum (`ax.features.X` after `features: { ...Flags, enabled }`, or `useAnalytics().features.X` when the hook builds such an object) is not followed: it is refused as `import-unresolved` at its line, and the entry is reported as left. `import { Flags }` is also followed through a barrel, a default export and a workspace package (`export * from "./flags"`, `export { Flags as F }`, `export default Flags`, `import { Flags } from "@acme/shared"`) as a key constant's import is; its reads fold, and the entry is kept. The object holding the entry is a plain object at run time, an enum included, so a read folds only when every use of that object in the repository, its own file and tests included, only reads it: a member read (`Flags.X`, `Flags["X"]`, also through `as`, `satisfies`, `!` or parentheses) that is not assigned, updated, deleted or called, `typeof Flags`, `"X" in Flags`, `for (k in Flags)`, a type, a declaration that destructures it into names (`const { X, ...rest } = Flags`, a literal default at most), or an export again whose importers follow the same rule (a spelling other than those in this row is such a use, not a read, so it is not folded itself). A module object (`import * as m`, `const m = require(...)`, `const m = await import(...)`, the parameter of `import(...).then((m) => ...)`) is followed the same way, and `m["Flags"]` or `m[k]` is judged as a use of the object it may be. Any other use (an assignment such as `(Flags as any).X = "other"`, `Object.assign`, `Object.freeze`, `Reflect.set`, `Object.keys(Flags)`, `JSON.stringify(Flags)` or any other argument (code that ran first may have replaced a builtin), a spread, an alias, a return, an object or array element such as `{ Flags }`, a file that takes the object through a specifier the run cannot resolve, or a file that hands on whole a module imported by a name only an alias can resolve, such as `import * as U from "~/flags"; Object.values(U)`, by a name a Jest `moduleNameMapper`, `moduleDirectories` or `modulePaths` entry or a Vite/Vitest alias maps onto the declaring file, or a Babel `module-resolver` alias matches; an import the TypeScript `paths` or `baseUrl` of the repository resolves to the declaring file is followed as any import of it is) keeps every read of the object's entries, and the run lists that use. One exception: inside the factory of a `jest.mock` or `vi.mock` of the declaring module (or of a barrel re-exporting it), the original that `jest.requireActual`, `vi.importActual` or Vitest's `importOriginal()` gives may be spread into the mock's value (`...actual`, `...actual.Flags`), directly or through one `const`; the mock is listed as any mock of the module is. Writing the original or a member of it there, handing either to a call, or returning the original keeps the reads |
 
 A C# member holds the key because `nameof` turns its name into the key, so
 any enum with a member of that name counts, and a read through a `using static`
@@ -8458,6 +8806,37 @@ a library's cannot be. And `Module.Flags.X.rawValue` reads a type named
 declares one. A library macro named `MainActor` is not seen either: a
 member attribute `@MainActor` is taken to mean the global actor, so a case
 beside it is proven.
+
+A Kotlin entry that nothing reads is deleted. When no read of the flag exists,
+the run removes the entry and each `when (subject)` branch of the form
+`Flags.X -> true` (a provider's `hasFeature`), and the pull request lists each
+one. This holds only when every mention of the entry is its own declaration or
+such a branch, and no file of the checkout spells the entry's name bare (a bare name can
+resolve to an enum entry by its expected type, so even a constant of the same name
+on another object keeps the entry, unless the same Kotlin file declares that name
+in a scope enclosing the use: a top-level or member declaration, an earlier local
+or a parameter; `Routes.X` of another type never counts). A lookup of the enum by name or in bulk (`Flags.values()`,
+`enumValues<…>()` of any type that is not another enum, `EnumSet`, a class
+literal of the enum or of a value, a static import of its members, or a mapper
+such as kotlinx.serialization, Gson, Jackson, Moshi or JPA beside its name) in
+any Kotlin or Java file keeps it, as does a method reference (`Flags::values`,
+`Flags::valueOf`), a Java class literal (`Flags.class`), and any `EnumSet`,
+`EnumMap` or `.ordinal` anywhere in the checkout, or a `compareTo` in a file naming the
+enum. The entry passed anywhere, compared, imported by
+name, spelled through a type alias or an import alias, named in a string,
+mentioned in a Java file, or sitting beside a comment keeps it. So does
+iterating the enum (`values()`, `entries`, `valueOf`), a branch listing several
+conditions or running code, a `when` left with no other branch, and an enum's only
+entry. A library that stores, sends or decodes enums by name can reach the enum
+through another type, which this run cannot follow, and a list of such libraries would
+always miss one. So every deleted entry carries a warning in the pull request that stored
+or incoming data naming it (JSON, request parameters, database rows) will no longer
+decode, and when the checkout imports a known library (Gson, Jackson, Moshi,
+kotlinx.serialization, Room, JPA, Hibernate, Realm, Protocol Buffers, Parcelable, Java
+serialization, reflection, DataStore, SharedPreferences, Spring, Retrofit or Ktor) or uses
+reified generics, the warning names the libraries found. The entry is still deleted.
+Check the stored
+values and remote configuration that still carry the key.
 
 In TypeScript, a property of an `as const` object is treated as an enum entry
 throughout, so everything this section says about an enum applies to the object
@@ -8730,7 +9109,7 @@ reason:
 | Reason | What triggers it |
 | --- | --- |
 | `name-not-unique` | the same qualified constant is declared more than once, or another file declares a competing one: the same name or owner in another source set, build variant or module, or in the other JVM language (a Java `Owner` beside a Kotlin `Owner`). A Kotlin top-level property named like the owner (`val Owner = ...`) or a `@file:JvmName("Owner")` facade counts too. Which declaration a reader gets is then decided by the build, so none is touched. The pull request lists these apart from the other reasons, since a build variant is usually deliberate |
-| `import-unresolved` | nothing in the reading file ties the name to the declaring file: no import or same-package route, an import that resolves to another file or to none, a TypeScript default import, a re-export under another name (`export { NAME as OTHER } from`), a barrel the run cannot follow to one declaration (an `export *` target outside the checkout or that does not resolve, two `export *` that both supply the name, a CommonJS or unparseable barrel), a TypeScript import alias of the constant off a name that is not a namespace import of its file (`import K = m.NAME` under `import m = require(...)`), or a TypeScript enum taken off a name that is not a namespace import of its file (`use(m.Flags)`, `const F = m.Flags`, `import F = m.Flags`) or used as a value through an import that does not resolve (`use(Flags)`), or, in a file that names that enum, a computed lookup (`m[k]`) off a namespace or default import of a script that does not resolve, such as a package (`Icons[name]`; a `.css` or `.json` import is not a script); a Python star import beside the name, an absolute import that two files in the checkout could mean, or a `from pkg import keys` or `import pkg.keys` through a package `__init__.py` that is not plain or with a compiled module beside the declaring one, or a PHP read whose `use` is written after it, a class the checkout does not declare (such as a `class_alias`), or a global constant read from inside a namespace, or a Dart import that re-exports the declaring library, is conditional or deferred, names another package of the repository, or does not resolve, or a Swift read from another module with no plain `import` of the declaring one, an access level the import does not allow, or a second imported module that declares the name, or a Swift `Module.Flags.X.rawValue` whose module name a declaration of that name in the reading module, or in a module it imports, could stand for, or a Swift `Flags` or `Module.Flags` a typealias in the repository could stand for, or a Go read from a file of another module whose builds may not all read this repository's copy, through a dot import, of an unexported constant from another package, or through an unaliased import whose package clause is not the import path's last segment |
+| `import-unresolved` | nothing in the reading file ties the name to the declaring file: no import or same-package route, an import that resolves to another file or to none, a TypeScript default import, a re-export under another name (`export { NAME as OTHER } from`), a barrel the run cannot follow to one declaration (an `export *` target outside the checkout or that does not resolve, two `export *` that both supply the name, a CommonJS or unparseable barrel), a TypeScript import alias of the constant off a name that is not a namespace import of its file (`import K = m.NAME` under `import m = require(...)`), or a TypeScript enum taken off a name that is not a namespace import of its file (`use(m.Flags)`, `const F = m.Flags`, `import F = m.Flags`) or used as a value through an import that does not resolve (`use(Flags)`), or, in a file that names that enum, a computed lookup (`m[k]`) off a namespace or default import of a script that does not resolve, such as a package (`Icons[name]`; a `.css` or `.json` import is not a script); a Python star import beside the name, an absolute import that two files in the checkout could mean, or a `from pkg import keys` or `import pkg.keys` through a package `__init__.py` that is not plain or with a compiled module beside the declaring one, or a PHP read whose `use` is written after it, a class the checkout does not declare (such as a `class_alias`), or a global constant read from inside a namespace, or a Dart import that re-exports the declaring library, is conditional or deferred, names another package of the repository that pub is not proven to resolve there, or does not resolve, or a Swift read from another module with no plain `import` of the declaring one, an access level the import does not allow, or a second imported module that declares the name, or a Swift `Module.Flags.X.rawValue` whose module name a declaration of that name in the reading module, or in a module it imports, could stand for, or a Swift `Flags` or `Module.Flags` a typealias in the repository could stand for, or a Go read from a file of another module whose builds may not all read this repository's copy, through a dot import, of an unexported constant from another package, or through an unaliased import whose package clause is not the import path's last segment |
 | `generated-barrel` | a TypeScript or JavaScript import of the constant goes through a file that is gitignored and not in the checkout (a generated barrel), so the chain cannot be followed; generate it before running |
 | `not-a-read` | the name is used for something other than a flag read: a log line, a map entry, a callable reference (`Owner::NAME`), a TypeScript type-only import, an import left with no read to remove, or a TypeScript enum taken as a value off a namespace import of its file (`use(ns.Flags)`) |
 | `rebound` | the reading file binds the same name itself, or an in-repository supertype supplies a member of that name (in Swift, also an enclosing type, an extension of it, or an extension of a protocol it conforms to, declaring a member or generic parameter of the read's first name); or a Python declaring file binds its constant a second time |
@@ -8818,8 +9197,16 @@ in it, goes with the stub. Whether the test reaches the read is not judged
 (any such judgement can be fooled), so a single test that never touched the flag
 goes too, and a class whose test or helper stubs or resets any mock itself refuses. A re-stub
 hidden in another file's helper is not seen, so a test that depended on one can be deleted with the
-stub. A class with
-several tests, or any of those conditions unmet, still refuses.
+stub. A Java class with several tests keeps the tests that provably cannot reach the read and
+deletes the rest, with the stub: the stubbed mock must be a field that goes only into one class's
+constructor (or an `@InjectMocks` field), that class must have no superclass and keep the mock in
+a field it uses only as the receiver of calls, and the tests may touch the class's instance only
+as the receiver of calls to methods it declares. The class under test must declare no nested, local or anonymous class and implement no interface, the mock may appear in the test class only in the stubs and as the constructor argument, the stub must name the key as a literal or `eq("key")`, and nothing that runs around the tests (a setup method, a field initializer, an initializer block) may reach the read. A test counts as reaching the read when it calls
+a method that can run it, by name, through the class's own methods and the test's helpers. A
+test that stubs the read itself is decided by its own stub. Every deleted test is listed in the
+pull request body under its own heading (file and test name). Anything outside those shapes (the
+mock or the instance passed on, used in a setup method, a constructor that reads, a Kotlin class
+with several tests, or any of the conditions above unmet) still refuses.
 
 * **Java** — Mockito `when(…).thenReturn(…)`, `doReturn(…).when(mock).<read>(…)`
   and `verify(mock[, times(n)]).<read>(…)`; BDDMockito `given(…).willReturn(…)`.
@@ -9223,7 +9610,11 @@ several tests, or any of those conditions unmet, still refuses.
   unittest's `skip*` or a `pytest.mark`, each imported from its library; and
   the kept test, with the methods it calls through
   `self` or `super()`, may call no other test, register no cleanup and pass
-  `self` to nothing. Anything else leaves the class.
+  `self` to nothing. When any of that cannot be shown, the kept test may run
+  the removed value's code, so it goes with the class: the class's tests are
+  deleted, not kept, and every one is listed in the pull request. So is a test
+  pinning the kept value in a shape this does not read (the pin held as a value
+  in a row, or of another kind than the class's), which goes the same way.
   A test in the class that pins the kept value with a `with` in its body ran
   everything outside that `with` on the class's removed value. A statement
   there runs nothing the flag can reach only when it is one of the runner's
@@ -12281,7 +12672,18 @@ or in a ternary of them. It still folds when:
   extension, where a member from another file could take the name first;
 - or the kept branch is a non-empty array or dictionary literal and the dropped
   one is empty (`<read> ? [item] : []`): an empty literal has no type of its
-  own.
+  own;
+- or the kept branch is the empty array `[]`, the ternary is the whole value of
+  a `let` or `var` with no declared type, and the dropped branch is a call of a
+  function declared at the top level of the same file with an explicit array
+  return type (`-> [Manifest]`), followed by nothing but `.filter` and
+  `.sorted`. The run then writes that type down:
+  `let manifests = <read> ? load(config).filter { $0.enabled } : []` becomes
+  `let manifests: [Manifest] = []`. The function must be the only declaration of
+  its name in your Swift files (no overload, member, local, parameter or type of
+  that name), generic in nothing, and every type in its return type must be
+  declared nowhere or once at the top level. A library function of the same name
+  that your repository does not declare is not seen.
 
 A kept name, call or member chain folds anywhere, except beside a dropped
 `nil`: `<read> ? x : nil` is optional, and `x` may not be. It folds there too
@@ -12565,7 +12967,7 @@ means no PR.
 | A **pattern guard** in Java or C# — `case String s when <read> ->`, `{ IsVip: true } when <read> => …` | Where the flag serves **false** the arm is removed when another arm follows it (a Java arrow rule or a C# switch-expression arm). Where it serves **true**, both compilers read `when true` as no guard at all, so the pattern now covers every value a later case with the same or a narrower pattern would match, and that case no longer compiles. A later case with the very same pattern, guarded or not, could never run, so it is deleted (a Java arrow rule or a C# switch-expression arm). The flag is **refused** when any other case besides the catch-all (`default`, `_`) still follows a guard served true, and in Java when a `case … when <read>:` label (colon form) is left with either literal, since `javac` rejects a constant guard there |
 | A PHP read **inside string interpolation** (`"mode={$client->boolVariation('KEY', $ctx, false)}"`, or the same in a heredoc) | **no change** to that read: PHP's `{$...}` needs a variable after the brace, so a literal cannot take the call's place, and folding it would print the text `{true}`. Other reads in the file are still rewritten, the pull request reports the file as still mentioning the flag, and a key constant that read uses is kept |
 | A **Python read bound to a name outside a function** (`use_legacy = <read>` at module or class level) | **the whole flag is refused**. Inside a function the binding is removed and its references replaced with the literal; at module or class level that name is public API, and the modules importing it do not contain the flag key, so they are never in the candidate set — this tool cannot see them, let alone update them. Leaving `use_legacy = True` standing would be permanent, since the flag key is gone from the file. Move the read inside the function that uses it, fix it by hand, or add the key to `ignore` |
-| A **Python read stored into an attribute** (`self.old_checkout = <read>`) | **the whole flag is refused**, with a reason that names the attribute. The attribute's readers (`if self.old_checkout:`) can be in other methods, subclasses, other modules or templates, and none of them is folded. Store the read in a local or a dict entry, or fix it by hand. **The exception** is a private attribute (one leading underscore) assigned once, as a plain statement of `__init__` or of a method `__init__` calls as `self.<method>()`, in a plain top-level class (no decorator, base class or `__slots__`) whose every read is `self.<name>` inside that class: the reads become the literal and the assignment is deleted. The name must appear nowhere else in the checkout: every text file counts, whatever its suffix (notebooks, stubs, docs, templates, JSON) and ignored files included, in any string or comment; binary files are skipped and undecodable text is read with the bad bytes replaced. None of `getattr`, `setattr`, `delattr`, `hasattr`, `attrgetter`, `__setattr__`, `__getattribute__`, `__dict__`, `vars(` or `dir(` may appear as a token in the class's file or in any file that names the class. Dynamic access (`getattr` and `setattr` included) in a file that never names the class, reaching an instance it was handed, is not seen. A read that ran before the store used to raise `AttributeError` and now sees the literal. A read stored into an entry (`context["old_checkout"] = <read>`) is a complete fold and becomes `context["old_checkout"] = True` |
+| A **Python read stored into an attribute** (`self.old_checkout = <read>`) | **the whole flag is refused**, with a reason that names the attribute. The attribute's readers (`if self.old_checkout:`) can be in other methods, subclasses, other modules or templates, and none of them is folded. Store the read in a local or a dict entry, or fix it by hand. **The exception** is a private attribute (one leading underscore) assigned once, as a plain statement of `__init__` or of a method `__init__` calls as `self.<method>()`, in a plain top-level class (no decorator, base class or `__slots__`) whose every read is `self.<name>` inside that class: the reads become the literal and the assignment is deleted. The name must appear nowhere else in the checkout: every text file counts, whatever its suffix (notebooks, stubs, docs, templates, JSON) and ignored files included, in any string or comment; binary files are skipped and undecodable text is read with the bad bytes replaced. None of `getattr`, `setattr`, `delattr`, `hasattr`, `attrgetter`, `__setattr__`, `__getattribute__`, `__dict__`, `vars(` or `dir(` may appear as code in the class's file or in any file that names the class, except a call of the builtin `getattr`, `hasattr`, `setattr` or `delattr` handed a plain string literal that is neither a dunder nor `getattr`, `__dict__`, `attrgetter`, `methodcaller` and the like (or pytest's `monkeypatch.setattr` with such a literal); a comment saying the word is no access. Any use of `eval`, `exec`, `compile`, `__import__`, `methodcaller`, `attrgetter` or `import_module`, a string spelling `__getattribute__`, `getattr(` or `__dict__`, a star import from a module outside the standard library, a file that does not parse, and a non-Python file holding a token all refuse. Dynamic access (`getattr` and `setattr` included) in a file that never names the class, reaching an instance it was handed, is not seen. A read that ran before the store used to raise `AttributeError` and now sees the literal. A read stored into an entry (`context["old_checkout"] = <read>`) is a complete fold and becomes `context["old_checkout"] = True` |
 
 ### Known gaps
 

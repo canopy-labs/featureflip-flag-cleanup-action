@@ -54,6 +54,8 @@ from flag_cleanup import discarded_calls, go_handle_reads, go_predeclared, go_pu
 from flag_cleanup.syntax import _parse, _walk
 
 KIND = "kept receiver or argument"
+#: A read whose work-free left operand :func:`decide_operands` dropped; the engine must fold the read.
+DECIDED_KIND = "dropped operand"
 
 #: Where a statement of a function body sits.
 _BODIES = frozenset({"statement_list", "block"})
@@ -1045,6 +1047,163 @@ def rewrite(
     return text, calls
 
 
+def decide_operands(
+    source: str, flag_key: str, treatment: bool, accessors: Iterable[str], spellings: Iterable[str] = (),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
+) -> tuple[str, list[str]]:
+    """``L && <read>`` with the read answering ``false``, and ``L || <read>`` with it
+    answering ``true``, written as the read alone (the engine then folds it and the
+    branch it decides), and how many.
+
+    The engine folds such a condition only when ``L`` holds no call at all, and
+    keeps ``len(xs) > 0 && false`` because it cannot tell ``len`` from a call
+    that does something: the flag is left half removed. Dropping ``L`` loses
+    nothing when no part of it does work (:func:`does_work`: builtins that can
+    be constant, conversions, calls proven to only read, no receive, no type
+    assertion), and the read is the operand that decides, so ``L`` is not even
+    the half that would run last. Only a read that is the right operand itself
+    is taken, and only when nothing in the read itself is a call: the receiver
+    and arguments a read keeps are :func:`scan`'s business, not this rewrite's.
+    An ``L`` with no call at all is left to the engine, which folds it."""
+    spellings = frozenset(spellings)
+    if flag_key not in source and not any(x in source for x in spellings):
+        return source, []
+    readers = go_handle_reads.readers_of(accessors)
+    data = source.encode("utf-8")
+    root = _parse(source, "go")
+    shadowed = shadowed_names(root) | package
+    inert = inert_packages(root) | inert_types(root)
+    pure = None if checker is None else checker.predicate(path, root, source)
+    wanted = "&&" if not treatment else "||"
+    edits: list[tuple[int, int, bytes]] = []
+    for node in _walk(root):
+        if node.type != "call_expression" or not _is_read(node, flag_key, readers, spellings):
+            continue
+        parent = node.parent
+        if parent is None or parent.type != "binary_expression":
+            continue
+        operator = parent.child_by_field_name("operator")
+        right = parent.child_by_field_name("right")
+        left = parent.child_by_field_name("left")
+        if operator is None or _text(operator) != wanted or right is None or right.id != node.id or left is None:
+            continue
+        if any(c.type == "call_expression" for c in _walk(node) if c.id != node.id):
+            continue
+        if not any(c.type == "call_expression" for c in _walk(left)):
+            continue
+        if does_work(left, shadowed, inert, pure):
+            continue
+        if any(c.type == "comment" for c in _walk(parent)):
+            continue
+        edits.append((parent.start_byte, parent.end_byte, data[node.start_byte:node.end_byte]))
+    # Nested parents overlap: the outermost one's rewrite already holds the inner.
+    edits = [
+        e for i, e in enumerate(edits)
+        if not any(j != i and o[0] <= e[0] and e[1] <= o[1] for j, o in enumerate(edits))
+    ]
+    for start, end, text in sorted(edits, reverse=True):
+        data = data[:start] + text + data[end:]
+    return data.decode("utf-8"), [_flat(text.decode("utf-8")) for _, _, text in edits]
+
+
+def _reads_left(source: str, flag_key: str, accessors, spellings) -> bool:
+    """Whether ``source`` still holds a read of this flag."""
+    readers = go_handle_reads.readers_of(accessors)
+    return any(
+        n.type == "call_expression" and _is_read(n, flag_key, readers, frozenset(spellings))
+        for n in _walk(_parse(source, "go"))
+    )
+
+
+#: What a report names the call of ANOTHER flag's read that the fold dropped.
+DROPPED = "dropped flag read"
+
+
+def _accessor_names(accessors: Iterable[str]) -> frozenset[str]:
+    return frozenset(name for names in go_handle_reads.readers_of(accessors).values() for name in names)
+
+
+def drop_decided(
+    source: str, flag_key: str, treatment: bool, accessors: Iterable[str], spellings: Iterable[str] = (),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
+) -> tuple[str, list[str]]:
+    """``(source, the dropped texts)``: the operand beside a folded read that the read decides.
+
+    ``!Q || !<read>`` with the read folded to ``true`` is ``!Q || true``: the engine keeps
+    ``Q`` when it holds a call, and the condition (and the branch it makes dead) stays.
+    When ``Q`` is built only of calls of a configured flag accessor (another flag's read,
+    ruled side-effect free) whose receiver and arguments do no work, and the folded read
+    decides the chain (``|| true``, ``&& false``, through ``!`` and parentheses), ``Q`` is
+    written as the literal that leaves the chain to the fold (``false || true``), so the engine
+    finishes it. Anything else about ``Q`` (a call that is not an accessor, an accessor
+    argument that does work, a read of this flag) is left alone and the gate refuses as before."""
+    spellings = frozenset(spellings)
+    if flag_key not in source and not any(s in source for s in spellings):
+        return source, []
+    names = _accessor_names(accessors)
+    readers = go_handle_reads.readers_of(accessors)
+    data = source.encode("utf-8")
+    root = _parse(source, "go")
+    shadowed = shadowed_names(root) | package
+    if {"true", "false"} & shadowed:
+        return source, []
+    inert = inert_packages(root) | inert_types(root)
+    pure = None if checker is None else checker.predicate(path, root, source)
+
+    def callee(call: Node) -> str:
+        function = call.child_by_field_name("function")
+        if function is not None and function.type == "selector_expression":
+            function = function.child_by_field_name("field")
+        return "" if function is None else _text(function)
+
+    def accessor_read(call: Node) -> bool:
+        return callee(call) in names and call.child_by_field_name("type_arguments") is None
+
+    def either(call: Node) -> bool:
+        return accessor_read(call) or (pure is not None and pure(call))
+
+    edits: list[tuple[int, int, bytes]] = []
+    dropped: list[str] = []
+    for read in _walk(root):
+        if read.type != "call_expression" or not _is_read(read, flag_key, readers, spellings):
+            continue
+        value, node = treatment, read
+        while node.parent is not None:
+            parent = node.parent
+            if parent.type == "parenthesized_expression":
+                node = parent
+            elif parent.type == "unary_expression" and _text(parent).lstrip().startswith("!"):
+                value, node = not value, parent
+            elif parent.type == "binary_expression":
+                operator = parent.child_by_field_name("operator")
+                left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
+                symbol = "" if operator is None else _text(operator)
+                if symbol not in ("&&", "||") or right is None or right.id != node.id or left is None:
+                    break
+                if value != (symbol == "||"):
+                    break
+                if (
+                    does_work(left, shadowed, inert, pure)
+                    and not does_work(left, shadowed, inert, either)
+                    and not any(
+                        c.type == "call_expression" and _is_read(c, flag_key, readers, spellings) for c in _walk(left)
+                    )
+                    and b"\n" not in left.text
+                ):
+                    edits.append((left.start_byte, left.end_byte, b"false" if symbol == "||" else b"true"))
+                    dropped.append(_flat(_text(left)))
+                node = parent
+            else:
+                break
+    if not edits:
+        return source, []
+    for start, end, text in sorted(set(edits), reverse=True):
+        data = data[:start] + text + data[end:]
+    return data.decode("utf-8"), dropped
+
+
 def _rewrite(
     source: str, flag_key: str, accessors: Iterable[str], spellings: Iterable[str] = (),
     package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
@@ -1107,11 +1266,22 @@ class Prepass(mock_stubs.Prepass):
                 continue
             if self.purity is None:
                 self.purity = go_pure_calls.Checker(self.repo_dir)
-            resolved, calls, bare = _rewrite(
-                source, self.flag_key, self.accessors, spellings, package_shadows(path, source), self.purity, path
+            shadows = package_shadows(path, source)
+            stripped, others = drop_decided(
+                source, self.flag_key, self.treatment, self.accessors, spellings, shadows, self.purity, path
             )
-            if not calls:
+            decided, dropped = decide_operands(
+                stripped, self.flag_key, self.treatment, self.accessors, spellings, shadows, self.purity, path
+            )
+            dropped = [*dropped, *others]
+            resolved, calls, bare = _rewrite(
+                decided, self.flag_key, self.accessors, spellings, shadows, self.purity, path
+            )
+            if dropped:
+                bare = True
+            elif not calls:
                 continue
+            resolved = resolved if calls else decided
             # Whatever this pass writes, the engine has to read: a copy that is
             # not Go would abort it with an error that blames the customer's
             # file. The file is left as it is and the run refuses, naming this.
@@ -1124,12 +1294,69 @@ class Prepass(mock_stubs.Prepass):
             self.kept_lines[key] = discarded_calls.introduced(source, resolved)
             self.spelled[key] = path
             self.originals[key] = source
-            self.removals[key] = [mock_stubs.Removal(KIND, c) for c in calls]
+            self.removals[key] = [mock_stubs.Removal(KIND, c) for c in calls] + [
+                mock_stubs.Removal(DECIDED_KIND if c not in others else DROPPED, c) for c in dropped
+            ]
             self.edited[key] = resolved
             mock_stubs._write_exact(path, resolved)
 
     def report(self, repo_dir: str) -> tuple[tuple[str, str, str], ...]:
         return ()
+
+
+def _instantiations(node: Node) -> list[Node]:
+    """The explicit instantiations ``f[int](x)`` under ``node``, a function
+    literal's body left out. Tree-sitter reads them as ``type_conversion_expression``
+    over a ``generic_type``, the same as ``T[int](x)``, a conversion to a generic type: only
+    the declaration tells a call from a conversion, so each counts as a call."""
+    found: list[Node] = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "func_literal":
+            continue
+        if current.type == "type_conversion_expression":
+            kind = current.child_by_field_name("type")
+            if kind is not None and kind.type == "generic_type":
+                found.append(current)
+        stack.extend(current.children)
+    return found
+
+
+def _dropped_instantiation(
+    baseline: str, content: str, flag_key: str, accessors: Iterable[str], spellings: frozenset[str]
+) -> str | None:
+    """Why ``content`` is refused when an explicit instantiation (``gen[int](1)``)
+    that was an operand of ``&&`` or ``||`` is gone from it.
+
+    The engine folds ``x && false`` to ``false`` when ``x`` holds no call, and
+    reads an instantiation as a conversion, so ``gen[int](1) > 0 && <read>``
+    loses the call. The read need not be written there: a local bound to it
+    (``on := <read>; … && on``) is inlined first and lands in the same place,
+    so every instantiation inside an ``&&``/``||`` chain of a file that
+    mentions the flag counts. A call is work this pass cannot prove absent:
+    the declaration of ``gen`` is not read here."""
+    if flag_key not in baseline and not any(x in baseline for x in spellings):
+        return None
+    flat_before, flat_after = _flat(baseline), _flat(content)
+    seen: set[str] = set()
+    for chain in _walk(_parse(baseline, "go")):
+        if chain.type != "binary_expression":
+            continue
+        operator = chain.child_by_field_name("operator")
+        if operator is None or _text(operator) not in ("&&", "||"):
+            continue
+        for call in _instantiations(chain):
+            text = _flat(_text(call))
+            if text in seen:
+                continue
+            seen.add(text)
+            if flat_after.count(text) < flat_before.count(text):
+                return (
+                    f"the explicit instantiation `{text}` in an `&&` or `||` condition would be dropped by the fold, "
+                    "and it may be a call that does work"
+                )
+    return None
 
 
 def refusal_reason(
@@ -1157,6 +1384,26 @@ def refusal_reason(
                 f"the read `{text}` was not folded after its receiver and arguments that do work "
                 "were kept, so they would run twice"
             )
+    # A read whose left operand was dropped to let the engine fold it: if the
+    # engine declined (its key is shadowed, say), the operand is gone for nothing.
+    for text in (r.text for p in mine for r in p.removals.get(key, ()) if r.kind == DECIDED_KIND):
+        if text in flat_after:
+            return (
+                f"the read `{text}` was not folded after the work-free operand beside it was dropped, "
+                "so the condition now means something else"
+            )
+    # Another flag's read dropped beside one of this flag's: if the engine then
+    # left this flag's read standing, the other flag's read is gone for nothing.
+    if any(r.kind == DROPPED for p in mine for r in p.removals.get(key, ())) and _reads_left(
+        content, flag_key, accessors, spellings
+    ):
+        return (
+            "another flag's read was dropped beside this flag's read, which the engine then left "
+            "standing, so the condition now means something else"
+        )
+    dropped = _dropped_instantiation(baseline, content, flag_key, accessors, spellings)
+    if dropped is not None:
+        return dropped
     package = package_shadows(path, baseline) if _mentions(baseline, flag_key, spellings) else frozenset()
     checker = next((p.purity for p in mine if p.purity is not None), None) or go_pure_calls.Checker(repo_dir)
     hoists, declines = scan(baseline, flag_key, accessors, spellings, package, checker, path)

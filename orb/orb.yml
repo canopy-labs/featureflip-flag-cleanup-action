@@ -144,6 +144,15 @@ commands:
           joined by a dot (`github.com/acme/app/pkg/logger.L`). A call rooted
           at one counts as a logging call when a wrapper is judged; what it is
           handed is still judged. On your word, not a proof.
+      trusted-sources:
+        type: string
+        default: ""
+        description: >-
+          TypeScript and JavaScript, with `flag-maps`. Comma-separated getters
+          you declare read text from outside the program, each a receiver and
+          a method joined by a dot (`store.get`). A flag-map write keyed by the
+          result of one counts as inert once the flag is gone. On your word,
+          not a proof.
       key-aliases:
         type: string
         default: ""
@@ -171,6 +180,14 @@ commands:
           file, and that no setup file loads your application code under a
           test's mocks, so a test mocking a key constant's module refuses the flag only when its own imports (or a
           setup file's) may reach a read. On your word, not a proof.
+      isolated-test-files:
+        type: string
+        default: ""
+        description: >-
+          TypeScript and JavaScript only. Comma- or newline-separated path
+          globs, relative to the repository root, of the test files you declare
+          run in a module registry of their own, whatever your runner
+          configuration and scripts say. On your word, not a proof; see README.
       flag-maps:
         type: string
         default: ""
@@ -365,10 +382,12 @@ commands:
             export FEATUREFLIP_TEST_SETTERS="<< parameters.test-setters >>"
             export FEATUREFLIP_TRUSTED_ACCESSORS="<< parameters.trusted-accessors >>"
             export FEATUREFLIP_TRUSTED_LOGGERS="<< parameters.trusted-loggers >>"
+            export FEATUREFLIP_TRUSTED_SOURCES="<< parameters.trusted-sources >>"
             export FEATUREFLIP_KEY_ALIASES="<< parameters.key-aliases >>"
             export FEATUREFLIP_FLAG_MAPS="<< parameters.flag-maps >>"
             export FEATUREFLIP_WORKSPACE_PACKAGES="<< parameters.workspace-packages >>"
             export FEATUREFLIP_ISOLATED_TEST_MOCKS="<< parameters.isolated-test-mocks >>"
+            export FEATUREFLIP_ISOLATED_TEST_FILES="<< parameters.isolated-test-files >>"
             export FEATUREFLIP_DIRECTORIES="<< parameters.directories >>"
             export FEATUREFLIP_IGNORE="<< parameters.ignore >>"
             export FEATUREFLIP_FLAGS="<< parameters.flags >>"
@@ -405,10 +424,12 @@ commands:
               -e FEATUREFLIP_TEST_SETTERS \
               -e FEATUREFLIP_TRUSTED_ACCESSORS \
               -e FEATUREFLIP_TRUSTED_LOGGERS \
+              -e FEATUREFLIP_TRUSTED_SOURCES \
               -e FEATUREFLIP_KEY_ALIASES \
               -e FEATUREFLIP_FLAG_MAPS \
               -e FEATUREFLIP_WORKSPACE_PACKAGES \
               -e FEATUREFLIP_ISOLATED_TEST_MOCKS \
+              -e FEATUREFLIP_ISOLATED_TEST_FILES \
               -e FEATUREFLIP_DIRECTORIES \
               -e FEATUREFLIP_IGNORE \
               -e FEATUREFLIP_FLAGS \

@@ -635,7 +635,7 @@ def _function_name(node: Node) -> tuple[str, Node, Node] | None:
     return _text(inner.child_by_field_name("name")), inner, node
 
 
-def survives(
+def survivors(
     class_outer: Node,
     class_pin: Node,
     kept: list[Node],
@@ -643,19 +643,21 @@ def survives(
     root: Node,
     repo_dir: str,
     flag_names: frozenset[str],
-) -> bool:
-    """Whether every test in ``kept`` (``function_definition`` nodes of the
-    class ``class_outer`` holds, each pinned to the kept value by its own
-    decorators) runs nothing in the class pin's window that can reach the
+) -> list[Node] | None:
+    """The tests of ``kept`` (``function_definition`` nodes of the class
+    ``class_outer`` holds, each pinned to the kept value by its own
+    decorators) that run nothing in the class pin's window that can reach the
     flag (see the module docstring). ``class_pin`` is the removed-value
-    decorator of the class."""
+    decorator of the class. ``None`` when the window the whole class shares
+    (its chain, its decorators, ``setUp``/``tearDown``) cannot be shown
+    inert: then every test of the class may reach the read."""
     bindings = _module_bindings(root)
     if bindings is None:
-        return False
+        return None
     checkout = _Checkout(repo_dir)
     definition = class_outer.child_by_field_name("definition")
     if definition is None:
-        return False
+        return None
     start = _class_of(definition, path, bindings, _module_classes(root))
     chain: list[_Class] = []
     todo: list[_Class] = [start]
@@ -667,14 +669,14 @@ def survives(
         seen.add((cls.file, cls.node.start_byte))
         chain.append(cls)
         if len(chain) > 32:
-            return False
+            return None
         superclasses = cls.node.child_by_field_name("superclasses")
         for base in [] if superclasses is None else [c for c in superclasses.named_children if c.type != "comment"]:
             if base.type in ("keyword_argument", "list_splat", "dictionary_splat"):
-                return False  # metaclass=, or bases this cannot list
+                return None  # metaclass=, or bases this cannot list
             resolved = _resolve_base(base, cls, checkout)
             if resolved is None:
-                return False
+                return None
             if isinstance(resolved, _Class):
                 todo.append(resolved)
     # A chain class defined twice in its module (a base binds whichever
@@ -683,9 +685,9 @@ def survives(
     for cls in chain:
         parsed = checkout.file(cls.file) if cls.file != path else _File(root, bindings, _module_classes(root))
         if parsed is None or _defined_more_than_once(parsed.root, _text(cls.node.child_by_field_name("name"))):
-            return False
+            return None
     if checkout.rebinds({_text(c.node.child_by_field_name("name")) for c in chain} | _FRAMEWORK_NAMES):
-        return False
+        return None
     hooks: dict[str, list[tuple[_Class, Node]]] = {}
     helpers: dict[str, list[tuple[_Class, Node]]] = {}
     members: set[str] = set()
@@ -694,7 +696,7 @@ def survives(
             if cls is start and call.parent is not None and call.parent.id == class_pin.id:  # identity: one _Class per parse
                 continue
             if not _inert_decorator(call, flag_names, checkout, cls.bindings):
-                return False
+                return None
         body = cls.node.child_by_field_name("body")
         for statement in [] if body is None else body.named_children:
             if statement.type in ("comment", "pass_statement", "class_definition"):
@@ -713,24 +715,24 @@ def survives(
                         name not in _runner_names() and name not in _WINDOW_HOOKS or name in _OUTSIDE_ATTRIBUTES
                     ):
                         continue
-                return False
+                return None
             named = _function_name(statement)
             if named is None:
-                return False
+                return None
             name, function, outer = named
             decorated = outer.id != function.id
             if name.startswith("test"):
                 if cls is not start:  # identity: one _Class per parse
-                    return False  # an inherited test would lose the class pin
+                    return None  # an inherited test would lose the class pin
                 continue
             if name in _WINDOW_HOOKS:
                 if decorated:
-                    return False
+                    return None
                 hooks.setdefault(name, []).append((cls, function))
             elif name in _OUTSIDE_HOOKS:
                 continue
             elif name.startswith("__") or name in _runner_names():
-                return False
+                return None
             else:
                 helpers.setdefault(name, []).append((cls, function))
                 if decorated:
@@ -740,15 +742,26 @@ def survives(
         for cls, function in defined:
             block = function.child_by_field_name("body")
             if block is None or not all(_inert_statement(s, name, cls, frozen_members) for s in block.named_children):
-                return False
+                return None
     # The class pin also saves and deletes a waffle row, which fires model
     # signals: a project receiver listening to every model runs there. Every
     # kept-value pin this pass drops does the same (its own row), so that is
     # the pass's existing residue, not this rule's.
-    for test in kept:
-        if not _kept_test_is_closed(test, helpers, flag_names, checkout, bindings):
-            return False
-    return True
+    return [t for t in kept if _kept_test_is_closed(t, helpers, flag_names, checkout, bindings)]
+
+
+def survives(
+    class_outer: Node,
+    class_pin: Node,
+    kept: list[Node],
+    path: str,
+    root: Node,
+    repo_dir: str,
+    flag_names: frozenset[str],
+) -> bool:
+    """Whether every test in ``kept`` survives (:func:`survivors`)."""
+    closed = survivors(class_outer, class_pin, kept, path, root, repo_dir, flag_names)
+    return closed is not None and len(closed) == len(kept)
 
 
 def _kept_test_is_closed(

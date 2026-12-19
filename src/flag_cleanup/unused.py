@@ -117,7 +117,7 @@ import tree_sitter_swift
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
-from flag_cleanup import cross_file_csharp, cross_file_ts, dart_namespace, inert_load, ts_syntax
+from flag_cleanup import cross_file_csharp, cross_file_ts, dart_namespace, inert_load, source_index, ts_syntax
 
 #: ``js`` maps to the TSX grammar deliberately, for the same reason
 #: ``ts_syntax._parser`` does: the engine rewrote with it, and JSX in a ``.js``
@@ -5779,6 +5779,33 @@ def _python_import_scopes(
     return (matches[0].start_byte, matches[0].end_byte), (scope.start_byte, scope.end_byte)
 
 
+def _go_code_spellings(source: str, name: str) -> int:
+    """How many times code outside the import declarations uses the import named ``name``.
+
+    An import is only ever used as a qualifier: the package of a qualified type
+    (a ``package_identifier``), or the operand of a selector that no local binding of
+    the same name shadows. A field, a local or a parameter named like the import is
+    never a use of it."""
+    from flag_cleanup import go_scope
+
+    count = 0
+    imported: set[int] = set()
+    for node in _walk(_shared_parse(source, "go")):
+        if node.child_count and (node.id in imported or node.type == "import_declaration"):
+            imported.update(child.id for child in node.children)
+            continue
+        if node.child_count or node.id in imported or node.text.decode("utf-8", "replace") != name:
+            continue
+        if node.type == "package_identifier":
+            count += 1
+        elif node.type == "identifier" and node.parent is not None and node.parent.type == "selector_expression" \
+                and node.parent.child_by_field_name("operand") is not None \
+                and node.parent.child_by_field_name("operand").id == node.id \
+                and go_scope.local_binding(node, name) is None:
+            count += 1
+    return count
+
+
 def _import_references(
     source: str,
     candidate: Candidate,
@@ -5790,6 +5817,12 @@ def _import_references(
     not counting prose that spells a name in ``blind`` (or any name, with
     ``prose_blind``). Both counts read the same text, the one with the name's
     own declarations blanked."""
+    if language == "go" and candidate.name != "C":
+        # Exact, not conservative: the Go compiler reports an unused import whatever a
+        # comment or a string says, so only a name the code spells is a use, and an
+        # import a deletion stranded beside a string spelling its name must still go.
+        # (``C`` is cgo's, and its preamble comment is code.)
+        return _go_code_spellings(source, candidate.name)
     total = 0
     for name in candidate.names or (candidate.name,):
         text = _without_own_declaration(source, name, language)
@@ -6074,7 +6107,10 @@ def remove_stranded_bindings(
         after, dropped = _drop_closure_discards(before, after)
     methods = _method_candidates if include_methods else (lambda _s, _l: [])
     resolve = (
-        dart_namespace.resolver(path, root)
+        # The whole checkout, not the directory a run was scoped to: a
+        # `package:` import resolves through the nearest `pubspec.yaml`, which
+        # can sit above that directory.
+        dart_namespace.resolver(path, source_index.checkout_root(root))
         if language == "dart" and path is not None and root is not None
         else None
     )
