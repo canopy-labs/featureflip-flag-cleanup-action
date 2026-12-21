@@ -172,3 +172,152 @@ not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
 not_contains = ["""((comment) @comment)"""]
+
+# --- The flag-map form through lodash's `get`: `get(flags, "KEY", false)` is
+# `flags["KEY"]` with a boolean default, so it is folded wherever it stands. The
+# rule matches the SHAPE only (any plain callee, three arguments, the last
+# `true` or `false`); `ts_flag_maps.proven_get` decides whether the callee is
+# lodash's `get` by the file's binding of it, and a shape it does not prove
+# refuses the flag (`ts_flag_maps._file_reason`). `ts_flag_maps.get_shape`
+# states the same shape in code; the map argument is a plain name or member
+# chain, which the `#match?` below and `_GET_MAP` both spell.
+
+[[rules]]
+name = "flag_map__get_literal"
+# accessor-template: flag-map
+query = """(
+  (call_expression
+    function: (identifier) @get_fn
+    arguments: (arguments
+      . [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] @map_object
+      . (string . (string_fragment) @flag_name .)
+      . [(true) (false)] .)) @read
+  (#eq? @map_name "__FLAG_MAP__")
+  (#match? @map_object "^[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call)"""]
+
+[[rules.filters]]
+not_contains = ["""((optional_chain) @optional)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+# --- Value positions of a flag-map read (owner ruling 2026-12-20): an operand of
+# `&&`/`||` wherever it stands, a property's value, a `return` value and an arrow
+# function's body, with at most one pair of parentheses around the read. A
+# listed map holds flag values only, and a map not loaded yet is read as the
+# decided value (README, `flag-maps`). `ts_flag_maps._in_value_slot` states the
+# same list in code; the `ts_flag_maps` corpus test feeds both.
+
+[[rules]]
+# accessor-template: flag-map
+name = "flag_map__literal_index_value"
+query = """(
+  [(binary_expression left: (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read operator: ["&&" "||"])
+   (binary_expression operator: ["&&" "||"] right: (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read)
+   (binary_expression left: (parenthesized_expression (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read) operator: ["&&" "||"])
+   (binary_expression operator: ["&&" "||"] right: (parenthesized_expression (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read))
+   (pair value: (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read)
+   (pair value: (parenthesized_expression (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read))
+   (return_statement (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read)
+   (return_statement (parenthesized_expression (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read))
+   (arrow_function body: (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read)
+   (arrow_function body: (parenthesized_expression (subscript_expression object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] index: (string . (string_fragment) @flag_name .)) @read))]
+  (#eq? @map_name "__FLAG_MAP__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+not_contains = ["""((call_expression) @call)"""]
+
+[[rules.filters]]
+not_contains = ["""((optional_chain) @optional)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+[[rules]]
+# accessor-template: flag-map
+name = "flag_map__member_value"
+query = """(
+  [(binary_expression left: (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read operator: ["&&" "||"])
+   (binary_expression operator: ["&&" "||"] right: (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read)
+   (binary_expression left: (parenthesized_expression (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read) operator: ["&&" "||"])
+   (binary_expression operator: ["&&" "||"] right: (parenthesized_expression (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read))
+   (pair value: (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read)
+   (pair value: (parenthesized_expression (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read))
+   (return_statement (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read)
+   (return_statement (parenthesized_expression (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read))
+   (arrow_function body: (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read)
+   (arrow_function body: (parenthesized_expression (member_expression !optional_chain object: [(identifier) @map_name (member_expression !optional_chain property: (property_identifier) @map_name)] property: (property_identifier) @flag_name) @read))]
+  (#eq? @map_name "__FLAG_MAP__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "read"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+not_contains = ["""((call_expression) @call)"""]
+
+[[rules.filters]]
+not_contains = ["""((optional_chain) @optional)"""]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+# --- redux-saga's `call` effect: `yield call(ACCESSOR, KEY)` resumes with the
+# accessor's result, so the effect folds like `ACCESSOR(KEY)` and leaves
+# `yield true`, which `ts_saga_yield` unwraps only for a saga the module drives
+# itself (anything else iterating it would see one step fewer). Cloned once per plain
+# accessor by the `saga-call` marker (`rule_synthesis.with_accessors`). The file
+# must import `call` from `redux-saga/effects`; `ts_saga_calls.proven` asks the
+# rest (no other binding or use of the name, no `with`) and the run refuses a
+# file that holds the shape without it (`ts_saga_calls.refusals`).
+
+[[rules]]
+name = "accessor_template__saga_call"
+# accessor-template: saga-call
+query = """(
+  (yield_expression
+    (call_expression
+      function: (identifier) @effect
+      arguments: (arguments . (identifier) @sdk_fn . (string . (string_fragment) @flag_name .) .)) @call)
+  (#eq? @effect "call")
+  (#eq? @sdk_fn "__ACCESSOR_TEMPLATE__")
+  (#eq? @flag_name "@stale_flag_name")
+)"""
+replace_node = "call"
+replace = "@treated"
+groups = ["replace_expression_with_boolean_literal"]
+holes = ["treated", "stale_flag_name"]
+
+[[rules.filters]]
+not_contains = ["""((comment) @comment)"""]
+
+# `yield* call(...)` delegates to the effect object rather than running it.
+[[rules.filters]]
+not_enclosing_node = """((yield_expression "*") @delegate)"""
+
+[[rules.filters]]
+enclosing_node = """(
+  (program
+    (import_statement
+      (import_clause (named_imports (import_specifier !alias name: (identifier) @effect_import)))
+      source: (string (string_fragment) @effect_module))) @file
+  (#eq? @effect_import "call")
+  (#eq? @effect_module "redux-saga/effects")
+)"""

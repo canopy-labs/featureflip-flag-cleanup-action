@@ -45,6 +45,7 @@ every module that can load the file and checks how each one reads the table.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -75,10 +76,17 @@ def _language(path: str) -> str:
     return "tsx" if suffix in (".tsx", ".jsx") else "ts" if suffix in (".ts", ".mts", ".cts") else "js"
 
 
-def is_test_path(path: str, source: str) -> bool:
-    """A test file, decided by its path alone; a file holding in-source tests is not one."""
+def is_test_path(path: str, source: str, repo_dir: str | None = None) -> bool:
+    """A test file, decided by its path alone (relative to ``repo_dir`` when
+    given, so a checkout under a ``__tests__`` directory is not all tests); a
+    file holding in-source tests is not one."""
     if "import.meta.vitest" in source:
         return False
+    if repo_dir is not None:
+        try:
+            path = os.path.relpath(os.path.realpath(path), os.path.realpath(repo_dir))
+        except ValueError:
+            pass
     parts = Path(path).parts
     name = Path(path).name
     return "__tests__" in parts or bool(re.search(r"\.(test|spec)\.[^.]+$", name))
@@ -133,7 +141,7 @@ def holds(repo_dir: str, flag_key: str, folding=None) -> dict[str, str]:
     for path, (source, root) in checkout.files().items():
         if flag_key not in source:
             continue
-        test_file = is_test_path(path, source)
+        test_file = is_test_path(path, source, repo_dir)
         for node in ts_syntax._walk(root):
             if node.type != "pair" or _pair_key(node) != flag_key:
                 continue
@@ -156,8 +164,13 @@ def holds(repo_dir: str, flag_key: str, folding=None) -> dict[str, str]:
     from flag_cleanup import ts_table_keys
 
     keys = ts_table_keys.Prover(repo_dir, checkout.files(), flag_key, folding)
+    from flag_cleanup import ts_defaults_tables
+
     for path, binder, name in candidates:
         if path in found:
+            continue
+        if ts_defaults_tables.is_proven_table(path, name):
+            # A defaults table whose flag entry nothing can tell from its absence.
             continue
         why = _unexplained(checkout, path, binder, name, keys)
         if why is None and _exported(checkout.files()[path][1], binder, name):
@@ -259,7 +272,7 @@ def _unexplained(checkout: _Checkout, declaring: str, binder: Node, name: str, k
     matches = {len(source[: m.start()].encode("utf-8")) for m in pattern.finditer(source)}
     # A test file's override bound once to a name may be handed on whole, as its
     # literal could be: each such mention is that literal written in place.
-    handed_on = is_test_path(declaring, source) and sum(
+    handed_on = is_test_path(declaring, source, checkout.repo_dir) and sum(
         1 for n in ts_syntax.all_binding_nodes(root) if _text(n) == name
     ) == 1
     explained = _explained(root, data, {name}, binder, keys, declaring, handed_on=handed_on)

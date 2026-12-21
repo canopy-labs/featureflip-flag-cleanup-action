@@ -2203,3 +2203,59 @@ class Prepass(mock_stubs.Prepass):
             self.removals[key] = [mock_stubs.Removal(mock_stubs.OWN_TEST, test.title) for test in deleted]
             self.edited[key] = edited
             mock_stubs._write_exact(path, edited)
+
+
+@dataclass
+class RowPrepass(mock_stubs.Prepass):
+    """Cuts, before the engine, the rows of a ``describe.each`` table naming one
+    of the flag's keyless wrappers that the test-double pass does not handle (a
+    wrapper that does not qualify for it). Each row is a test whose subject is
+    the wrapper the run folds, admitted by the same whitelist
+    (:func:`flag_cleanup.wrapper_ts._each_row`); it is listed with the deleted
+    tests, and the pass owns the undo."""
+
+    found: tuple = ()
+
+    def apply(self, paths: list[str]) -> None:
+        from flag_cleanup import cross_file_keys, ts_member_rows, wrapper_ts
+
+        names = {w.name for w in self.found}
+        root = self.repo_dir or ""
+        files = ts_scope.Files(root)
+        for path in paths:
+            if not path.endswith(_SUFFIXES):
+                continue
+            try:
+                source = mock_stubs._read_exact(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            language = ts_scope.grammar(path)
+            if not any(n in source for n in names) or not ts_tests.is_test_file(source, language):
+                continue
+            file = files.file(path, source)
+            if file is None:
+                continue
+            scopes: set[str] = set()
+            cut_names: set[str] = set()
+            for node in cross_file_keys.walk(file.root):
+                if node.type != "string_fragment" or node.text.decode("utf-8", "replace") not in names:
+                    continue
+                for wrapper in self.found:
+                    if wrapper.name != node.text.decode("utf-8", "replace"):
+                        continue
+                    each = wrapper_ts._each_row(node, file, wrapper, root)
+                    if each is not None:
+                        scopes.add(each.scope)
+                        cut_names.add(wrapper.name)
+            if not scopes:
+                continue
+            independent = ts_isolation.independent(path, root)
+            edited, cut = ts_member_rows.cut(source, language, frozenset(cut_names), frozenset(scopes), independent)
+            if not cut:
+                continue
+            key = os.path.abspath(path)
+            self.spelled[key] = path
+            self.originals[key] = source
+            self.removals[key] = ts_member_rows.removals(cut)
+            self.edited[key] = edited
+            mock_stubs._write_exact(path, edited)

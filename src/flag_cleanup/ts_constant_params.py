@@ -1197,9 +1197,12 @@ def _alias_keys(
     """Each pattern a config uses to redirect a module: the keys of
     ``moduleNameMapper`` (regular expressions), the keys of an ``alias`` object
     and the ``find`` of an alias entry (a plain name, or a regular expression
-    when written as a regex literal). ``(text, is_regex)``; ``(None, True)``
-    stands for one this pass cannot read, which counts as a redirect. An
-    entry ``skip`` holds is left out."""
+    when written as a regex literal). A key of an ``alias`` object that
+    starts with ``^`` or ends with ``$`` is a regular expression too: Babel's
+    ``module-resolver`` reads it as one (``'^#(.+)': './src/\\1'``), and
+    webpack's exact-match ``'name$'`` matches no more as one. ``(text,
+    is_regex)``; ``(None, True)`` stands for one this pass cannot read, which
+    counts as a redirect. An entry ``skip`` holds is left out."""
     found: list[tuple[str | None, bool]] = []
     skipped = skip or (lambda _node: False)
 
@@ -1207,7 +1210,12 @@ def _alias_keys(
         if node is not None and skipped(node):
             return
         read = _literal_or_none(node, data)
-        found.append((read[0], regex or read[1]) if read is not None else (None, True))
+        if read is None:
+            found.append((None, True))
+            return
+        text, literal_regex = read
+        shaped = isinstance(text, str) and (text.startswith("^") or text.endswith("$"))
+        found.append((text, regex or literal_regex or shaped))
 
     def keys(obj: Node | None, regex: bool) -> None:
         if obj is None or obj.type != "object":
@@ -1222,13 +1230,15 @@ def _alias_keys(
                 if key is None:
                     found.append((None, True))
                 elif key.type in ("property_identifier", "identifier", "number"):
-                    found.append((data[key.start_byte : key.end_byte].decode("utf-8", "replace"), regex))
+                    text = data[key.start_byte : key.end_byte].decode("utf-8", "replace")
+                    found.append((text, regex or text.endswith("$")))  # webpack's exact `vue$:`
                 elif key.type == "computed_property_name":
                     take(key.named_children[0] if key.named_children else None, regex)
                 else:
                     take(key, regex)
             elif member.type == "shorthand_property_identifier":
-                found.append((data[member.start_byte : member.end_byte].decode("utf-8", "replace"), regex))
+                text = data[member.start_byte : member.end_byte].decode("utf-8", "replace")
+                found.append((text, regex or text.endswith("$")))
             elif member.type != "comment":
                 found.append((None, True))  # a spread, a method
 

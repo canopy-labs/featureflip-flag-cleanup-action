@@ -484,9 +484,11 @@ def run(
             config.test_setters
         ), ts_key_names.declaring(config.code_keys()), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
+        ), ts_workspace.declaring_built(config.built_workspace_packages), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
             config.isolated_test_mocks
-        ), ts_isolation.declaring(config.isolated_test_files):
+        ), ts_isolation.declaring(config.isolated_test_files), ts_isolation.declaring_independent(
+            config.independent_test_files
+        ):
             proposed = 0
             for candidate in resolved_client.removal_candidates(
                 config.org, config.project, config.staleness

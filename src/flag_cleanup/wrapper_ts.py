@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field, replace
@@ -952,7 +953,23 @@ _SETUP_VALUE = re.compile(
 )
 
 
-def setup_files(repo_dir: str) -> frozenset[str] | None:
+def _not_an_option(text: str, start: int) -> bool:
+    """Whether the option word at ``start`` is no option: a segment of a path
+    (right after a ``/`` or ``\\`` that does not end a ``/* */`` comment, as
+    in ``'./tests/setupFiles.ts'``), or on a line that is a comment from its
+    start (``// … globalSetup stays``; a ``/*`` or ``*`` line with no ``*/``
+    before the word)."""
+    before = text[start - 1 : start]
+    if before in ("/", "\\") and text[start - 2 : start] != "*/":
+        return True
+    line = text[text.rfind("\n", 0, start) + 1 : start]
+    stripped = line.lstrip()
+    if stripped.startswith("//"):
+        return True
+    return stripped.startswith(("/*", "*")) and "*/" not in line
+
+
+def setup_files(repo_dir: str, *, skip_comments: bool = False, skip_named: bool = False) -> frozenset[str] | None:
     """What every runner config of the checkout names as a setup file
     (``setupFiles``, ``setupFilesAfterEnv``/``AfterEach``, ``globalSetup``),
     as path tails with no ``./`` or ``<rootDir>/`` (``src/setup.ts``,
@@ -960,7 +977,13 @@ def setup_files(repo_dir: str) -> frozenset[str] | None:
     test and need not be named like one, yet it runs in every test's process
     and may set what a client answers. ``None`` when a config spells one of
     the options with a value this cannot read (a variable, a function call),
-    which callers take as "any file may be one"."""
+    which callers take as "any file may be one". With ``skip_comments``, an
+    option named only inside a script config's comment configures nothing;
+    without it, such a mention also leaves the list unknown, which some
+    callers lean on for configs no scan finds. With ``skip_named``, an
+    option word that is no option (:func:`_not_an_option`: inside a path or on
+    a comment line) is passed over; other callers keep the plain scan, where
+    such a word leaves the list unknown."""
     from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
 
     listed = source_files(Path(checkout_root(repo_dir)), (*_CONFIG_SUFFIXES, ".yml", ".yaml", ".jsonc"), _SKIP_DIRS)
@@ -990,7 +1013,12 @@ def setup_files(repo_dir: str) -> frozenset[str] | None:
         text = _read(str(config))
         if text is None:
             return None
+        quiet = _comment_spans(text, config.suffix) if skip_comments and config.suffix != ".json" else []
         for option in _SETUP_OPTION.finditer(text):
+            if any(start <= option.start() < end for start, end in quiet):
+                continue  # a comment configures nothing
+            if skip_named and _not_an_option(text, option.start()):
+                continue  # `'./tests/setupFiles.ts'`, a comment: no option
             value = _SETUP_VALUE.match(text, option.end())
             if value is None:
                 return None
@@ -1002,6 +1030,16 @@ def setup_files(repo_dir: str) -> frozenset[str] | None:
                 elif spec.startswith("../"):
                     tails.add(re.sub(r"^(\.\./)+", "", spec))
     return frozenset(t for t in tails if t)
+
+
+def _comment_spans(text: str, suffix: str) -> list[tuple[int, int]]:
+    """The character spans of a script config's comments."""
+    data = text.encode("utf-8")
+    spans = []
+    for node in ts_syntax._walk(ts_syntax._parse(text, "ts" if suffix.endswith("ts") else "js")):
+        if node.type == "comment":
+            spans.append((len(data[: node.start_byte].decode("utf-8", "replace")), len(data[: node.end_byte].decode("utf-8", "replace"))))
+    return spans
 
 
 #: Mocha's config files: ``.mocharc.json``, ``.mocharc.yml``, ``.mocharc.cjs``…
@@ -6029,29 +6067,453 @@ def _row_string(node: Node, file: ts_scope.File, wrapper: wi.Wrapper, repo_dir: 
 
 
 def _setup_extends(repo_dir: str) -> bool:
-    """Whether a runner setup file of the checkout may define a matcher
-    (``expect.extend``), which could redefine one a cut row's test trusts
-    (``toBe``); also when the setup files cannot be read."""
+    """Whether a runner setup file of the checkout may define a matcher a cut
+    row's test trusts (``toBe``, :func:`ts_member_rows.extends_trusted`) or
+    may count the tests that ran (:func:`_setup_counts`, in the file or any
+    module it loads, :func:`_loads_clean`; per-test hooks see one test each
+    and are not judged); also when a setup file cannot be read, or the
+    configs name them in a way this cannot read."""
     from flag_cleanup import source_index, ts_driven_clients as dc
 
     memo = source_index.run_memo("ts_setup_extends")
     if memo is not None and repo_dir in memo:
         return memo[repo_dir]
-    tails = setup_files(repo_dir)
-    if tails is None:
-        found = True
-    else:
+    tails = setup_files(repo_dir, skip_named=True)
+    found = tails is None
+    if tails is not None:
         state = dc._checkout(repo_dir)
         state.refresh()
-        found = False
-        for path in state.listing:
-            if _setup_file(path, tails):
+        for src in source_index.files(repo_dir, frozenset(dc._LOADER_SUFFIXES)):
+            path = src.resolved
+            if not _setup_file(path, tails):
+                continue
+            text = state.texts.get(path)
+            if text is None:
                 text = _read(path)
-                if text is None or ts_member_rows.EXTENDS.search(text):
-                    found = True
-                    break
+            # A file of another syntax (a component file) is not read: it may do anything.
+            if text is None or not path.endswith(ts_scope.FAMILY_EXTENSIONS):
+                found = True
+                break
+            if not _loads_clean(path, repo_dir, "setup", _setup_counts, include_self=True):
+                found = True  # an `afterAll` there, or in what it loads, may count the tests that ran
+                break
+            if ts_member_rows.extends_trusted(text, ts_scope.grammar(path)):
+                found = True
+                break
     if memo is not None:
         memo[repo_dir] = found
+    return found
+
+
+#: Files a loader reads as no code: an import of one registers nothing.
+_INERT_SUFFIXES = (".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".json", ".html", ".md", ".txt")
+#: Modules the runner itself is: a load of one is the runner's own.
+_RUNNER_SPECS = frozenset({"vitest", "@jest/globals", "bun:test"})
+#: What a setup file, or a module it loads, may do to count the tests that
+#: ran: an ``afterAll`` (per-test hooks see one test each), the global
+#: object, vitest's file-scoped ``onTestFinished``/``onTestFailed``.
+_SETUP_COUNTING = re.compile(rb"\b(?:afterAll|globalThis|global|onTestFinished|onTestFailed)\b")
+#: A fixture's ``scope`` other than a literal ``"test"`` (``"file"``,
+#: ``"worker"``, a variable) may count tests across the file.
+_SCOPE_WORD = re.compile(rb"\bscope\b")
+_TEST_SCOPE = re.compile(rb"""\s*:\s*(['"`])test\1""")
+#: The runners' module loaders, by member name (``vi.importActual("./x")``;
+#: ``vi.mock("./x")`` with no factory reads the module to mock it).
+_RUNNER_LOAD_MEMBERS = frozenset({"importActual", "requireActual", "importMock", "requireMock", "mock", "doMock"})
+#: Loaders this does not follow (``createRequire(...)``, ``jiti(...)``).
+_OTHER_LOADERS = frozenset({"createRequire", "createJiti", "jiti", "_load", "__non_webpack_require__"})
+
+
+def _hooks_in_loaded(path: str) -> bool:
+    """Whether a module a test file loads names a hook or the global object."""
+    return ts_member_rows.mentions_hooks(_read(path) or "")
+
+
+def _setup_counts(text: str) -> bool:
+    """Whether a setup file's text, or a module it loads, may count the tests
+    that ran (:data:`_SETUP_COUNTING`, or a fixture scope other than ``"test"``)."""
+    data = text.encode("utf-8")
+    if _SETUP_COUNTING.search(data):
+        return True
+    return any(_TEST_SCOPE.match(data, m.end()) is None for m in _SCOPE_WORD.finditer(data))
+
+
+def _loads_hookless(path: str, repo_dir: str) -> bool:
+    """Whether no module the test file ``path`` loads, followed through the
+    modules those load in turn, may register a lifecycle hook: none names a
+    hook or the global object (:func:`ts_member_rows.mentions_hooks`). See
+    :func:`_loads_clean` for what is followed and what refuses."""
+    return _loads_clean(path, repo_dir, "test", lambda text: ts_member_rows.mentions_hooks(text), include_self=False)
+
+
+def _loads_clean(path: str, repo_dir: str, kind: str, counts: Callable[[str], bool], include_self: bool) -> bool:
+    """Whether ``counts`` holds for no module ``path`` loads (nor for ``path``
+    itself with ``include_self``), transitively. Every specifier is resolved
+    as the runner would (:func:`_load_targets`: a runner alias, then the
+    compiler's own resolution with ``paths``/``baseUrl`` and workspace
+    packages), and every file it lands on is read. Refuses when a specifier
+    resolves to nothing and is not provably a package outside the checkout,
+    when a specifier is not a plain string, or when a loaded file is of
+    another syntax or cannot be read. A file read as no code (a stylesheet,
+    an image, JSON) is inert; a type-only import loads nothing."""
+    from flag_cleanup import source_index
+
+    memo = source_index.run_memo("ts_loads_clean")
+    key = (os.path.realpath(path), repo_dir, kind)
+    if memo is not None and key in memo:
+        return memo[key]
+    seen: set[str] = set()
+    queue = [os.path.realpath(path)]
+    verdict = True
+    while queue and verdict:
+        current = queue.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current.endswith(_INERT_SUFFIXES):
+            continue
+        text = _read(current)
+        if text is None or not current.endswith(ts_scope.FAMILY_EXTENSIONS):
+            verdict = False
+            break
+        if (include_self or current != key[0]) and counts(text):
+            verdict = False
+            break
+        specs = _load_specifiers(text, ts_scope.grammar(current))
+        if specs is None:
+            verdict = False
+            break
+        for spec in specs:
+            targets = _load_targets(current, spec, repo_dir)
+            if targets is None:
+                verdict = False
+                break
+            queue.extend(os.path.realpath(t) for t in targets)
+    if memo is not None:
+        memo[key] = verdict
+    return verdict
+
+
+def _load_targets(reader: str, spec: str, repo_dir: str) -> list[str] | None:
+    """The files a load of ``spec`` from ``reader`` may read: every runner
+    alias matching it (:func:`ts_driven_clients.every_alias`) and the
+    compiler's resolution (:func:`ts_scope.resolve`). Empty for the runner's
+    own module, a Node built-in, a file read as no code, or a bare name that
+    is provably a package outside the checkout (the checkout declares, locks or
+    installs it, and no workspace package is named so); ``None`` when an alias
+    config cannot be read, an alias matches with a target this cannot find, or
+    the specifier resolves to nothing else."""
+    from flag_cleanup import source_index, ts_driven_clients, ts_workspace
+
+    aliases = source_index.run_memo("ts_every_alias")
+    if aliases is not None and repo_dir in aliases:
+        every = aliases[repo_dir]
+    else:
+        every = ts_driven_clients.every_alias(repo_dir)
+        if aliases is not None:
+            aliases[repo_dir] = every
+    extra = _project_aliases(repo_dir)
+    if every is None or extra is None:
+        return None
+    targets: list[str] = []
+    for alias in (*every, *extra):
+        target = ts_driven_clients._apply(alias, spec)
+        if target is True:
+            return None
+        if isinstance(target, str):
+            targets.append(target)
+    found = ts_scope.resolve(reader, spec, repo_dir)
+    if found is not None:
+        targets.append(found)
+    if targets or spec.split("?", 1)[0].endswith(_INERT_SUFFIXES):
+        return targets
+    if spec.startswith((".", "/")):
+        return None
+    if spec in _RUNNER_SPECS or spec.startswith("node:") or _package_name(spec) in _NODE_BUILTINS:
+        return []
+    # `@/x`, `@x`: no package has that name, only an alias can answer it.
+    if _package_name(spec) is None or ts_workspace.named(spec, repo_dir) or not may_be_package(reader, spec, repo_dir):
+        return None
+    return []
+
+
+#: Every file name Vitest or Vite reads as a config (``vite.unit.config.ts``,
+#: ``vitest.e2e.config.mts``), or as a workspace/projects list.
+_PROJECT_CONFIG = re.compile(r"^(?:vitest|vite)(?:\.[^/]+)?\.config\.[cm]?[jt]s$|^vitest\.(?:workspace|projects)\.(?:[cm]?[jt]s|json)$", re.I)
+_GLOB_CHARS = re.compile(r"[*?\[{]")
+
+
+def _project_aliases(repo_dir: str) -> list | None:
+    """The alias entries of every runner config the scan of
+    :func:`ts_driven_clients.every_alias` does not read: any file Vitest or
+    Vite takes as a config by name (:data:`_PROJECT_CONFIG`), every config a
+    ``projects``/``workspace`` list or an ``extends`` names by path or glob,
+    and every module of the checkout any of them loads (:func:`_config_loads`:
+    ``{ ...shared }``, ``mergeConfig(base, …)``), transitively. ``None`` when
+    one cannot be read, or a list, an ``extends`` or a load is not spelled as
+    paths this can follow (a variable, a call, a brace glob)."""
+    from flag_cleanup import source_index, ts_driven_clients
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+
+    memo = source_index.run_memo("ts_project_aliases")
+    if memo is not None and repo_dir in memo:
+        return memo[repo_dir]
+    known = {p.resolve() for p in ts_driven_clients._runner_configs(repo_dir)}
+    listed = source_files(Path(checkout_root(repo_dir)), _CONFIG_SUFFIXES, _SKIP_DIRS)
+    queue = sorted({*known, *(p.resolve() for p in listed if _PROJECT_CONFIG.match(p.name))})
+    seen: set[Path] = set()
+    found: list | None = []
+    while queue and found is not None:
+        config = queue.pop()
+        if config in seen or config.name == "package.json":
+            continue
+        seen.add(config)
+        if config not in known:
+            read = ts_driven_clients._aliases_in(config)
+            more = _json_aliases(config) if config.suffix == ".json" else []
+            if read is None or more is None:
+                found = None
+                break
+            found += read[0] + more
+        named = _projects_named(config)
+        loaded = _config_loads(config, repo_dir)
+        if named is None or loaded is None:
+            found = None
+            break
+        queue.extend(named)
+        queue.extend(loaded)  # `...shared`, `mergeConfig(base, …)`: an alias built in a module the config loads
+    if memo is not None:
+        memo[repo_dir] = found
+    return found
+
+
+#: The packages a runner config is read by, whose modules it may load.
+_CONFIG_RUNNERS = frozenset({"vitest", "vite", "@jest/globals", "jest", "bun:test"})
+
+
+def _json_aliases(path: Path) -> list | None:
+    """A JSON module a runner config loads, read as an alias map wherever it
+    sits (``resolve: { alias: json }``): every key with a string value, and
+    every ``{ "find", "replacement" }`` entry. ``None`` when it does not parse."""
+    import json
+
+    from flag_cleanup import ts_driven_clients
+
+    text = _read(str(path))
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    found: list = []
+    pending = [data]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            find, replacement = item.get("find"), item.get("replacement")
+            if isinstance(find, str):
+                found.append(ts_driven_clients._Alias(path, find, False, replacement if isinstance(replacement, str) else None))
+            for key, value in item.items():
+                if isinstance(value, str):
+                    found.append(ts_driven_clients._Alias(path, key, False, value))
+                else:
+                    pending.append(value)
+        elif isinstance(item, list):
+            pending += item
+    return found
+
+
+def _config_loads(config: Path, repo_dir: str) -> list[Path] | None:
+    """The modules of the checkout a runner config (or a module one loads)
+    loads, for :func:`_project_aliases` to read too. A package (its name
+    declared, locked or installed, and no workspace package's) is not
+    followed; ``None`` when a load is not a plain string, a relative one does
+    not resolve, or a bare one is neither a package nor resolvable."""
+    from flag_cleanup import ts_workspace
+
+    if config.suffix == ".json":
+        return []
+    text = _read(str(config))
+    if text is None or not config.name.endswith(ts_scope.FAMILY_EXTENSIONS):
+        return None
+    specs = _load_specifiers(text, ts_scope.grammar(str(config)))
+    if specs is None:
+        return None
+    found: list[Path] = []
+    for spec in specs:
+        bare = spec.split("?", 1)[0]
+        if bare.endswith(".json") and spec.startswith((".", "/")):
+            # `import r from "./resolve.json"; defineConfig({ resolve: r })`: read as a config
+            target_json = (config.parent / bare).resolve()
+            if not target_json.is_file():
+                return None
+            found.append(target_json)
+            continue
+        if bare.endswith(_INERT_SUFFIXES) and not bare.endswith(".json"):
+            continue
+        target = ts_scope.resolve(str(config), spec, repo_dir)
+        inside = target is not None and f"{os.sep}node_modules{os.sep}" not in str(Path(target).resolve())
+        if inside:
+            found.append(Path(target).resolve())
+            continue
+        if target is None and spec.startswith((".", "/")):
+            return None
+        name = _package_name(spec)
+        if name in _CONFIG_RUNNERS or spec.startswith("node:") or name in _NODE_BUILTINS:
+            continue  # `vitest/config`, `vite`: the runner that reads the config
+        # A workspace package is judged so even when a copy sits in
+        # `node_modules` (pnpm's injected dependencies).
+        if name is None or ts_workspace.named(spec, repo_dir) or not may_be_package(str(config), spec, repo_dir):
+            return None
+    return found
+
+
+def _projects_named(config: Path) -> list[Path] | None:
+    """The config files ``config`` names in a ``projects``/``workspace`` list
+    (a workspace file's whole default export) or an ``extends``: a path to a
+    file, or every file a glob matches (a directory's own config is found by
+    name). ``None`` for an entry this cannot read, or a path that is not there."""
+    text = _read(str(config))
+    if text is None:
+        return None
+    workspace_file = config.name.lower().startswith(("vitest.workspace.", "vitest.projects."))
+    if config.suffix != ".json" and not config.name.endswith(ts_scope.FAMILY_EXTENSIONS):
+        return None
+    if not workspace_file and not re.search(r"\b(?:projects|workspace|extends)\b", text):
+        return []
+    paths: list[str] = []
+    if config.suffix == ".json":
+        import json
+
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return []  # no runner reads it
+        lists = [data] if workspace_file else []
+        pending = [data]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                for key, value in item.items():
+                    if key in ("projects", "workspace"):
+                        lists.append(value)
+                    elif key == "extends" and not isinstance(value, bool):
+                        if not isinstance(value, str):
+                            return None
+                        paths.append(value)
+                    else:
+                        pending.append(value)
+            elif isinstance(item, list):
+                pending += item
+        for entries in lists:
+            if not isinstance(entries, list):
+                return None
+            for entry in entries:
+                if isinstance(entry, str):
+                    paths.append(entry)
+                elif isinstance(entry, dict):
+                    pass  # an inline project: its keys were walked above
+                else:
+                    return None
+    else:
+        root = ts_syntax._parse(text, ts_scope.grammar(str(config)))
+        arrays: list[Node] = []
+        if workspace_file:
+            exported = next((n for n in root.named_children if n.type == "export_statement" and n.child_by_field_name("value") is not None), None)
+            value = exported.child_by_field_name("value") if exported is not None else None
+            while value is not None and value.type in ("call_expression", "parenthesized_expression", "as_expression", "satisfies_expression"):
+                if value.type == "call_expression":
+                    arguments = value.child_by_field_name("arguments")
+                    value = arguments.named_children[0] if arguments is not None and arguments.named_children else None
+                else:
+                    value = value.named_children[0] if value.named_children else None
+            if value is None or value.type != "array":
+                return None
+            arrays.append(value)
+        for node in cross_file_keys.walk(root):
+            if node.type != "pair":
+                continue
+            key = node.child_by_field_name("key")
+            value = node.child_by_field_name("value")
+            name = None if key is None else ts_member_rows._plain_string(key) if key.type == "string" else _text(key)
+            if name in ("projects", "workspace"):
+                if value is None or value.type != "array":
+                    return None
+                arrays.append(value)
+            elif name == "extends":
+                if value is not None and value.type in ("true", "false"):
+                    continue
+                spec = ts_member_rows._plain_string(value) if value is not None else None
+                if spec is None:
+                    return None
+                paths.append(spec)
+        for array in arrays:
+            for entry in array.named_children:
+                if entry.type == "comment" or entry.type == "object":
+                    continue  # an inline project: its pairs are walked above
+                spec = ts_member_rows._plain_string(entry)
+                if spec is None:
+                    return None
+                paths.append(spec)
+    found: list[Path] = []
+    base = config.parent
+    for spec in paths:
+        if spec.startswith("!"):
+            continue  # an exclusion names nothing to read
+        if "{" in spec:
+            return None  # a brace set, which `Path.glob` does not expand
+        if _GLOB_CHARS.search(spec):
+            found += [p.resolve() for p in base.glob(spec.removeprefix("./")) if p.is_file()]
+            continue
+        target = (base / spec).resolve()
+        if target.is_dir():
+            continue  # its config has a config's name, read by name
+        if not target.is_file():
+            return None
+        found.append(target)
+    return found
+
+
+def _load_specifiers(source: str, language: str) -> list[str] | None:
+    """The specifiers a file loads: ``import``/``export … from`` (not a
+    type-only one), ``import x = require()``, ``import()``, ``require()`` and
+    the runners' loaders (``vi.importActual``, ``vi.mock``); ``None`` when one
+    is not a plain string or another loader is called."""
+    found: list[str] = []
+    for node in cross_file_keys.walk(ts_syntax._parse(source, language)):
+        if node.type in ("import_statement", "export_statement"):
+            if any(c.type == "type" for c in node.children):
+                continue  # `import type { X } from "./x"`: erased
+            spec = node.child_by_field_name("source")
+            if spec is None and node.type == "import_statement":
+                # `import x = require("./y")`
+                spec = next((n for n in cross_file_keys.walk(node) if n.type == "string"), None)
+                if spec is None:
+                    return None
+            if spec is not None:
+                text = ts_member_rows._plain_string(spec)
+                if text is None:
+                    return None
+                found.append(text)
+        elif node.type == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is None:
+                continue
+            if function.type == "identifier" and _text(function) in _OTHER_LOADERS:
+                return None
+            loads = function.type == "import" or _text(function) == "require"
+            if function.type == "member_expression":
+                prop = function.child_by_field_name("property")
+                loads = prop is not None and _text(prop) in _RUNNER_LOAD_MEMBERS
+            if not loads:
+                continue
+            arguments = node.child_by_field_name("arguments")
+            args = [] if arguments is None else [a for a in arguments.named_children if a.type != "comment"]
+            text = ts_member_rows._plain_string(args[0]) if args else None
+            if text is None or (len(args) != 1 and function.type != "member_expression"):
+                return None
+            found.append(text)
     return found
 
 
@@ -6064,12 +6526,17 @@ def _each_row(
     factory = ts_scope.factory_name(wrapper.owner)
     if wrapper.kind != "method" or factory is None or file.path == wrapper.path or _text(node) != wrapper.name:
         return None
-    found = ts_member_rows.row_of(node, file.source, ts_scope.grammar(file.path))
+    from flag_cleanup import ts_isolation
+
+    independent = repo_dir is not None and ts_isolation.independent(file.path, repo_dir)
+    found = ts_member_rows.row_of(node, file.source, ts_scope.grammar(file.path), independent)
     if found is None or found[1] != wrapper.name:
         return None
     each = found[0]
-    if ts_member_rows._objects(each) and (repo_dir is None or _setup_extends(repo_dir)):
-        return None  # a cut needs the setup files read (see `_setup_extends`)
+    if ts_member_rows._objects(each) and (
+        repo_dir is None or _setup_extends(repo_dir) or not _loads_hookless(file.path, repo_dir)
+    ):
+        return None  # a cut needs the setup files and the modules the file loads read
     for name in each.factories:
         imported = file.import_of(name)
         if (

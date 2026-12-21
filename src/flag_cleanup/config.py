@@ -251,6 +251,11 @@ class Config:
     #: ``import-unresolved`` (``off``, the default); see
     #: :func:`flag_cleanup.ts_workspace.following`.
     workspace_packages: str = "off"
+    #: ``independent-test-files``: TypeScript and JavaScript. Globs, relative to
+    #: the repository root, of the test files whose tests the customer declares
+    #: each pass whatever other tests of the file ran before them. See
+    #: :func:`flag_cleanup.ts_isolation.declaring_independent`.
+    independent_test_files: tuple[str, ...] = ()
     #: ``isolated-test-mocks``: TypeScript and JavaScript. The customer's word
     #: that each test file runs in a module registry of its own and that no
     #: setup file loads application code under a test's mocks, so a module
@@ -263,6 +268,11 @@ class Config:
     #: registry of their own, whatever the runner's configuration and scripts
     #: say. See :func:`flag_cleanup.ts_isolation.declaring`.
     isolated_test_files: tuple[str, ...] = ()
+    #: ``built-workspace-packages``: TypeScript and JavaScript, with
+    #: ``workspace-packages: follow``. Names of the workspace packages the
+    #: customer declares are built by ``tsc`` from their own source before the
+    #: tests run. See :func:`flag_cleanup.ts_workspace.declaring_built`.
+    built_workspace_packages: tuple[str, ...] = ()
 
     def code_key(self, flag_key: str) -> str:
         """``flag_key`` as the code spells it: its alias, or itself."""
@@ -467,10 +477,17 @@ class Config:
             key_aliases=_parse_key_aliases(_get(env, "FEATUREFLIP_KEY_ALIASES", "")),
             flag_maps=flag_maps,
             workspace_packages=_parse_workspace_packages(_get(env, "FEATUREFLIP_WORKSPACE_PACKAGES", "off")),
+            independent_test_files=_parse_test_file_globs(
+                "FEATUREFLIP_INDEPENDENT_TEST_FILES", _get(env, "FEATUREFLIP_INDEPENDENT_TEST_FILES", "")
+            ),
             isolated_test_mocks=_parse_bool(
                 "FEATUREFLIP_ISOLATED_TEST_MOCKS", _get(env, "FEATUREFLIP_ISOLATED_TEST_MOCKS", "false")
             ),
             isolated_test_files=_parse_isolated_test_files(_get(env, "FEATUREFLIP_ISOLATED_TEST_FILES", "")),
+            built_workspace_packages=_parse_built_workspace_packages(
+                _get(env, "FEATUREFLIP_BUILT_WORKSPACE_PACKAGES", ""),
+                _get(env, "FEATUREFLIP_WORKSPACE_PACKAGES", "off"),
+            ),
         )
 
 
@@ -766,6 +783,18 @@ def _parse_trusted_accessors(value: str, accessors: tuple[str, ...]) -> tuple[st
     return tuple(dict.fromkeys(names))
 
 
+def _parse_test_file_globs(name: str, value: str) -> tuple[str, ...]:
+    """Split and validate a test-file glob input (``name``), in the grammar of
+    ``isolated-test-files`` (:func:`_parse_isolated_test_files`)."""
+    from flag_cleanup import ts_isolation
+
+    entries = ts_isolation.split_patterns(value)
+    problems = [f"{entry!r} {why}" for entry in entries if (why := ts_isolation.pattern_problem(entry))]
+    if problems:
+        raise ConfigError(f"unsupported {name} value(s): " + "; ".join(problems))
+    return tuple(dict.fromkeys(entries))
+
+
 def _parse_isolated_test_files(value: str) -> tuple[str, ...]:
     """Split and validate ``FEATUREFLIP_ISOLATED_TEST_FILES``: path globs relative to the
     repository root, one per line or comma-separated. A glob that cannot be read would declare
@@ -777,6 +806,31 @@ def _parse_isolated_test_files(value: str) -> tuple[str, ...]:
     if problems:
         raise ConfigError("unsupported FEATUREFLIP_ISOLATED_TEST_FILES value(s): " + "; ".join(problems))
     return tuple(dict.fromkeys(entries))
+
+
+#: An npm package name: lower case, an optional ``@scope/``, no leading ``.``
+#: or ``_`` in either part, and none of the characters a path or version adds.
+_PACKAGE_NAME_RE = re.compile(r"\A(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*\Z")
+
+
+def _parse_built_workspace_packages(value: str, workspace_packages: str) -> tuple[str, ...]:
+    """Split and validate ``FEATUREFLIP_BUILT_WORKSPACE_PACKAGES``: package names, one per line
+    or comma-separated. A name that is not a package's, or the input without
+    ``workspace-packages: follow``, would declare nothing, silently, so it fails the run."""
+    names = tuple(dict.fromkeys(item.strip() for item in re.split(r"[,\n]", value) if item.strip()))
+    invalid = [name for name in names if not _PACKAGE_NAME_RE.match(name)]
+    if invalid:
+        raise ConfigError(
+            "unsupported FEATUREFLIP_BUILT_WORKSPACE_PACKAGES value(s): "
+            f"{', '.join(repr(name) for name in invalid)}; each must be a package name as its "
+            "package.json spells it (`@acme/utils`), not a path, a glob or a version"
+        )
+    if names and workspace_packages.strip().lower() != "follow":
+        raise ConfigError(
+            "FEATUREFLIP_BUILT_WORKSPACE_PACKAGES needs FEATUREFLIP_WORKSPACE_PACKAGES=follow: "
+            "without it no workspace package is followed, so the declaration would change nothing"
+        )
+    return names
 
 
 def _parse_trusted_sources(value: str) -> tuple[str, ...]:

@@ -378,6 +378,24 @@ inputs:
       `import-unresolved`. Any other value fails the run immediately (exit 2).
     required: false
     default: 'off'
+  independent-test-files:
+    description: >-
+      TypeScript and JavaScript only. Comma- or newline-separated path globs,
+      relative to the repository root, of the test files whose tests you
+      declare each pass whatever other tests of the same file ran before them
+      (`packages/**/*.unit.test.ts`), and leave no stored snapshot behind. A
+      `describe.each` table row that tests only a removed flag's keyless
+      wrapper is then cut from a named file even when its test calls code the
+      Action cannot prove leaves the file's other tests alone. The declaration
+      covers tests, not hooks: a file that may register a hook outside the
+      closed form (see README), has a hook that can count its tests, has a
+      snapshot file beside it, or whose setup files may redefine a matcher the
+      Action trusts (`toBe`, `toEqual`, …) keeps the row. On your
+      word, not a proof: if a kept test depends on a cut row's test, the run
+      fails it. Glob syntax as for `isolated-test-files`; unsupported syntax
+      fails the run immediately (exit 2). Empty (the default) changes nothing.
+    required: false
+    default: ''
   isolated-test-mocks:
     description: >-
       TypeScript and JavaScript only. `true` declares that each of your test
@@ -408,6 +426,35 @@ inputs:
       be wrong. Each named file runs in a module registry of its own: no other test file is loaded into it, whether as a setup file or an import. Glob syntax: literal characters, `*`, `?`, `**` as a whole segment, `{a,b}` of literal alternatives; an
       absolute path, `..`, a character class, an extglob, `!` or other syntax fails the run immediately
       (exit 2). Empty (the default) changes nothing.
+    required: false
+    default: ''
+  built-workspace-packages:
+    description: >-
+      TypeScript and JavaScript only, with `workspace-packages: follow`.
+      Comma- or newline-separated names of workspace packages of your
+      repository (`@acme/utils`) whose build output your tests load and that
+      you declare are built by `tsc` from their own source, with the
+      package's own `tsconfig`, before the tests run (a root `tsc -b`, say).
+      An import of a named package is then followed from its build output
+      (`main: ./dist/index.js`) back to its source, as it is for a package
+      whose own build script runs `tsc`. On your word, not a proof: if
+      something else writes the named package's build output, the removal
+      can be wrong. A package the repository shows another tool building (a
+      bundler config, or a non-`tsc` `build*`, `compile*`, `prepare`,
+      `prepublish*` or `prepack` script) is still not followed.
+      A named package with no `tsconfig` that emits is instead declared
+      plain JavaScript: its committed files are taken to run as they are
+      (nothing in a repository proves that no root script, Makefile or CI
+      step rewrites them), unless an install, publish or build script of
+      its own is anything but exactly a plain `tsc` run, another script is
+      anything but that, a test, lint or format tool or a clean, a
+      `tsconfig` it builds with sets an option beyond plain type-checking,
+      module, language and output-folder ones (`outFile`, `composite`,
+      `plugins`) or lists `references`, or its folder holds a package
+      manager config or `binding.gyp` of its own.
+      A value that is not a package name, or this input without
+      `workspace-packages: follow`, fails the run immediately (exit 2).
+      Empty (the default) changes nothing.
     required: false
     default: ''
   flag-maps:
@@ -583,8 +630,10 @@ runs:
     FEATUREFLIP_KEY_ALIASES: ${{ inputs.key-aliases }}
     FEATUREFLIP_FLAG_MAPS: ${{ inputs.flag-maps }}
     FEATUREFLIP_WORKSPACE_PACKAGES: ${{ inputs.workspace-packages }}
+    FEATUREFLIP_INDEPENDENT_TEST_FILES: ${{ inputs.independent-test-files }}
     FEATUREFLIP_ISOLATED_TEST_MOCKS: ${{ inputs.isolated-test-mocks }}
     FEATUREFLIP_ISOLATED_TEST_FILES: ${{ inputs.isolated-test-files }}
+    FEATUREFLIP_BUILT_WORKSPACE_PACKAGES: ${{ inputs.built-workspace-packages }}
     FEATUREFLIP_DIRECTORIES: ${{ inputs.directories }}
     FEATUREFLIP_IGNORE: ${{ inputs.ignore }}
     FEATUREFLIP_FLAGS: ${{ inputs.flags }}

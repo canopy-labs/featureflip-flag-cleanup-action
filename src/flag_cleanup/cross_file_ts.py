@@ -96,7 +96,7 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import key_const, key_const_visibility, rule_synthesis, source_index, ts_barrels, ts_enum_spread, ts_flag_maps, ts_key_names, ts_syntax
+from flag_cleanup import key_const, key_const_visibility, rule_synthesis, source_index, ts_barrels, ts_defaults_tables, ts_enum_spread, ts_flag_maps, ts_key_names, ts_saga_calls, ts_syntax
 
 #: Callees whose FIRST argument the reader rules rewrite. `getBooleanValue`
 #: only when awaited: the bare call is a `Promise<boolean>`, exactly as in
@@ -2520,6 +2520,13 @@ def _is_read(argument: Node, accessors: frozenset[str], *, positioned: bool = Tr
     """
     if ts_flag_maps.is_flag_map_read(argument):
         # `flags[KEY]` for a `flag-maps` name, in a position the reader rules fold.
+        return not holder
+    if ts_saga_calls.is_saga_read(argument, accessors):
+        # `yield call(accessor, KEY)`, redux-saga's (`ts_saga_calls`).
+        return not holder
+    if ts_defaults_tables.is_proven_entry_key(argument):
+        # `[KEY]: false` forcing the flag off in a listed map, deleted with a
+        # flag removed as off (`ts_forced_off`).
         return not holder
     slot = ts_syntax.read_slot(argument)
     if slot is None:
@@ -6755,9 +6762,26 @@ def _enum_escapes(
             or not top_level(declarator)
         ):
             return None
-        value = declarator.child_by_field_name("value")
-        if value is None or value.type != "object":
+        if not plain_object_without(declarator.child_by_field_name("value"), key):
             return None
+        found: list[Node] = []
+        for use in uses(holder, binders[0]):
+            if _in_type(use):
+                continue
+            member = _member_of(use)
+            if member is None or called(member) or _text(member.child_by_field_name("property")) == "__proto__":
+                return None
+            if member.id == left.id or _text(member.child_by_field_name("property")) != key:
+                continue
+            found.append(member)
+        return found
+
+    def plain_object_without(value: Node | None, key: str) -> bool:
+        """Whether ``value`` is an object literal of plain properties, none of
+        them ``key`` or ``__proto__``: no spread, method, accessor or
+        computed key, any of which could be ``key`` or run code."""
+        if value is None or value.type != "object":
+            return False
         for member in value.named_children:
             if member.type == "comment":
                 continue
@@ -6771,12 +6795,65 @@ def _enum_escapes(
                     else _string_value(name) if name is not None and name.type == "string" else None
                 )
             else:
-                return None  # a spread, a method, a getter or setter
+                return False  # a spread, a method, a getter or setter
             if named is None or named in (key, "__proto__"):
-                return None  # a computed key could be `p`
+                return False  # a computed key could be `p`
+        return True
+
+    def function_slot(left: Node) -> list[Node] | None:
+        """The other uses of ``h.p`` (``left``), where ``h`` is a ``const`` of
+        the body of a function declaration ``F`` (a test's per-platform
+        loader), bound to an object literal of plain properties none of which
+        is ``p``, used inside ``F`` only as ``h.<name>`` (never called) and by
+        one ``return h``; and ``F`` is a statement of the module, not
+        exported, bound once, and spelled only as the callee of ``F(...)``
+        whose value is read by fixed names: ``F(...).<name>`` (never called)
+        or a ``const`` pattern of fixed keys other than ``p``. The uses of the
+        slot are then ``h.p`` inside ``F`` and each ``F(...).p``. None
+        otherwise: the module object may go where this does not look."""
+        obj = left.child_by_field_name("object")
+        prop = left.child_by_field_name("property")
+        if obj is None or obj.type != "identifier" or prop is None or prop.type != "property_identifier":
+            return None
+        holder, key = _text(obj), _text(prop)
+        if key == "__proto__":
+            return None
+        binders = binders_of(holder)
+        declarator = binders[0].parent if len(binders) == 1 else None
+        if (
+            declarator is None
+            or declarator.type != "variable_declarator"
+            or declarator.child_by_field_name("name") != binders[0]
+            or not _single_const(declarator)
+        ):
+            return None
+        lexical = declarator.parent
+        body = lexical.parent if lexical is not None else None
+        loader = body.parent if body is not None else None
+        if (
+            body is None
+            or body.type != "statement_block"
+            or loader is None
+            or loader.type != "function_declaration"
+            or loader.child_by_field_name("body") != body
+            or loader.parent is None
+            or loader.parent.type != "program"
+        ):
+            return None
+        if not plain_object_without(declarator.child_by_field_name("value"), key):
+            return None
         found: list[Node] = []
+        returned = False
         for use in uses(holder, binders[0]):
             if _in_type(use):
+                continue
+            if not (body.start_byte <= use.start_byte and use.end_byte <= body.end_byte):
+                return None  # another `h`: the global this binding does not reach
+            parent = use.parent
+            if parent is not None and parent.type == "return_statement" and nearest_function(use) == loader:
+                if returned or [c for c in parent.named_children if c.type != "comment"] != [use]:
+                    return None
+                returned = True
                 continue
             member = _member_of(use)
             if member is None or called(member) or _text(member.child_by_field_name("property")) == "__proto__":
@@ -6784,7 +6861,61 @@ def _enum_escapes(
             if member.id == left.id or _text(member.child_by_field_name("property")) != key:
                 continue
             found.append(member)
+        if not returned:
+            return None  # only the loader shape: a holder that never leaves `F` is not followed here
+        name = loader.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            return None
+        if [n.id for n in binders_of(_text(name))] != [name.id]:
+            return None
+        for use in uses(_text(name), name):
+            if _in_type(use):
+                continue
+            call = use.parent
+            if call is None or call.type != "call_expression" or call.child_by_field_name("function") != use:
+                return None
+            taker = call.parent
+            if taker is not None and taker.type == "member_expression" and taker.child_by_field_name("object") == call:
+                taken = taker.child_by_field_name("property")
+                if taken is None or taken.type != "property_identifier" or _text(taken) == "__proto__" or called(taker):
+                    return None
+                if _text(taken) == key:
+                    found.append(taker)
+                continue
+            if (
+                taker is not None
+                and taker.type == "variable_declarator"
+                and taker.child_by_field_name("value") == call
+                and _single_const(taker)
+                and fixed_keys_without(taker.child_by_field_name("name"), key)
+            ):
+                continue
+            return None  # the holder handed on, spread, awaited or read by a computed name
         return found
+
+    def fixed_keys_without(pattern: Node | None, key: str) -> bool:
+        """Whether ``pattern`` is an object pattern that takes only fixed
+        names, none of them ``key`` or ``__proto__``: no rest element and no
+        computed key, either of which could take ``key``."""
+        if pattern is None or pattern.type != "object_pattern":
+            return False
+        for part in pattern.named_children:
+            if part.type == "comment":
+                continue
+            if part.type == "shorthand_property_identifier_pattern":
+                named = _text(part)
+            elif part.type == "pair_pattern":
+                label = part.child_by_field_name("key")
+                named = (
+                    _text(label)
+                    if label is not None and label.type == "property_identifier"
+                    else _string_value(label) if label is not None and label.type == "string" else None
+                )
+            else:
+                return False  # a rest element, a default
+            if named is None or named in (key, "__proto__"):
+                return False
+        return True
 
     def held(call: Node, module: str) -> bool:
         """Whether ``call``, a ``require`` of ``module``, is stored by a
@@ -6811,6 +6942,8 @@ def _enum_escapes(
             slot = local_slot(left)
         elif left is not None and left.type == "member_expression":
             slot = property_slot(left)
+            if slot is None:
+                slot = function_slot(left)
         else:
             slot = None
         return slot is not None and all(

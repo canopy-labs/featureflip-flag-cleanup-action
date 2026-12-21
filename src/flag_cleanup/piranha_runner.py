@@ -166,7 +166,11 @@ from flag_cleanup import (
     comment_sentences,
     stale_comments,
     ts_barrels,
+    ts_defaults_tables,
     ts_flag_maps,
+    ts_forced_off,
+    ts_test_pins,
+    ts_saga_calls,
     ts_member_reads,
     ts_wrapper_tests,
     ts_key_names,
@@ -2943,6 +2947,10 @@ def _transform_flag_attempt(
     # point is that neither of them can see the hazard, so a check that ran
     # afterwards would be reading a file the engine had already corrupted.
     paths, skipped = _partition_by_readability(paths, language)
+    # redux-saga's `yield call(accessor, KEY)` folds by a rule that cannot see a
+    # shadowing `call`: a file holding the shape without the proof refuses.
+    if language in _FLAG_MAP_LANGUAGES:
+        _refuse_unproven_saga_calls(spec, paths, accessors, flag_key)
     # A generated DATA file the run exempts is never edited; generated code is processed as on master.
     if ts_flag_maps.names() and language in _FLAG_MAP_LANGUAGES:
         paths = [p for p in paths if not ts_flag_maps.generated_data(p)]
@@ -2958,7 +2966,7 @@ def _transform_flag_attempt(
         and ts_flag_maps.has_read(paths, flag_key)
     )
     if map_accounting:
-        _refuse_map_writes(spec, repo_dir, flag_key)
+        _refuse_map_writes(spec, repo_dir, flag_key, treatment)
 
     # An accessor with an un-awaited read that must not become a bare literal
     # (it returns a Promise, or could) is "managed": its un-awaited reads are
@@ -3084,7 +3092,15 @@ def _transform_flag_attempt(
     if flag_default is None:
         flag_default = registry_default(defaults)
     flag_default = replace(flag_default, siblings=flag_default.siblings | known_flag_keys)
-    pinned_tests = _find_pinned_tests(paths, language, flag_key, untreated, flag_default)
+    # A test's pin keyed by a constant (`ts_test_pins`), proven before the test
+    # rules read the pins: they judge it as the literal pin it stands for, in
+    # the test files holding one, which need not spell the key.
+    test_pins: list = []
+    if entries and language in _FLAG_MAP_LANGUAGES and ts_flag_maps.names():
+        test_pins = ts_test_pins.entries(checkout_root(repo_dir), flag_key)
+    ts_test_pins.proving(test_pins, flag_key)
+    pin_paths = sorted({e.path for e in test_pins} - set(paths))
+    pinned_tests = _find_pinned_tests([*paths, *pin_paths], language, flag_key, untreated, flag_default)
     # The overrides a helper's parameter feeds, proven on the same bytes for
     # the same reason: no rule touches them, but the engine may still delete
     # one beside another flag's key. See :mod:`flag_cleanup.ts_param_pins`.
@@ -3106,12 +3122,32 @@ def _transform_flag_attempt(
         )
     # A table whose readers this run cannot all see keeps its entries: the pass
     # runs without the entry rules, and the files are reported as kept.
+    # Defaults tables beside a flag map (`ts_defaults_tables`): proven before
+    # the table holds are asked, which let a proven table's entry go.
+    proven_defaults: list = []
+    forced_entries: list = []
+    if entries and language in _FLAG_MAP_LANGUAGES and ts_flag_maps.names():
+        proven_defaults = ts_defaults_tables.proven(checkout_root(repo_dir), flag_key)
+        if not treatment:
+            # An entry forcing the flag off goes with a flag removed as off;
+            # removed as on, `_refuse_map_writes` has refused it already.
+            forced_entries = ts_forced_off.entries(checkout_root(repo_dir), flag_key)
+        # A test's pin of the flag keyed by a constant goes like a literal one,
+        # whichever value it pins (`ts_test_pins`); the test rules see it too.
+        forced_entries += test_pins
+        proven_defaults += forced_entries
+    ts_defaults_tables.proving(proven_defaults, flag_key)
     table_holds = _table_holds(
         language, flag_key, repo_dir, entries,
         ts_table_keys_folding(all_accessors, gates, key_positions, negated_accessors),
     )
     if table_holds:
         entries = False
+        # The entry rules do not run, so no proven entry goes either: its key
+        # constant is still referenced, and must not be counted as removed.
+        proven_defaults = []
+        ts_defaults_tables.proving([], flag_key)
+        ts_test_pins.proving([], flag_key)
 
     if not paths:
         # Every candidate was unreadable, so there is nothing to transform —
@@ -3133,6 +3169,22 @@ def _transform_flag_attempt(
     # base file; every rule in it is a seed, so order relative to the base file
     # is irrelevant. Absent for a language that has none.
     entries_rules_file = RULES_DIR / f"{base}_entries.toml" if entries else None
+    # A defaults table's flag entry keyed by a constant (`[SWAP]: false`) is
+    # deleted only where `ts_defaults_tables.proven` lets it through, by a
+    # clone of `ts_defaults_template.toml` per proven table, appended to the
+    # entry rules. Under `flag-maps` only: that accounting is what refuses
+    # every other flag-keyed object.
+    defaults_rules: tempfile.TemporaryDirectory | None = None
+    if entries_rules_file is not None and proven_defaults:
+        clones = ts_defaults_tables.rule_text(
+            (RULES_DIR / "ts_defaults_template.toml").read_text(encoding="utf-8"),
+            proven_defaults,
+        )
+        if clones:
+            defaults_rules = tempfile.TemporaryDirectory(prefix="flag-cleanup-defaults-")
+            combined = Path(defaults_rules.name) / entries_rules_file.name
+            combined.write_text(entries_rules_file.read_text(encoding="utf-8") + "\n" + clones, encoding="utf-8")
+            entries_rules_file = combined
 
     # A project's own accessors become extra rules, generated per run rather
     # than checked in: they depend on an input. Kotlin is excluded on purpose —
@@ -3701,18 +3753,21 @@ def _transform_flag_attempt(
 
     # `flag-maps` through a constant of another file: the same accounting as
     # above, which the key's text alone could not show (a reader never holds it).
+    # A defaults-table entry is deleted on a proof that leans on this check
+    # (`ts_defaults_tables`): a run deleting one makes it whatever its reads.
     if (
         not map_accounting
         and ts_flag_maps.names()
         and language in _FLAG_MAP_LANGUAGES
-        and ts_flag_maps.has_cross_file_read(resolution.readers)
+        and (ts_flag_maps.has_cross_file_read(resolution.readers) or (entries_rules_file is not None and proven_defaults))
     ):
         map_accounting = True
-        _refuse_map_writes(spec, repo_dir, flag_key)
+        _refuse_map_writes(spec, repo_dir, flag_key, treatment)
 
     with rule_synthesis.negating(xconst_negated):
         reader_rules = _reader_rules(
-            spec, flag_key, rules_file, (*accessors, *xconst_negated), resolution, reader_paths, reader_const
+            spec, flag_key, rules_file, (*accessors, *xconst_negated), resolution, reader_paths, reader_const,
+            reader_entries=forced_entries if entries_rules_file is not None and proven_defaults else [],
         )
 
     run_groups = partial(
@@ -5449,6 +5504,7 @@ def _plan_wrappers(
         stub_pass.reapply(replace(stub_pass.wrapper, kept=kept, **fakes(kept)))
         plan = prove()
     if doubles is not None and language in ("ts", "tsx", "js"):
+        _cut_wrapper_rows(repo_dir, language, flag_key, treatment, found, qualified, doubles)
         _delete_wrapper_own_tests(repo_dir, language, flag_key, treatment, found, doubles)
         _refuse_driven_wrappers(repo_dir, flag_key, found, qualified)
     plan.spans = {by_resolved[r]: spans for r, spans in plan.spans.items()}
@@ -5488,6 +5544,43 @@ def _refuse_driven_clients(
         discarded=[],
         reasons=driven,
     )
+
+
+def _cut_wrapper_rows(
+    repo_dir: str,
+    language: str,
+    flag_key: str,
+    treatment: bool,
+    found: list[wrapper_inline.Wrapper],
+    qualified: list,
+    doubles: list[mock_stubs.Prepass],
+) -> None:
+    """Cut, before the engine, the ``describe.each`` rows naming one of the
+    flag's keyless wrappers that the test-double pass does not handle
+    (:class:`flag_cleanup.ts_wrapper_tests.RowPrepass`): the wrapper's read is
+    folded whether it stays or goes, so its row would assert the read."""
+    from flag_cleanup import source_index, ts_scope
+
+    handled = {w.label for w, _ in qualified}
+    rest = tuple(w for w in found if w.label not in handled and w.kind == "method")
+    if not rest:
+        return
+    names = {w.name for w in rest}
+    suffixes = {"." + e.rsplit(".", 1)[-1] for e in ts_scope.FAMILY_EXTENSIONS}
+    paths = []
+    for listed in source_index.files(repo_dir, suffixes):
+        try:
+            text = listed.path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if any(n in text for n in names):
+            paths.append(str(listed.path))
+    if not paths:
+        return
+    row_pass = ts_wrapper_tests.RowPrepass(language, flag_key, treatment, repo_dir=repo_dir, found=rest)
+    row_pass.apply(paths)
+    if row_pass.originals:
+        doubles.append(row_pass)
 
 
 def _delete_wrapper_own_tests(
@@ -8561,10 +8654,52 @@ def _refused_at(resolution: cross_file_keys.Resolution | None, path: str) -> boo
     return any(r.path == resolved for r in resolution.refusals)
 
 
-def _refuse_map_writes(spec: _Language, repo_dir: str, flag_key: str) -> None:
+def _refuse_unproven_saga_calls(spec: _Language, paths, accessors, flag_key: str) -> None:
+    """Refuse the flag when a file holds ``yield call(<accessor>, KEY)`` whose
+    ``call`` is not shown to be redux-saga's (:mod:`flag_cleanup.ts_saga_calls`)."""
+
+    def parse(path: str):
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        if "call" not in text:
+            return None
+        return ts_syntax._parse(text, ts_flag_maps._language(path))
+
+    found = ts_saga_calls.refusals(paths, accessors, flag_key, parse)
+    if found:
+        raise UnsafeRewriteError(
+            f"the {spec.display_name} transform refused flag {flag_key!r}: "
+            + "; ".join(f"{path}: {why}" for path, why in sorted(found.items())),
+            refused=sorted(found),
+            discarded=[],
+            reasons=found,
+        )
+
+
+def _refuse_map_writes(spec: _Language, repo_dir: str, flag_key: str, treatment: bool) -> None:
     """Refuse the flag when :func:`ts_flag_maps.refusals` finds the key written or
-    spelled where a `flag-maps` fold cannot account for it. Asked before the engine."""
-    map_refusals = ts_flag_maps.refusals(checkout_root(repo_dir), flag_key)
+    spelled where a `flag-maps` fold cannot account for it. Asked before the engine.
+
+    An entry forcing the flag off in a listed map (:mod:`ts_forced_off`) goes
+    with a flag removed as off, and refuses one removed as on."""
+    forced = ts_forced_off.entries(checkout_root(repo_dir), flag_key)
+    if forced and treatment:
+        reasons = {
+            e.path: f"line {e.line}: `{e.table}` is given the flag forced off, which a removal keeping it on cannot honour"
+            for e in reversed(forced)
+        }
+        raise UnsafeRewriteError(
+            f"the {spec.display_name} transform refused flag {flag_key!r}: the code forces the flag off ("
+            + "; ".join(f"{path}: {why}" for path, why in sorted(reasons.items())) + ")",
+            refused=sorted(reasons),
+            discarded=[],
+            reasons=reasons,
+        )
+    # A test's proven pin (`ts_test_pins`) is stripped like a literal one.
+    pins = ts_test_pins.entries(checkout_root(repo_dir), flag_key)
+    map_refusals = ts_flag_maps.refusals(checkout_root(repo_dir), flag_key, exempt_entries=[*forced, *pins])
     if map_refusals:
         raise UnsafeRewriteError(
             f"the {spec.display_name} transform refused flag {flag_key!r}: the key is also written "
@@ -8625,9 +8760,23 @@ def _reader_rules(
     resolution: cross_file_keys.Resolution,
     reader_paths: list[str],
     reader_const: frozenset[str],
+    *,
+    reader_entries: list | None = None,
 ) -> _ReaderRules | None:
+    """The rules each reader of the key constant runs under. A proven entry in
+    a reader (a map forced off with an imported key, :mod:`ts_forced_off`)
+    gets its delete rule added for the readers holding it: the entry rules run
+    only over the files spelling the key."""
     if not reader_paths:
         return None
+    entry_rules: dict[str, str] = {}
+    for entry in reader_entries or ():
+        for path in reader_paths:
+            if os.path.realpath(path) == os.path.realpath(entry.path):
+                entry_rules[path] = ts_defaults_tables.rule_text(
+                    (RULES_DIR / "ts_defaults_template.toml").read_text(encoding="utf-8"),
+                    [e for e in reader_entries if os.path.realpath(e.path) == os.path.realpath(path)],
+                )
     template = (RULES_DIR / f"{spec.rule_base}_xconst.toml").read_text(encoding="utf-8")
     positional = _key_position_templates_for(RULES_DIR / f"{spec.rule_base}_xconst.toml")
     # `flags[KEY]` with KEY a proven reference: the `flag-maps` clones.
@@ -8645,10 +8794,11 @@ def _reader_rules(
         refs = resolution.readers[str(Path(path).resolve())]
         marked = sentinel in Path(path).read_text(encoding="utf-8", errors="replace")
         by_refs.setdefault(
-            (frozenset((r.owner, r.member, r.accessor, r.provider) for r in refs), marked), []
+            (frozenset((r.owner, r.member, r.accessor, r.provider) for r in refs), marked, entry_rules.get(path, "")),
+            [],
         ).append(path)
     groups: list[_ReaderGroup] = []
-    for (_refs, marked), paths in by_refs.items():
+    for (_refs, marked, extra), paths in by_refs.items():
         refs = [
             ref
             for path in paths
@@ -8660,11 +8810,11 @@ def _reader_rules(
                 keyless=rule_synthesis.cross_file_key_rules(
                     base, template, refs, accessors=accessors, marked=marked,
                     positional_text=positional, flag_maps=flag_maps,
-                ),
+                ) + ("\n" + extra if extra else ""),
                 keyed=rule_synthesis.cross_file_key_rules(
                     base, template, refs, accessors=accessors, strip_key_hole=False,
                     marked=marked, positional_text=positional, flag_maps=flag_maps,
-                ),
+                ) + ("\n" + extra if extra else ""),
             )
         )
     return _ReaderRules(

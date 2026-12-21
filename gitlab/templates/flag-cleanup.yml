@@ -69,12 +69,18 @@ spec:
     workspace-packages:
       default: 'off'
       description: The Action's `workspace-packages` input (`off` or `follow`); see README.md.
+    independent-test-files:
+      default: ''
+      description: The Action's `independent-test-files` input; see README.md.
     isolated-test-mocks:
       default: 'false'
       description: The Action's `isolated-test-mocks` input (`true` or `false`); see README.md.
     isolated-test-files:
       default: ''
       description: The Action's `isolated-test-files` input; see README.md.
+    built-workspace-packages:
+      default: ''
+      description: The Action's `built-workspace-packages` input; see README.md.
     directories:
       default: '.'
       description: Directories to scan (comma-separated), relative to the checkout.
@@ -123,8 +129,10 @@ featureflip-flag-cleanup:
     FEATUREFLIP_KEY_ALIASES: $[[ inputs.key-aliases ]]
     FEATUREFLIP_FLAG_MAPS: $[[ inputs.flag-maps ]]
     FEATUREFLIP_WORKSPACE_PACKAGES: $[[ inputs.workspace-packages ]]
+    FEATUREFLIP_INDEPENDENT_TEST_FILES: $[[ inputs.independent-test-files ]]
     FEATUREFLIP_ISOLATED_TEST_MOCKS: $[[ inputs.isolated-test-mocks ]]
     FEATUREFLIP_ISOLATED_TEST_FILES: $[[ inputs.isolated-test-files ]]
+    FEATUREFLIP_BUILT_WORKSPACE_PACKAGES: $[[ inputs.built-workspace-packages ]]
     FEATUREFLIP_DIRECTORIES: $[[ inputs.directories ]]
     FEATUREFLIP_IGNORE: $[[ inputs.ignore ]]
     FEATUREFLIP_FLAGS: $[[ inputs.flags ]]

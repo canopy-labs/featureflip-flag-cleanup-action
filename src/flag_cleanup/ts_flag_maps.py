@@ -123,8 +123,34 @@ def _in_slot(node: Node) -> bool:
     return False
 
 
-def whitelisted(sub: Node) -> bool:
-    """Whether the subscript ``sub`` sits where the rules fold it."""
+def _in_value_slot(node: Node) -> bool:
+    """Whether ``node`` is a value position the input's contract also folds: an
+    operand of ``&&``/``||`` wherever that stands, a property's value, a
+    ``return`` value or an arrow function's body. A listed map holds flag values
+    only, and a map not loaded yet is read as the decided value (README)."""
+    parent = node.parent
+    if parent is None:
+        return False
+    if _is_and_or(parent):
+        return parent.child_by_field_name("left") == node or parent.child_by_field_name("right") == node
+    if parent.type == "pair":
+        return parent.child_by_field_name("value") == node
+    if parent.type == "return_statement":
+        return [c for c in parent.named_children if c.type != "comment"] == [node]
+    if parent.type == "arrow_function":
+        return parent.child_by_field_name("body") == node
+    return False
+
+
+def whitelisted(sub: Node, *, values: bool = True) -> bool:
+    """Whether the subscript ``sub`` sits where the rules fold it.
+    ``values=False`` asks for the boolean conditions alone, where ``false`` and
+    a missing entry answer the same for any object, not only a listed map."""
+    if values and _in_value_slot(sub):
+        return True
+    paren = sub.parent
+    if values and paren is not None and paren.type == "parenthesized_expression" and _in_value_slot(paren):
+        return True
     node = sub
     for _ in range(OPERAND_DEPTH):
         parent = node.parent
@@ -139,15 +165,159 @@ def whitelisted(sub: Node) -> bool:
     return parent is not None and parent.type == "parenthesized_expression" and _in_slot(parent)
 
 
+#: A map argument of ``get(map, KEY, false)`` the rules match: a plain name or
+#: member chain, written without spaces, calls, subscripts or comments.
+_GET_MAP = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*")
+
+#: Modules whose ``get`` export is lodash's, and modules that ARE lodash's ``get``.
+_LODASH = frozenset({"lodash", "lodash-es"})
+_LODASH_GET = frozenset({"lodash/get", "lodash.get", "lodash-es/get"})
+
+#: The node types a name is spelled as when it is bound or used as a value.
+_NAME_SPELLINGS = frozenset({"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"})
+
+
+def get_shape(index: Node, listed: frozenset[str]) -> Node | None:
+    """The call ``F(<map>, index, true|false)`` the ``flag_map__get_*`` rules
+    match, for ``<map>`` a listed name (``featureToggles``,
+    ``state.featureToggles``), or ``None``. Exactly three arguments, no spread or
+    comment among them, no ``?.`` on the call, and a plain identifier callee.
+    Whether ``F`` is lodash's ``get`` is :func:`proven_get`'s question."""
+    args = index.parent
+    call = args.parent if args is not None else None
+    if args is None or args.type != "arguments" or call is None or call.type != "call_expression":
+        return None
+    fn = call.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or any(c.type in ("optional_chain", "?.") for c in call.children):
+        return None
+    named = args.named_children
+    if len(named) != 3 or named[1].id != index.id or named[2].type not in ("true", "false"):
+        return None
+    if named[0].type not in ("identifier", "member_expression") or not _GET_MAP.fullmatch(_text(named[0])):
+        return None
+    return call if _ends_in(named[0]) in listed else None
+
+
+def _module_of(statement: Node) -> str | None:
+    source = statement.child_by_field_name("source")
+    return _string_value(source) if source is not None and source.type == "string" else None
+
+
+def _binds_lodash_get(binding: Node) -> bool:
+    """Whether ``binding`` (the spelling of a name where it is declared) binds
+    lodash's ``get``: ``import { get [as g] } from 'lodash'``, ``import g from
+    'lodash/get'``, ``const { get [: g] } = require('lodash')`` or ``const g =
+    require('lodash/get')``. A type-only import binds no value."""
+    parent = binding.parent
+    if parent is None:
+        return False
+    if parent.type == "import_specifier":
+        name, alias = parent.child_by_field_name("name"), parent.child_by_field_name("alias")
+        bound = alias if alias is not None else name
+        statement = parent.parent.parent.parent if parent.parent and parent.parent.parent else None
+        return (
+            bound is not None and bound.id == binding.id and name is not None and _text(name) == "get"
+            and statement is not None and statement.type == "import_statement"
+            and not any(c.type in ("type", "typeof") for c in statement.children)
+            and not any(c.type in ("type", "typeof") for c in parent.children)
+            and _module_of(statement) in _LODASH
+        )
+    if parent.type == "import_clause":
+        statement = parent.parent
+        return (
+            statement is not None and statement.type == "import_statement"
+            and not any(c.type in ("type", "typeof") for c in statement.children)
+            and _module_of(statement) in _LODASH_GET
+        )
+    if parent.type in ("object_pattern", "pair_pattern"):
+        if parent.type == "pair_pattern":
+            key = parent.child_by_field_name("key")
+            if parent.child_by_field_name("value") != binding or key is None or _text(key) != "get":
+                return False
+            pattern = parent.parent
+        else:
+            if binding.type != "shorthand_property_identifier_pattern" or _text(binding) != "get":
+                return False
+            pattern = parent
+        declarator = pattern.parent if pattern is not None else None
+        modules = _LODASH
+    elif parent.type == "variable_declarator":
+        declarator, pattern, modules = parent, binding, _LODASH_GET
+    else:
+        return False
+    if declarator is None or declarator.type != "variable_declarator" or declarator.child_by_field_name("name") != pattern:
+        return False
+    declaration = declarator.parent
+    if declaration is None or declaration.type != "lexical_declaration" or not any(c.type == "const" for c in declaration.children):
+        return False
+    value = declarator.child_by_field_name("value")
+    if value is None or value.type != "call_expression":
+        return False
+    callee, arguments = value.child_by_field_name("function"), value.child_by_field_name("arguments")
+    if callee is None or _text(callee) != "require" or arguments is None or len(arguments.named_children) != 1:
+        return False
+    (source,) = arguments.named_children
+    return source.type == "string" and _string_value(source) in modules
+
+
+def proven_get(call: Node) -> bool:
+    """Whether the callee of ``call`` is lodash's ``get``, by the file's own
+    binding of its name: every spelling of the name in the file is that one
+    binding (:func:`_binds_lodash_get`) or the callee of a call, so no
+    parameter, local, assignment or hand-off can stand in for it, and the file
+    has no ``with``."""
+    fn = call.child_by_field_name("function")
+    if fn is None or fn.type != "identifier":
+        return False
+    name = _text(fn)
+    root = _top(call)
+    bindings = 0
+    for node in _descendants(root):
+        if node.type == "with_statement":
+            return False
+        if node.type not in _NAME_SPELLINGS or _text(node) != name:
+            continue
+        parent = node.parent
+        if parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node:
+            continue
+        if not _binds_lodash_get(node):
+            return False
+        bindings += 1
+    return bindings == 1
+
+
+def _get_read(index: Node, listed: frozenset[str]) -> bool:
+    call = get_shape(index, listed)
+    return call is not None and proven_get(call)
+
+
+def has_read_shape(root: Node, flag_key: str, consts: frozenset[str], listed: frozenset[str], texts: frozenset[str] = frozenset()) -> bool:
+    """Whether ``root`` holds a call of :func:`get_shape`'s shape whose key is
+    the flag's (its string, a constant of ``consts``, or one of the reference
+    ``texts``), proven to be lodash's ``get`` or not: the rules fold the shape,
+    so a run with one accounts for the key, and an unproven one refuses it."""
+    for node in _descendants(root):
+        if node.type != "call_expression":
+            continue
+        args = node.child_by_field_name("arguments")
+        named = args.named_children if args is not None else []
+        if len(named) == 3 and ((flag_key and _is_key(named[1], flag_key, consts)) or _text(named[1]) in texts) and get_shape(named[1], listed):
+            return True
+    return False
+
+
 def is_flag_map_read(index: Node, flag_maps: Iterable[str] | None = None) -> bool:
     """Whether ``index`` (a string literal or identifier) is the index of a
     ``flags[KEY]`` read the rules fold, or (a property identifier) the
-    property of a ``flags.KEY`` read they fold, for a map listed in
-    ``flag_maps``."""
+    property of a ``flags.KEY`` read they fold, or the key of a proven
+    ``get(flags, KEY, false)`` (:func:`get_shape`, :func:`proven_get`), for a
+    map listed in ``flag_maps``."""
     listed = _declared if flag_maps is None else frozenset(flag_maps)
     sub = index.parent
     if sub is None or not listed:
         return False
+    if sub.type == "arguments":
+        return _get_read(index, listed)
     if index.type == "property_identifier":
         if sub.type != "member_expression":
             return False
@@ -259,6 +429,18 @@ def _holds_key(node: Node, flag_key: str, consts: frozenset[str]) -> bool:
     return any(n.type == "identifier" and _text(n) in consts for n in _descendants(node))
 
 
+def _holds_key_outside(node: Node, flag_key: str, consts: frozenset[str], spans: tuple[tuple[int, int], ...]) -> bool:
+    """:func:`_holds_key` with the entries spanning ``spans`` taken out (an
+    entry the run deletes with the flag, :mod:`ts_defaults_tables`)."""
+    for n in [node, *_descendants(node)]:
+        if any(start <= n.start_byte and n.end_byte <= end for start, end in spans):
+            continue
+        if n.child_count == 0 or n.type in _STRINGS:
+            if flag_key in decoded(_text(n)) or (n.type == "identifier" and _text(n) in consts):
+                return True
+    return False
+
+
 def _is_key(index: Node | None, flag_key: str, consts: frozenset[str]) -> bool:
     if index is None:
         return False
@@ -311,6 +493,8 @@ def has_read(
             continue
         root = ts_syntax._parse(source, _language(path))
         consts = _key_constants(root, flag_key)
+        if has_read_shape(root, flag_key, consts, listed):
+            return True
         for node in [root, *_descendants(root)]:
             if node.type == "subscript_expression":
                 index = node.child_by_field_name("index")
@@ -339,6 +523,8 @@ def has_cross_file_read(readers: Mapping[str, Iterable[object]], flag_maps: Iter
         if not texts or source is None:
             continue
         root = ts_syntax._parse(source, _language(path))
+        if has_read_shape(root, "", frozenset(), listed, frozenset(texts)):
+            return True
         for node in [root, *_descendants(root)]:
             if node.type != "subscript_expression":
                 continue
@@ -1049,7 +1235,9 @@ def _read_context(read: Node) -> bool:
     return False
 
 
-def refusals(repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = None) -> Mapping[str, str]:
+def refusals(
+    repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = None, *, exempt_entries: Iterable = ()
+) -> Mapping[str, str]:
     """``{path: reason}`` for each file of the whole checkout that stops the flag
     being folded through a map: a write or object use of ``<map>[KEY]``, an
     ``Object.assign`` carrying the key, a map bound to an object holding it, the
@@ -1081,6 +1269,13 @@ def refusals(repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = Non
         if flag_key in source:
             consts |= _key_constants(parse(path), flag_key)
     sources = ts_flag_map_keys.KeySources(repo_dir, code, parse)
+    # A defaults table's entry the checkout cannot tell from its absence is
+    # deleted with the flag, not refused (see :mod:`ts_defaults_tables`).
+    from flag_cleanup import ts_defaults_tables
+
+    exempt: dict[str, list[tuple[int, int]]] = {}
+    for entry in [*ts_defaults_tables.proven(repo_dir, flag_key), *exempt_entries]:
+        exempt.setdefault(entry.path, []).append((entry.start, entry.end))
     overrides: list[Node] = []
     reads: list[tuple[str, str, Node]] = []
     for path, source in code.items():
@@ -1090,7 +1285,7 @@ def refusals(repo_dir: str, flag_key: str, flag_maps: Iterable[str] | None = Non
             continue
         reason = _file_reason(
             parse(path), flag_key, frozenset(consts), listed, path=path, sources=sources, overrides=overrides,
-            reads=reads,
+            reads=reads, exempt=exempt.get(path, ()),
         )
         if reason is not None:
             found[path] = reason
@@ -1246,6 +1441,8 @@ def _file_reason(
     sources: "ts_flag_map_keys.KeySources | None" = None,
     overrides: list[Node] | None = None,
     reads: list[tuple[str, str, Node]] | None = None,
+    texts: frozenset[str] | None = None,
+    exempt: Iterable[tuple[int, int]] = (),
 ) -> str | None:
     """Why the file stops the flag being folded through a map, or ``None``.
 
@@ -1256,7 +1453,10 @@ def _file_reason(
     """
     maps = _aliases(root, listed)
     literals = _literal_constants(root)
+    exempt = tuple(exempt)
     for node in [root, *_descendants(root)]:
+        if exempt and any(start <= node.start_byte and node.end_byte <= end for start, end in exempt):
+            continue
         line = node.start_point[0] + 1
         if node.type == "subscript_expression":
             name = _ends_in(node.child_by_field_name("object"))
@@ -1294,6 +1494,17 @@ def _file_reason(
         elif node.type == "call_expression":
             fn = node.child_by_field_name("function")
             args = node.child_by_field_name("arguments")
+            named = args.named_children if args is not None else []
+            if (
+                len(named) == 3
+                and (_is_key(named[1], flag_key, consts) or (texts is not None and _text(named[1]) in texts))
+                and get_shape(named[1], listed) is not None
+                and not proven_get(node)
+            ):
+                return (
+                    f"line {line}: `{_text(fn)}(…)` passes a flag map and the flag's key the way lodash's `get` "
+                    f"reads one, and `{_text(fn)}` is not shown to be lodash's `get`, so it may write the flag"
+                )
             if fn is not None and args is not None and _text(fn) == "Object.assign" and len(args.named_children) > 1:
                 target = _ends_in(args.named_children[0])
                 if target in listed and any(_holds_key(a, flag_key, consts) for a in args.named_children[1:]):
@@ -1307,6 +1518,7 @@ def _file_reason(
                 and _text(name_node).lstrip("#") in listed
                 and value.type in ("object", "new_expression")
                 and _holds_key(value, flag_key, consts)
+                and not (exempt and not _holds_key_outside(value, flag_key, consts, exempt))
             ):
                 return f"line {line}: `{_text(name_node)}` is bound to a value that holds the flag's key"
         if node.type in ("string", "identifier", "property_identifier", "shorthand_property_identifier"):

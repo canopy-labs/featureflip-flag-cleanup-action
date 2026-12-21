@@ -2765,6 +2765,12 @@ def _construction_value(node: Node, owners: dict[str, tuple[str, bool]], data: b
     return _text(right, data) == "true"
 
 
+def _independent(path: str) -> bool:
+    from flag_cleanup import ts_isolation
+
+    return ts_isolation.independent(path, os.path.dirname(os.path.abspath(path)))
+
+
 def resolve(
     source: str,
     language: str,
@@ -2783,6 +2789,7 @@ def resolve(
     receiver_root: str | None = None,
     cs_root: tuple[str, str] | None = None,
     pin_kept: bool = False,
+    independent: bool = False,
 ) -> tuple[str, list[Removal]]:
     """``source`` with every decidable test-double line resolved; what went.
 
@@ -2802,6 +2809,9 @@ def resolve(
     ``pin_kept`` (C#, the key's doubles): a stub line that would go stays,
     answering the kept literal (:func:`_pinned_stub`).
 
+    ``independent`` (TypeScript and JavaScript): the file is one the customer
+    named in ``independent-test-files`` (:func:`ts_isolation.independent`).
+
     Pure: no file is read or written. See the module docstring for the policy.
     """
     profile = _PROFILES.get(language)
@@ -2813,11 +2823,10 @@ def resolve(
         scopes = frozenset(s for s, r in wrapper.siblings if r == ts_member_rows.EACH)
         if scopes:
             # `describe.each([...names])`: the rows of the removed members.
-            source, cut = ts_member_rows.cut(source, language, frozenset(wrapper.names), scopes)
+            source, cut = ts_member_rows.cut(source, language, frozenset(wrapper.names), scopes, independent)
             rest = replace(wrapper, siblings=frozenset(p for p in wrapper.siblings if p[1] != ts_member_rows.EACH))
             resolved, removed = _resolve_ts_wrappers(source, language, treatment, rest, targets or {})
-            rows = [Removal(OWN_TEST, f"{t} (row {n})" if n else t) for t, n in cut if n or not any(x == t and y for x, y in cut)]
-            return resolved, rows + removed
+            return resolved, ts_member_rows.removals(cut) + removed
         return _resolve_ts_wrappers(source, language, treatment, wrapper, targets or {})
     if wrapper is not None and language == "ruby":
         return _resolve_ruby_wrappers(source, language, treatment, wrapper, targets or {})
@@ -4986,6 +4995,7 @@ class Prepass:
                 checkout=(self.repo_dir, os.path.abspath(path)) if self.repo_dir is not None else None,
                 removed_default=self.removed_default,
                 pin_kept=self.pin_kept,
+                independent=wrapper is not None and self.language in _TS_LANGUAGES and _independent(path),
             )
             if self.language == "go" and wrapper is None:
                 from flag_cleanup import go_testify

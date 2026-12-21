@@ -171,6 +171,14 @@ commands:
           source. Set it only if no bundler, test runner, Babel plugin or
           loader in your build maps a workspace package to a different
           implementation than its source (see README, "Workspace packages").
+      independent-test-files:
+        type: string
+        default: ""
+        description: >-
+          TypeScript and JavaScript only. Comma- or newline-separated path
+          globs, relative to the repository root, of the test files whose tests
+          you declare each pass whatever other tests of the file ran before
+          them. On your word, not a proof; see README.
       isolated-test-mocks:
         type: boolean
         default: false
@@ -188,6 +196,16 @@ commands:
           globs, relative to the repository root, of the test files you declare
           run in a module registry of their own, whatever your runner
           configuration and scripts say. On your word, not a proof; see README.
+      built-workspace-packages:
+        type: string
+        default: ""
+        description: >-
+          TypeScript and JavaScript only, with workspace-packages follow.
+          Comma- or newline-separated names of workspace packages your tests
+          load from their build output, which you declare `tsc` builds from
+          their own source before the tests run, or, for a package with no
+          emitting tsconfig, that runs its committed files as they are. On
+          your word, not a proof; see README.
       flag-maps:
         type: string
         default: ""
@@ -386,8 +404,10 @@ commands:
             export FEATUREFLIP_KEY_ALIASES="<< parameters.key-aliases >>"
             export FEATUREFLIP_FLAG_MAPS="<< parameters.flag-maps >>"
             export FEATUREFLIP_WORKSPACE_PACKAGES="<< parameters.workspace-packages >>"
+            export FEATUREFLIP_INDEPENDENT_TEST_FILES="<< parameters.independent-test-files >>"
             export FEATUREFLIP_ISOLATED_TEST_MOCKS="<< parameters.isolated-test-mocks >>"
             export FEATUREFLIP_ISOLATED_TEST_FILES="<< parameters.isolated-test-files >>"
+            export FEATUREFLIP_BUILT_WORKSPACE_PACKAGES="<< parameters.built-workspace-packages >>"
             export FEATUREFLIP_DIRECTORIES="<< parameters.directories >>"
             export FEATUREFLIP_IGNORE="<< parameters.ignore >>"
             export FEATUREFLIP_FLAGS="<< parameters.flags >>"
@@ -428,8 +448,10 @@ commands:
               -e FEATUREFLIP_KEY_ALIASES \
               -e FEATUREFLIP_FLAG_MAPS \
               -e FEATUREFLIP_WORKSPACE_PACKAGES \
+              -e FEATUREFLIP_INDEPENDENT_TEST_FILES \
               -e FEATUREFLIP_ISOLATED_TEST_MOCKS \
               -e FEATUREFLIP_ISOLATED_TEST_FILES \
+              -e FEATUREFLIP_BUILT_WORKSPACE_PACKAGES \
               -e FEATUREFLIP_DIRECTORIES \
               -e FEATUREFLIP_IGNORE \
               -e FEATUREFLIP_FLAGS \

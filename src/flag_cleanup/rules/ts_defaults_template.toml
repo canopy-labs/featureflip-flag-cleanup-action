@@ -1,0 +1,79 @@
+# A defaults table's flag entry keyed by a constant: `[SWAP]: false` in a
+# `const DEFAULTS = { … }` that `ts_defaults_tables.proven` lets through.
+#
+# Never run as written, and never staged into the engine's config directory:
+# `piranha_runner` appends `ts_defaults_tables.rule_text`'s clones of this
+# block to the run's entry rules, one per proven table, with
+# `__DEFAULTS_TABLE__` and `__DEFAULTS_KEY__` replaced by the table's name and
+# the key constant's, and only for a run whose `flag-maps` accounting holds. No
+# filter asks for the constant's declaration: the const rules run first and may
+# have deleted it already; the proof is what ties the name to the key. The
+# literal-key form (`'key': false`) needs no clone: the boolean-pair
+# rule of `ts_entries.toml` deletes it once the proof lets it through.
+#
+# The name starts `delete_flag_keyed_`, so the deleted entry is listed in the
+# pull request and held back by the live-reference check like every entry.
+
+[[rules]]
+name = "delete_flag_keyed_defaults_entry"
+query = """(
+  (pair
+    key: (computed_property_name . (identifier) @key_const .)
+    value: (false)) @entry
+  (#eq? @key_const "__DEFAULTS_KEY__")
+)"""
+replace_node = "entry"
+replace = ""
+groups = ["delete_flag_keyed_entry"]
+# No key hole: a map declared forcing the flag off may sit in a file that
+# does not spell the key (`ts_forced_off`), and the engine skips a file
+# whose text lacks a hole's value.
+holes = []
+
+[[rules.filters]]
+enclosing_node = """(
+  (variable_declarator name: (identifier) @table value: (object)) @declarator
+  (#eq? @table "__DEFAULTS_TABLE__")
+)"""
+
+# The same entry of an object ASSIGNED to a listed flag map, forcing the flag
+# off (`featureToggles = { ...featureToggles, [PUSH]: false }`), cloned for an
+# `assignment` entry of `ts_forced_off.entries`, only in a run removing the
+# flag as off. A map DECLARED that way takes the block above.
+[[rules]]
+name = "delete_flag_keyed_forced_entry"
+query = """(
+  (pair
+    key: (computed_property_name . (identifier) @key_const .)
+    value: (false)) @entry
+  (#eq? @key_const "__DEFAULTS_KEY__")
+)"""
+replace_node = "entry"
+replace = ""
+groups = ["delete_flag_keyed_entry"]
+# No key hole: the file holding the entry may not spell the key, and the
+# engine skips a file whose text lacks a hole's value.
+holes = []
+
+[[rules.filters]]
+enclosing_node = """(
+  (assignment_expression left: (identifier) @table right: (object)) @assignment
+  (#eq? @table "__DEFAULTS_TABLE__")
+)"""
+
+# A test's pin of the flag keyed by a constant (`featureToggles: { [SWAP]: true }`),
+# cloned per name for a `pin` entry of `ts_test_pins.entries` and run ONLY over
+# the test files holding a proven pin (each such file's reader rules): the
+# proof is per file, and the name alone says nothing elsewhere.
+[[rules]]
+name = "delete_flag_keyed_pin_entry"
+query = """(
+  (pair
+    key: (computed_property_name . (identifier) @key_const .)
+    value: [(true) (false)]) @entry
+  (#eq? @key_const "__DEFAULTS_KEY__")
+)"""
+replace_node = "entry"
+replace = ""
+groups = ["delete_flag_keyed_entry"]
+holes = []

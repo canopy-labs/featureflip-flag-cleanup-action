@@ -3228,6 +3228,11 @@ class _ModuleValues:
     #: resolves to one of the modules, or the module's own ``exports``, and
     #: what holds them (not a bare specifier that only may name one).
     certain: frozenset[tuple[str, int, int]] = frozenset()
+    #: How many escapes were found, and how many of them are a computed index
+    #: of a module value called at once (``m[name](…)``), which writes nothing
+    #: and moves no module object (:func:`_exports_fixed`).
+    escapes: int = 0
+    called_indexes: int = 0
 
 
 #: Globals that load modules by a name this cannot read.
@@ -3238,6 +3243,8 @@ _LOADER_GLOBALS = frozenset(
 _VALUE_SPELLINGS = frozenset({"require", "module", "exports", "arguments", "process"}) | _LOADER_GLOBALS
 #: Members of the free ``module`` that hand no module object on.
 _MODULE_FIELDS = frozenset({"hot", "id", "filename", "loaded", "paths"})
+#: Members of the global object that load a module by a name.
+_GLOBAL_LOADERS = frozenset({"process", "require", "module"})
 #: Packages whose API loads modules by a name (``createRequire``, ``Module._load``).
 _LOADER_PACKAGES = frozenset({"module", "node:module"})
 
@@ -3276,6 +3283,942 @@ def _holds_module(values: _ModuleValues, path: str, target: Node) -> bool:
                 continue
         return False
     return True
+
+
+def _exports_fixed(repo: "_Repo", path: str) -> bool:
+    """Whether no code can replace what a module of the checkout exports, so
+    a proof made from an exported binding's declaration holds for whoever
+    reads it. Emitted as CommonJS (tsc's ``module: commonjs`` or its default
+    for older targets, Babel, ts-jest), an exported binding is a property of
+    the module's ``exports`` object: importers read it there each time, and
+    tsc rewrites the module's own reference to it as ``exports.name``, and a
+    write to a named import (``useBase = f``) as one to that object.
+
+    It holds when the module is provably an ES module: its file or package
+    says so (``ts_table_importers._esm_module``), the ``tsconfig.json``
+    over it does not compile it to CommonJS, AMD, UMD or System
+    (:func:`_emits_esm`), and nothing in the checkout may compile it so
+    (:func:`_commonjs_anywhere`); its namespace cannot be written. Otherwise
+    every use of its module object must only read it:
+
+    - every value of it (:func:`_module_values`) is read by a fixed name or
+      a computed index called at once (``m[name]()``); none escapes, is
+      handed to a call or stored, and no member of one is written
+      (``m.useBase = …``, ``m.useBase ??= …``, ``exports.useBase = …`` in
+      the module itself);
+    - no scanned file writes a binding it imports from the module (by name,
+      as a namespace or a default; assigned, updated, destructured into,
+      a ``for … of`` head), and a default import of it, which an ES module
+      reading a CommonJS one gets as the whole object, is only called or
+      read by a fixed name (:func:`_import_hazard`);
+    - no scanned file may run a string as code (:func:`_code_from_strings`:
+      ``eval``, ``Function``, Node's ``vm``, the global object used other
+      than by a fixed member): the string may ``require`` the module and
+      write it;
+    - no function of the module, or of a module it re-exports from, writes
+      ``this.<name>`` for a ``name`` it exports, or a computed member of
+      ``this`` (``m.f()`` runs ``f`` with the module as ``this``); only a
+      class constructor compiled as a class (a ``target`` of ES2015 or
+      later) cannot be called that way (:func:`_this_hazard`).
+
+    Kept per run."""
+    from flag_cleanup.ts_table_importers import _esm_module
+
+    key = str(Path(path).resolve())
+    cache = repo.__dict__.setdefault("_exports_fixed", {})
+    if key in cache:
+        return cache[key]
+    cache[key] = False  # a cycle back here is judged by the first visit
+    if _esm_module(key) and _emits_esm(repo, key) and not _commonjs_anywhere(repo):
+        cache[key] = True
+        return True
+    values = _module_values(repo, frozenset({key}))
+    ok = values.handed is None and not values.stored and values.escapes == values.called_indexes
+    if ok:
+        for where, start, end in sorted(values.spans):
+            tree = repo.tree(where)
+            node = tree.descendant_for_byte_range(start, end) if tree is not None else None
+            if node is None or _module_member_written(node):
+                ok = False
+                break
+    ok = ok and not _code_from_strings(repo) and not _import_hazard(repo, key) and not _this_hazard(repo, key)
+    cache[key] = ok
+    return ok
+
+
+#: ``target`` values that compile a class as a class (not a callable function).
+_CLASS_TARGETS = re.compile(r"(?i)^(?:es6|es20\d\d|esnext)$")
+#: ``module`` values that compile an ES module's exports onto an object other code holds.
+_OBJECT_MODULES = frozenset({"commonjs", "amd", "umd", "system", "none"})
+
+
+def _emit_settings(repo: "_Repo", path: str) -> tuple[bool, object, object] | None:
+    """``(found, module, target)`` in force in the nearest ``tsconfig.json``
+    over ``path``, through its ``extends`` chain: ``(False, None, None)``
+    with no config, None when one cannot be read. Kept per folder."""
+    from flag_cleanup import cross_file_ts
+
+    cache = repo.__dict__.setdefault("_emit_settings", {})
+    folder = Path(path).parent
+    if folder in cache:
+        return cache[folder]
+    stop = cross_file_ts._stop_for(str(getattr(repo, "root", folder)))
+    current, config = folder, None
+    while True:
+        if (current / "tsconfig.json").is_file():
+            config = current / "tsconfig.json"
+            break
+        if current == stop or current.parent == current:
+            break
+        current = current.parent
+    found: tuple[bool, object, object] | None = (False, None, None)
+    if config is not None:
+        try:
+            chain = cross_file_ts._inheriting(config, stop, (), False)
+            module, _at = cross_file_ts._in_force(chain, "module", None)
+            target, _at = cross_file_ts._in_force(chain, "target", None)
+            found = (True, module, target)
+        except (cross_file_ts._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+            found = None
+    cache[folder] = found
+    return found
+
+
+def _native_classes(repo: "_Repo", path: str) -> bool:
+    """Whether the compiler over ``path`` keeps a class a class: a
+    ``tsconfig.json`` whose ``target`` is ES2015 or later. Its default (and
+    no config: a build that is not ``tsc`` may target anything) is ES5, where
+    a class is a plain function another module can call with any ``this``."""
+    settings = _emit_settings(repo, path)
+    return settings is not None and settings[0] and isinstance(settings[2], str) and _CLASS_TARGETS.match(settings[2]) is not None
+
+
+def _emits_esm(repo: "_Repo", path: str) -> bool:
+    """Whether the ``tsconfig.json`` over ``path`` keeps an ES module an ES
+    module: its ``module`` is none of CommonJS, AMD, UMD, System or None,
+    or, unset, its ``target`` is ES2015 or later (the compiler's default
+    ``module`` is CommonJS under ES5). With no config, the file's own format
+    (``.mts``, ``"type": "module"``) decides; one that cannot be read keeps
+    nothing."""
+    settings = _emit_settings(repo, path)
+    if settings is None:
+        return False
+    found, module, target = settings
+    if not found:
+        return True
+    if isinstance(module, str):
+        return module.lower() not in _OBJECT_MODULES
+    return module is None and isinstance(target, str) and _CLASS_TARGETS.match(target) is not None
+
+
+#: The names of the global object.
+_GLOBAL_OBJECTS = frozenset({"globalThis", "window", "self", "global"})
+#: Members of the global object that hand on a way to run a string as code
+#: or to load a module by a name; read by any of these, by a computed key,
+#: or held whole, the global object is a hazard (:func:`_global_object_read`).
+_GLOBAL_HAZARDS = frozenset({"eval", "Function", "process", "require", "module", "constructor", "__proto__"})
+#: Strings whose mere presence may lead to running a string as code:
+#: ``constructor`` (``Reflect.get(fn, 'constructor')`` and every other way of
+#: reading a function's own is ``Function``).
+_STRING_HAZARDS = frozenset({"constructor"})
+#: Node's built-in modules loadable by a bare name (newer ones load only as
+#: ``node:<name>``, which every ``node:`` string is read as).
+_NODE_BUILTINS = frozenset({
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream",
+    "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
+    "worker_threads", "zlib",
+})
+#: Built-in modules that neither run a string as code nor reach the module
+#: system or another context's globals. A string naming any other built-in
+#: (``vm``, ``inspector``, ``repl``, ``module``, ``worker_threads``,
+#: ``child_process``, ``process``, ``v8``, ``wasi``, ``async_hooks``, one
+#: added later) may load one that does.
+_INERT_BUILTINS = frozenset({
+    "assert", "assert/strict", "buffer", "console", "constants", "crypto", "dgram", "dns", "dns/promises", "domain",
+    "events", "fs", "fs/promises", "http", "http2", "https", "net", "os", "path", "path/posix", "path/win32",
+    "perf_hooks", "punycode", "querystring", "readline", "readline/promises", "stream", "stream/consumers",
+    "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls", "tty", "url",
+    "util", "util/types", "zlib",
+})
+#: Node's ``process`` module, which ``import``/``require`` hand out as the global.
+_PROCESS_MODULES = frozenset({"process", "node:process"})
+#: ``process`` members that load no module and run no string
+#: (``process.mainModule``, ``process.getBuiltinModule``, ``process.binding``
+#: and the rest do, or may).
+#: The listener methods of ``process``: each returns ``process`` and calls
+#: its listener with ``process`` as ``this``, so one is used only as a
+#: statement whose result is dropped, with listeners that cannot see their
+#: ``this`` (:func:`_process_field_used`).
+_PROCESS_LISTENERS = frozenset({
+    "on", "once", "addListener", "prependListener", "prependOnceListener", "off", "removeListener",
+})
+_PROCESS_FIELDS = frozenset({
+    "env", "argv", "platform", "cwd", "exit", "version", "versions", "nextTick", "stdin", "stdout", "stderr",
+    "hrtime", "memoryUsage", "pid", "exitCode", "arch",
+}) | _PROCESS_LISTENERS
+
+
+def _held_member(node: Node) -> Node | None:
+    """The member expression ``node`` (through parentheses and type
+    assertions) is the object of, or None."""
+    current = node
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    member = current.parent
+    if member is None or member.type not in ("member_expression", "subscript_expression"):
+        return None
+    return member if member.child_by_field_name("object") == current else None
+
+
+def _global_object_read(node: Node, denied: frozenset[str] = _GLOBAL_HAZARDS) -> bool:
+    """Whether a mention of the free global object ``node`` (``globalThis``,
+    ``window``, ``self``, ``global``) only reads a member by a fixed name
+    outside ``denied``, or is under ``typeof``. Anything else (a computed
+    key, an alias, an argument, ``Reflect.get(globalThis, …)``) may reach
+    any of its members."""
+    if _under_typeof(node):
+        return True
+    member = _held_member(node)
+    if member is None:
+        return False
+    key = _fixed_key(member)
+    raw = member.child_by_field_name("property") or member.child_by_field_name("index")
+    return key is not None and key not in denied and (raw is None or "\\" not in _text(raw))
+
+
+def _process_read(node: Node) -> bool:
+    """Whether a mention of the free ``process`` only reads a member of
+    :data:`_PROCESS_FIELDS` by a fixed name, or is under ``typeof``."""
+    if _under_typeof(node):
+        return True
+    member = _held_member(node)
+    if member is None:
+        return False
+    field = _fixed_key(member)
+    return field in _PROCESS_FIELDS and _process_field_used(member, field)
+
+
+def _process_field_used(expression: Node, field: str | None) -> bool:
+    """Whether ``expression``, a read of ``process``'s ``field``, is used as
+    that field may be: any way, but one of :data:`_PROCESS_LISTENERS` only
+    called as a statement whose result (``process``) is dropped, each
+    listener an arrow or a function that never names ``this`` or
+    ``arguments`` (a listener is called with ``process`` as ``this``), or
+    under ``typeof``."""
+    if field not in _PROCESS_FIELDS:
+        return False
+    if field not in _PROCESS_LISTENERS or _under_typeof(expression):
+        return True
+    current = expression
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    call = current.parent
+    if call is None or call.type != "call_expression" or call.child_by_field_name("function") != current:
+        return False
+    if call.parent is None or call.parent.type != "expression_statement":
+        return False
+    arguments = call.child_by_field_name("arguments")
+    return arguments is not None and all(
+        _listener_blind(argument) for argument in arguments.named_children if argument.type != "comment"
+    )
+
+
+#: Parents of an identifier that binds it some way other than a function
+#: declaration or a ``const`` declarator.
+_OTHER_BINDERS = frozenset({
+    "formal_parameters", "required_parameter", "optional_parameter", "rest_pattern", "array_pattern",
+    "object_pattern", "pair_pattern", "assignment_pattern", "object_assignment_pattern", "import_specifier",
+    "import_clause", "namespace_import", "import_require_clause", "catch_clause", "class_declaration", "class",
+})
+
+
+def _listener_blind(value: Node) -> bool:
+    """Whether a value handed to a listener method of ``process`` cannot see
+    the ``this`` it is called with: anything not a function but a name
+    (``'exit'``, ``1``), an arrow, a function that never names ``this`` or
+    ``arguments``, or a name of the file bound only by a function
+    declaration or a ``const`` of one of those."""
+    while value.type in _SEE_THROUGH and value.named_children:
+        value = value.named_children[0]
+    if value.type == "arrow_function":
+        return True
+    if value.type in ("function_expression", "function", "generator_function"):
+        return not any(
+            n.type == "this" or (n.type == "identifier" and _text(n) == "arguments") for n in ts_syntax._walk(value)
+        )
+    if value.type in ("string", "number", "template_string"):
+        return True
+    if value.type != "identifier":
+        return False
+    root = value
+    while root.parent is not None:
+        root = root.parent
+    name = _text(value)
+    bound: list[Node] = []
+    for node in ts_syntax._walk(root):
+        if node.type == "identifier" and _text(node) == name and node.parent is not None:
+            holder = node.parent
+            if holder.type in _OTHER_BINDERS:
+                return False  # a parameter, an import, a pattern: another binding of the name
+            if holder.type in ("assignment_expression", "augmented_assignment_expression") and holder.child_by_field_name("left") == node:
+                return False  # rebound
+            if holder.type in ("update_expression",):
+                return False
+        if node.type in ("function_declaration", "generator_function_declaration"):
+            named = node.child_by_field_name("name")
+            if named is not None and _text(named) == name:
+                bound.append(node)
+        elif node.type == "variable_declarator":
+            named = node.child_by_field_name("name")
+            if named is not None and named.type == "identifier" and _text(named) == name:
+                declaration = node.parent
+                held = node.child_by_field_name("value")
+                if declaration is None or not _text(declaration).startswith("const") or held is None:
+                    return False
+                bound.append(held)
+    if len(bound) != 1:
+        return False
+    function = bound[0]
+    if function.type in ("function_declaration", "generator_function_declaration"):
+        return not any(
+            n.type == "this" or (n.type == "identifier" and _text(n) == "arguments") for n in ts_syntax._walk(function)
+        )
+    return function.type != "identifier" and _listener_blind(function)
+
+
+def _field_binding_read(binding: Node, field: str) -> bool:
+    """Whether every mention of the name ``binding`` binds, a field of
+    ``process`` imported or destructured by name, is used as
+    :func:`_process_field_used` allows."""
+    return _mentions_all(binding, lambda node: _process_field_used(node, field))
+
+
+#: Babel config files (``package.json`` ``babel`` is read beside them).
+_BABEL_CONFIG = re.compile(r"^(?:babel\.config\.[cm]?[jt]s|babel\.config\.json|\.babelrc(?:\.[cm]?[jt]s|\.json)?)$")
+#: Jest config files (``package.json`` ``jest`` is read beside them).
+_JEST_CONFIG = re.compile(r"^jest\.config(?:\.[\w-]+)*\.(?:[cm]?[jt]s|json)$")
+
+
+def _commonjs_anywhere(repo: "_Repo") -> bool:
+    """Whether any build or test tool of the checkout may compile an ES
+    module to CommonJS, where its exports become an object other code can
+    write: a ``tsconfig*.json`` anywhere (outside ``node_modules``) whose
+    ``module``, through its ``extends`` chain, is CommonJS, AMD, UMD, System
+    or None, or unset under a ``target`` before ES2015, or that cannot be
+    read (a config compiles whatever its root files import, from any
+    folder); any Babel config (``babel.config.*``, ``.babelrc*``, a
+    ``package.json`` ``babel`` field: a preset may add the CommonJS
+    transform for some caller); and any Jest config (``jest.config.*``, a
+    ``package.json`` ``jest`` field, a script running ``jest``) that does
+    not set ``extensionsToTreatAsEsm``, or names ``ts-jest`` without
+    ``useESM``: Jest's transforms compile to CommonJS otherwise. Kept per
+    run."""
+    from flag_cleanup import cross_file_ts, ts_workspace
+
+    found = repo.__dict__.get("_commonjs_anywhere")
+    if found is not None:
+        return found
+    stop = Path(cross_file_ts._stop_for(str(repo.root))).resolve()
+    try:
+        files = ts_workspace._checkout(stop).files
+    except (OSError, RuntimeError, ValueError):
+        repo.__dict__["_commonjs_anywhere"] = True
+        return True
+
+    def jest_commonjs(text: str) -> bool:
+        if "extensionsToTreatAsEsm" not in text:
+            return True
+        return "ts-jest" in text and "useESM" not in text
+
+    def jest_config_commonjs(config: object) -> bool:
+        """A Jest config read as JSON: ESM mode only by a non-empty
+        top-level ``extensionsToTreatAsEsm``, and a ``ts-jest`` named
+        anywhere needs a ``useESM: true`` option somewhere."""
+        if not isinstance(config, dict):
+            return True
+        extensions = config.get("extensionsToTreatAsEsm")
+        if not isinstance(extensions, list) or not extensions:
+            return True
+        strings: list[str] = []
+        use_esm = False
+        pending: list[object] = [config]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                use_esm = use_esm or item.get("useESM") is True
+                pending += list(item.values())
+            elif isinstance(item, list):
+                pending += item
+            elif isinstance(item, str):
+                strings.append(item)
+        return any("ts-jest" in string for string in strings) and not use_esm
+
+    found = False
+    for file in files:
+        name = file.name
+        if "node_modules" in file.parts:
+            continue
+        if name.startswith("tsconfig") and name.endswith(".json"):
+            try:
+                chain = cross_file_ts._inheriting(file, stop, (), False)
+                module, _at = cross_file_ts._in_force(chain, "module", None)
+                target, _at = cross_file_ts._in_force(chain, "target", None)
+            except (cross_file_ts._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+                found = True
+                break
+            if isinstance(module, str):
+                if module.lower() in _OBJECT_MODULES:
+                    found = True
+                    break
+            elif not (isinstance(target, str) and _CLASS_TARGETS.match(target)):
+                found = True
+                break
+        elif _BABEL_CONFIG.match(name):
+            found = True
+            break
+        elif _JEST_CONFIG.match(name):
+            try:
+                text = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            if name.endswith(".json"):
+                try:
+                    commonjs = jest_config_commonjs(json.loads(text))
+                except ValueError:
+                    commonjs = True
+            else:
+                commonjs = jest_commonjs(text)
+            if commonjs:
+                found = True
+                break
+        elif name == "package.json":
+            try:
+                data = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                found = True
+                break
+            if not isinstance(data, dict):
+                continue
+            if "babel" in data:
+                found = True
+                break
+            scripts = data.get("scripts")
+            runs_jest = isinstance(scripts, dict) and any(
+                isinstance(c, str) and re.search(r"(?<![\w@/-])jest\b", c) for c in scripts.values()
+            )
+            if "jest" in data:
+                if jest_config_commonjs(data["jest"]):
+                    found = True
+                    break
+            elif runs_jest and not any(_JEST_CONFIG.match(f.name) for f in file.parent.iterdir()):
+                found = True  # Jest's defaults: babel-jest, CommonJS
+                break
+    repo.__dict__["_commonjs_anywhere"] = found
+    return found
+
+
+def _process_binding_read(binding: Node) -> bool:
+    """Whether every mention of the name ``binding`` binds (an import or a
+    ``const`` of Node's ``process`` module) only reads a member of
+    :data:`_PROCESS_FIELDS` (:func:`_process_read`). Any mention of the
+    name in the file counts, whatever it binds there, and one in an object
+    shorthand (``{ process }``) hands it on."""
+    return _mentions_all(binding, _process_read)
+
+
+def _mentions_all(binding: Node, judged) -> bool:
+    """Whether ``judged`` holds of every other mention of the name
+    ``binding`` binds in its file (whatever it binds there); a mention in an
+    object shorthand (``{ process }``) hands it on."""
+    root = binding
+    while root.parent is not None:
+        root = root.parent
+    name = _text(binding)
+    for node in ts_syntax._walk(root):
+        if node.type == "shorthand_property_identifier" and _text(node) == name:
+            return False
+        if node.type != "identifier" or _text(node) != name or _in_type(node):
+            continue
+        if node.start_byte == binding.start_byte and node.end_byte == binding.end_byte:
+            continue
+        if not judged(node):
+            return False
+    return True
+
+
+def _process_module_read(call: Node) -> bool:
+    """Whether the value of ``require('process')`` (``call``) only reads a
+    member of :data:`_PROCESS_FIELDS`: at once (``require('process').env``),
+    through a ``const`` name every mention of which does
+    (:func:`_process_binding_read`), or destructured into those fields
+    alone."""
+    if _process_read(call):
+        return True
+    current = call
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    declarator = current.parent
+    if declarator is None or declarator.type != "variable_declarator" or declarator.child_by_field_name("value") != current:
+        return False
+    declaration = declarator.parent
+    if declaration is None or declaration.type != "lexical_declaration" or not _text(declaration).startswith("const"):
+        return False
+    bound = declarator.child_by_field_name("name")
+    if bound is None:
+        return False
+    if bound.type == "identifier":
+        return _process_binding_read(bound)
+    if bound.type != "object_pattern":
+        return False
+    for part in bound.named_children:
+        if part.type == "shorthand_property_identifier_pattern":
+            if _text(part) not in _PROCESS_FIELDS or not _field_binding_read(part, _text(part)):
+                return False
+        elif part.type == "pair_pattern":
+            key = part.child_by_field_name("key")
+            value = part.child_by_field_name("value")
+            if key is None or key.type != "property_identifier" or _text(key) not in _PROCESS_FIELDS:
+                return False
+            if value is None or value.type != "identifier" or not _field_binding_read(value, _text(key)):
+                return False
+        elif part.type != "comment":
+            return False
+    return True
+
+
+def _process_import_read(statement: Node) -> bool:
+    """Whether an ``import`` of Node's ``process`` module only reads members
+    of :data:`_PROCESS_FIELDS`: each named import is one of them, and a
+    default or namespace binding is read only that way
+    (:func:`_process_binding_read`)."""
+    for part in statement.named_children:
+        if part.type == "import_require_clause":
+            bound = next((c for c in part.named_children if c.type == "identifier"), None)
+            if bound is None or not _process_binding_read(bound):
+                return False
+        if part.type != "import_clause":
+            continue
+        for clause in part.named_children:
+            if clause.type == "identifier":
+                if not _process_binding_read(clause):
+                    return False
+            elif clause.type == "namespace_import":
+                bound = next((c for c in clause.named_children if c.type == "identifier"), None)
+                if bound is None or not _process_binding_read(bound):
+                    return False
+            elif clause.type == "named_imports":
+                for item in clause.named_children:
+                    if item.type != "import_specifier" or any(c.type == "type" for c in item.children):
+                        continue
+                    imported = item.child_by_field_name("name")
+                    if imported is None or _text(imported).strip("'\"") not in _PROCESS_FIELDS:
+                        return False
+                    local = item.child_by_field_name("alias") or imported
+                    if local.type != "identifier" or not _field_binding_read(local, _text(imported)):
+                        return False
+    return True
+
+
+def _names_builtin(value: str) -> bool:
+    """Whether a string may name one of Node's built-in modules."""
+    return value.startswith("node:") or value.split("/", 1)[0] in _NODE_BUILTINS
+
+
+#: Callees, by their last name, that load or resolve a module named by their
+#: first argument (``require``, ``require.resolve``, ``module.require``,
+#: ``process.getBuiltinModule``).
+_LOADER_CALLEES = frozenset({"require", "resolve", "getBuiltinModule"})
+
+
+def _loader_position(string: Node) -> bool:
+    """Whether a string sits where a module loader reads it: the source of
+    an ``import`` or ``export … from``, ``import x = require(…)``, or the
+    first argument of ``import(…)``, a call of a name or member in
+    :data:`_LOADER_CALLEES`, or a call of a call (``createRequire(…)(…)``).
+
+    A string anywhere else names no module: it loads one only by reaching
+    one of these calls as a value, not a literal, and every load by a value
+    is already a loader escape (:func:`_values_in`: ``require(name)``,
+    ``import(name)``, ``process.getBuiltinModule``, ``createRequire``,
+    ``module.require``, the global object's loaders)."""
+    parent = string.parent
+    if parent is None:
+        return False
+    if parent.type in ("import_statement", "export_statement") and parent.child_by_field_name("source") == string:
+        return True
+    if parent.type == "import_require_clause":
+        return True
+    if parent.type != "arguments":
+        return False
+    first = next((c for c in parent.named_children if c.type != "comment"), None)
+    call = parent.parent
+    if first != string or call is None or call.type != "call_expression":
+        return False
+    callee = call.child_by_field_name("function")
+    while callee is not None and callee.type in _SEE_THROUGH and callee.named_children:
+        callee = callee.named_children[0]
+    if callee is None:
+        return False
+    if callee.type in ("import", "call_expression"):
+        return True
+    if callee.type == "identifier":
+        return _text(callee) in _LOADER_CALLEES
+    if callee.type == "member_expression":
+        prop = callee.child_by_field_name("property")
+        return prop is not None and _text(prop) in _LOADER_CALLEES
+    return False
+
+
+def _key_position(string: Node) -> bool:
+    """Whether a string sits where it may be used as a property key: a call
+    or ``new`` argument (``Reflect.get(fn, 'constructor')``), a computed
+    member index, or an object or destructuring key; not a comparison
+    operand or a ``case`` label."""
+    parent = string.parent
+    if parent is None:
+        return False
+    if parent.type in ("arguments", "computed_property_name"):
+        return True
+    if parent.type == "subscript_expression":
+        return parent.child_by_field_name("index") == string
+    if parent.type in ("pair", "pair_pattern"):
+        return parent.child_by_field_name("key") == string
+    return False
+
+
+def _judged_process_specifier(string: Node) -> bool:
+    """Whether a string naming Node's ``process`` module is the source of a
+    static ``import`` (``import … from``, ``import p = require(…)``) or the
+    sole argument of a plain ``require(…)``, and what it binds is read only
+    as :func:`_process_import_read` / :func:`_process_module_read` allow.
+    A re-export, ``import(…)`` or any other place is not judged."""
+    parent = string.parent
+    if parent is None:
+        return False
+    if parent.type == "import_statement" and parent.child_by_field_name("source") == string:
+        return any(c.type == "type" for c in parent.children) or _process_import_read(parent)
+    if parent.type == "import_require_clause" and parent.parent is not None and parent.parent.type == "import_statement":
+        return _process_import_read(parent.parent)
+    if parent.type == "arguments" and [c for c in parent.named_children if c.type != "comment"] == [string]:
+        call = parent.parent
+        if call is not None and call.type == "call_expression":
+            callee = call.child_by_field_name("function")
+            if callee is not None and callee.type == "identifier" and _text(callee) == "require":
+                return _process_module_read(call)
+    return False
+
+
+def _code_from_strings(repo: "_Repo") -> bool:
+    """Whether any scanned file may run a string as code: a use
+    :func:`_evaluates_code` names, a string naming one of Node's built-in
+    modules outside :data:`_INERT_BUILTINS` (``'vm'``, ``'node:inspector'``,
+    whatever loads it; ``process`` only as the judged source of a static
+    import or ``require``, :func:`_judged_process_specifier`), a string
+    ``'constructor'`` or a ``constructor`` destructuring key (a function's
+    ``constructor`` is ``Function``), or the global
+    object used other than to read a member by a fixed name that is not
+    ``eval``, ``Function``, ``process``, ``require``, ``module``,
+    ``constructor`` or ``__proto__`` (:func:`_global_object_read`): a
+    computed key, an alias (``const g = globalThis``) or a hand-off
+    (``Reflect.get(globalThis, k)``) may reach ``eval``. Kept per run."""
+    found = repo.__dict__.get("_code_from_strings")
+    if found is None:
+        found = any(_runs_strings(tree) for _path, tree in getattr(repo, "sources", ()))
+        repo.__dict__["_code_from_strings"] = found
+    return found
+
+
+def _runs_strings(tree: Node) -> bool:
+    """:func:`_code_from_strings` for one file."""
+    for node in ts_syntax._walk(tree):
+        kind = node.type
+        if kind in _COPY_NODES and _evaluates_code(node):
+            return True
+        if kind in ("string", "template_string"):
+            value = _decoded_string(node)
+            if value is not None:
+                if value in _STRING_HAZARDS and _key_position(node):
+                    return True  # `getOwnPropertyDescriptor(proto, 'constructor')`
+                if _names_builtin(value) and value.removeprefix("node:") not in _INERT_BUILTINS and _loader_position(node):
+                    if not (value in _PROCESS_MODULES and _judged_process_specifier(node)):
+                        return True  # `require('vm')`, `import('process')`, `export * from 'process'`
+        if kind == "shorthand_property_identifier_pattern" and _text(node) == "constructor":
+            return True  # `const { constructor } = () => {}`: `Function`
+        if kind == "pair_pattern":
+            key = node.child_by_field_name("key")
+            if key is not None and key.type == "property_identifier" and _text(key) == "constructor":
+                return True
+        if (
+            kind == "identifier"
+            and _text(node) in _GLOBAL_OBJECTS
+            and not _in_type(node)
+            and _free_at(node, _text(node))
+            and not _global_object_read(node)
+        ):
+            return True
+    return False
+
+
+def _import_hazard(repo: "_Repo", module: str) -> bool:
+    """Whether a scanned file writes a binding it imports from ``module`` (a
+    named, namespace or default import; under CommonJS emit a named import
+    is read and written on the module object), or uses a default import of
+    it other than by calling it or reading a member of it by a fixed name
+    (an ES module importing a CommonJS one gets the whole object as its
+    default). Any write of the name in that file counts, whatever it binds
+    there. An import counts when it resolves to ``module`` or when its
+    specifier may name it (:func:`_names_module`: one a bundler, compiler or
+    Babel alias may map there, or one that resolves to nothing)."""
+    from flag_cleanup import ts_scope
+    from flag_cleanup.ts_table_importers import _written
+
+    repo_dir = repo.scope_files().repo_dir
+    for path, tree in getattr(repo, "sources", ()):
+        if str(Path(path).resolve()) == module:
+            continue
+        locals_: list[str] = []
+        defaults: list[str] = []
+        for statement in ts_syntax._walk(tree):
+            if statement.type != "import_statement" or any(c.type == "type" for c in statement.children):
+                continue
+            source = statement.child_by_field_name("source")
+            spec = _decoded_string(source) if source is not None else None
+            target = ts_scope.resolve(path, spec, repo_dir) if spec else None
+            if not (target is not None and str(Path(target).resolve()) == module) and not (
+                spec and _names_module(repo, path, spec, frozenset({module}))
+            ):
+                continue  # names another module, as far as any resolver can tell
+            clause = next((c for c in statement.named_children if c.type == "import_clause"), None)
+            if clause is None:
+                continue
+            for part in clause.named_children:
+                if part.type == "identifier":
+                    defaults.append(_text(part))
+                elif part.type == "namespace_import":
+                    locals_ += [_text(n) for n in part.named_children if n.type == "identifier"]
+                elif part.type == "named_imports":
+                    for spec_node in part.named_children:
+                        if spec_node.type != "import_specifier" or any(c.type == "type" for c in spec_node.children):
+                            continue
+                        bound = spec_node.child_by_field_name("alias") or spec_node.child_by_field_name("name")
+                        if bound is not None:
+                            locals_.append(_text(bound))
+        if not locals_ and not defaults:
+            continue
+        names = set(locals_) | set(defaults)
+        for node in ts_syntax._walk(tree):
+            if node.type in ("identifier", "shorthand_property_identifier_pattern") and _text(node) in names and _written(node):
+                return True
+            if node.type == "identifier" and _text(node) in defaults and not _in_type(node) and not _default_import_read(node):
+                return True
+    return False
+
+
+def _default_import_read(use: Node) -> bool:
+    """Whether a mention of a default import binding only calls it, reads a
+    member of it by a fixed name (not written, not optional), or is the
+    binding itself in its import."""
+    parent = use.parent
+    if parent is None:
+        return False
+    if parent.type == "import_clause":
+        return True
+    current = use
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    holder = current.parent
+    if holder is not None and holder.type == "call_expression" and holder.child_by_field_name("function") == current:
+        return True
+    verdict, _where = _module_use(use)
+    return verdict == "safe" and not _module_member_written(use) and holder is not None and holder.type == "member_expression"
+
+
+def _this_hazard(repo: "_Repo", module: str) -> bool:
+    """Whether a function of ``module``, or of a module it re-exports from,
+    may write an export of ``module`` through ``this`` (:func:`_exports_fixed`):
+    ``this.<name>`` written for a ``name`` the module exports, or a
+    computed member of ``this`` written. An export list this cannot read
+    (``export * from`` a package) counts every such write."""
+    written, computed = _this_writes(repo, module, set())
+    if computed:
+        return True
+    if not written:
+        return False
+    exported = _export_names(repo, module, set())
+    return exported is None or bool(written & exported)
+
+
+def _this_writes(repo: "_Repo", path: str, seen: set[str]) -> tuple[set[str], bool]:
+    """The names ``this.<name>`` is written under in ``path`` and the
+    modules it re-exports from, and whether a computed member of ``this``
+    is written, or a re-export source cannot be followed (a package, an
+    unresolved path), or a file cannot be read. A class constructor's own
+    ``this`` counts only where classes compile to functions
+    (:func:`_native_classes`)."""
+    from flag_cleanup import ts_scope
+    from flag_cleanup.ts_table_importers import _written
+
+    names: set[str] = set()
+    if path in seen:
+        return names, False
+    seen.add(path)
+    tree = repo.tree(path)
+    if tree is None:
+        return names, True
+    for node in ts_syntax._walk(tree):
+        if node.type == "this" and node.parent is not None and node.parent.type in ("member_expression", "subscript_expression"):
+            member = node.parent
+            if member.child_by_field_name("object") != node or not _written(member):
+                continue
+            if _constructor(_enclosing_plain_function(node)) and _native_classes(repo, path):
+                continue
+            key = _fixed_key(member)
+            if key is None:
+                return names, True
+            names.add(key)
+        elif node.type == "export_statement" and (source := node.child_by_field_name("source")) is not None:
+            if any(c.type == "type" for c in node.children):
+                continue
+            spec = _decoded_string(source)
+            target = ts_scope.resolve(path, spec, repo.scope_files().repo_dir) if spec else None
+            if target is None:
+                return names, True
+            more, unknown = _this_writes(repo, str(Path(target).resolve()), seen)
+            names |= more
+            if unknown:
+                return names, True
+    return names, False
+
+
+def _export_names(repo: "_Repo", path: str, seen: set[str]) -> set[str] | None:
+    """Every name ``path`` exports: its declarations, its specifiers under
+    the name they export, ``default``, and each name of a module it
+    re-exports ``*`` from. None when that cannot be read: a file that
+    cannot, an ``export *`` this cannot follow, a CommonJS export
+    (``exports.x``, ``module.exports``)."""
+    from flag_cleanup import ts_scope
+
+    if path in seen:
+        return set()
+    seen.add(path)
+    tree = repo.tree(path)
+    if tree is None:
+        return None
+    names: set[str] = set()
+    for statement in tree.named_children:
+        if statement.type == "expression_statement" and re.match(r"\s*\(?\s*(?:module\.)?exports\b", _text(statement)):
+            return None
+        if statement.type != "export_statement":
+            continue
+        if any(c.type == "default" for c in statement.children):
+            names.add("default")
+            continue
+        source = statement.child_by_field_name("source")
+        if any(c.type == "*" for c in statement.children):
+            alias = next((c for c in statement.named_children if c.type == "namespace_export"), None)
+            if alias is not None:
+                names.add(_text(alias).split()[-1].strip("'\""))
+                continue
+            spec = _decoded_string(source) if source is not None else None
+            target = ts_scope.resolve(path, spec, repo.scope_files().repo_dir) if spec else None
+            more = _export_names(repo, str(Path(target).resolve()), seen) if target is not None else None
+            if more is None:
+                return None
+            names |= more
+            continue
+        declaration = statement.child_by_field_name("declaration")
+        if declaration is not None:
+            if declaration.type in ("lexical_declaration", "variable_declaration"):
+                for declarator in declaration.named_children:
+                    if declarator.type == "variable_declarator":
+                        bound = declarator.child_by_field_name("name")
+                        if bound is None:
+                            return None
+                        if bound.type == "identifier":
+                            names.add(_text(bound))
+                        else:
+                            names |= {_text(n) for n in ts_syntax._walk(bound) if n.type in ("identifier", "shorthand_property_identifier_pattern")}
+            else:
+                bound = declaration.child_by_field_name("name")
+                if bound is not None:
+                    names.add(_text(bound))
+            continue
+        for node in ts_syntax._walk(statement):
+            if node.type == "export_specifier":
+                shown = node.child_by_field_name("alias") or node.child_by_field_name("name")
+                if shown is None:
+                    return None
+                names.add(_text(shown).strip("'\""))
+    return names
+
+
+def _called_index(value: Node, member: Node) -> bool:
+    """Whether ``member`` is a computed index of the module value ``value``
+    (``m[name]``, never ``m?.[name]``) that is at once the callee of a call:
+    it reads one export and calls it, with the module as ``this``."""
+    if member.type != "subscript_expression" or _fixed_key(member) is not None or "?." in _text(member):
+        return False
+    current = value
+    while current.parent is not None and current.parent.type in _SEE_THROUGH:
+        current = current.parent
+    if current.parent != member or member.child_by_field_name("object") != current:
+        return False
+    call = member.parent
+    return call is not None and call.type == "call_expression" and call.child_by_field_name("function") == member
+
+
+def _module_member_written(value: Node) -> bool:
+    """Whether a member of the module value ``value`` is written: the
+    target of an assignment, a compound assignment, an update or a
+    ``delete``, or of a destructuring assignment."""
+    from flag_cleanup.ts_table_importers import _written
+
+    node = value
+    while node.parent is not None and node.parent.type in _SEE_THROUGH:
+        node = node.parent
+    member = node.parent
+    if member is None or member.type not in ("member_expression", "subscript_expression"):
+        return False
+    if member.child_by_field_name("object") != node:
+        return False
+    return _written(member)
+
+
+def _constructor(function: Node | None) -> bool:
+    """Whether ``function`` is the ``constructor`` method of a class body."""
+    if function is None or function.type != "method_definition":
+        return False
+    name = function.child_by_field_name("name")
+    return name is not None and _text(name) == "constructor" and function.parent is not None and function.parent.type == "class_body"
+
+
+def _es_exported(root: Node, name: str) -> bool:
+    """Whether an ES ``export`` of the module names its top-level binding
+    ``name``: ``export const name``, ``export function name``, ``export {
+    name }`` under any alias, or ``export default name``."""
+    for statement in root.named_children:
+        if statement.type != "export_statement" or statement.child_by_field_name("source") is not None:
+            continue
+        declaration = statement.child_by_field_name("declaration")
+        if declaration is not None:
+            if declaration.type in ("lexical_declaration", "variable_declaration"):
+                declared = [d.child_by_field_name("name") for d in declaration.named_children if d.type == "variable_declarator"]
+            else:
+                declared = [declaration.child_by_field_name("name")]
+            if any(d is not None and _text(d) == name for d in declared):
+                return True
+            continue
+        value = statement.child_by_field_name("value")
+        if value is not None and value.type == "identifier" and _text(value) == name:
+            return True
+        for node in ts_syntax._walk(statement):
+            if node.type == "export_specifier":
+                local = node.child_by_field_name("name")
+                if local is not None and _text(local) == name:
+                    return True
+    return False
 
 
 def _module_values(repo: "_Repo", modules: frozenset[str]) -> _ModuleValues:
@@ -3320,6 +4263,7 @@ def _module_values(repo: "_Repo", modules: frozenset[str]) -> _ModuleValues:
     provable: list[tuple[str, int]] = []
     stored: set[str] = set()
     certain: set[tuple[str, int, int]] = set()
+    called_indexes: list[tuple[str, int]] = []
     files: dict[str, Node] = {}
     for path, tree in getattr(repo, "sources", ()):
         files.setdefault(str(Path(path).resolve()), tree)
@@ -3331,7 +4275,7 @@ def _module_values(repo: "_Repo", modules: frozenset[str]) -> _ModuleValues:
             escape.append((_shown(repo, module), 1))
             provable.append((_shown(repo, module), 1))
     for here, tree in files.items():
-        _values_in(repo, here, tree, modules, spans, escape, handed, loose_this, provable, stored, certain)
+        _values_in(repo, here, tree, modules, spans, escape, handed, loose_this, provable, stored, certain, called_indexes)
     components = _component_escapes(repo, modules)
     escape += components
     provable += components
@@ -3345,6 +4289,8 @@ def _module_values(repo: "_Repo", modules: frozenset[str]) -> _ModuleValues:
         min(provable) if provable else None,
         frozenset(stored),
         frozenset(certain),
+        len(escape),
+        len(called_indexes),
     )
     cache[modules] = found
     return found
@@ -3366,6 +4312,7 @@ def _values_in(
     provable: list | None = None,
     stored: set | None = None,
     certain: set | None = None,
+    called_indexes: list | None = None,
 ) -> None:
     """:func:`_module_values` for one file. ``loose_this`` gets ``(where,
     bound)``: ``bound`` when the function holding that ``this`` is one the
@@ -3424,6 +4371,15 @@ def _values_in(
         if kind in ("identifier", "shorthand_property_identifier"):
             name = _text(node)
             names[name].append(node)
+            if (
+                kind == "identifier"
+                and name in _GLOBAL_OBJECTS
+                and not _in_type(node)
+                and free_at(node, name)
+                and not _global_object_read(node, _GLOBAL_LOADERS)
+            ):
+                escape.append(at(node))  # `globalThis.process`, `global[k]`, the global object held: its loaders
+                continue
             if kind != "identifier" or name not in _VALUE_SPELLINGS or _in_type(node):
                 continue
             parent = node.parent
@@ -3436,6 +4392,8 @@ def _values_in(
                         escape.append(at(node))  # `require(name)`: any module
                         continue
                     loads_by_name(spec, node)
+                    if spec in _PROCESS_MODULES and not _process_module_read(parent):
+                        escape.append(at(node))  # `require('process').mainModule`: the global `process`
                     if may_be(spec):
                         queue.append(parent)
                         if not is_module(spec):
@@ -3467,10 +4425,8 @@ def _values_in(
                 if _top_level_this(node):
                     escape.append(at(node))  # a CommonJS module's wrapper: `exports, require, module, …`
             elif name == "process":
-                if free_at(node, name) and parent is not None and parent.type == "member_expression" and _text(
-                    parent.child_by_field_name("property")
-                ) == "mainModule":
-                    escape.append(at(node))  # `process.mainModule.require(…)`
+                if free_at(node, name) and not _process_read(node):
+                    escape.append(at(node))  # `process.mainModule.require(…)`, `process.getBuiltinModule`, handed on
         elif kind == "call_expression":
             callee = node.child_by_field_name("function")
             if callee is not None and callee.type == "import":
@@ -3496,11 +4452,15 @@ def _values_in(
             loads_by_name(spec, node)
             if any(c.type == "type" for c in node.children):
                 continue
+            if spec in _PROCESS_MODULES and not _process_import_read(node):
+                escape.append(at(node))  # `import { mainModule } from 'process'`: the global `process`
             for part in node.named_children:
                 if part.type == "import_require_clause":
                     name_node = next((c for c in part.named_children if c.type == "identifier"), None)
                     source = _string_of(part.child_by_field_name("source"))
                     loads_by_name(source, part)
+                    if source in _PROCESS_MODULES and (name_node is None or not _process_binding_read(name_node)):
+                        escape.append(at(part))  # `import p = require('process')`, read beyond its fixed fields
                     if name_node is not None and may_be(source):
                         tracked.add((name_node.start_byte, name_node.end_byte))
                         if not is_module(source):
@@ -3587,6 +4547,8 @@ def _values_in(
                 provable.append(at(where))
         elif verdict == "escape":
             escape.append(at(where))
+            if called_indexes is not None and _called_index(value, where):
+                called_indexes.append(at(where))
             if not doubt and ((own and not _top_level_exports_assignment(where)) or _provably_handed(value, repo)):
                 provable.append(at(where))
             left = _assigned_to(value)
@@ -4572,8 +5534,8 @@ def _known_package(repo: "_Repo", here: str, spec: str) -> bool:
     return cache[(folder, package)]
 
 
-#: Dependency specs that point into the checkout.
-_LOCAL_SPECS = ("workspace:", "file:", "link:", "portal:")
+#: Dependency specs that point into the checkout (a plain path is npm's ``file:``).
+_LOCAL_SPECS = ("workspace:", "file:", "link:", "portal:", "./", "../", "/", "~/")
 
 
 def _local_dependencies(top: Path, workspace: frozenset[str]) -> frozenset[str]:
@@ -6389,6 +7351,8 @@ class _Repo:
             return False  # a module-level or imported `const`: one object every call and every reader shares
         declarator = ts_scope.top_value(file.root, name)
         if declarator is not None:
+            if _es_exported(file.root, name) and not _exports_fixed(self, file.path):
+                return False  # an export something may replace (CommonJS emit)
             return self._typed_declarator(file, (), declarator, member, level, depth, budget)
         imported = file.import_of(name)
         if imported is None:
@@ -6403,6 +7367,8 @@ class _Repo:
         module = self.scope_files().file(imported.module)
         if module is None or not _typed_source(module.path) or not ts_scope._exports_directly(module.root, imported.imported):
             return False
+        if not _exports_fixed(self, module.path):
+            return False  # an export something may replace (CommonJS emit)
         declarator = ts_scope.top_value(module.root, imported.imported)
         if declarator is None:
             if level == "member":
@@ -6514,6 +7480,8 @@ class _Repo:
                 return None
         if not _typed_source(module.path):
             return None
+        if (module.path != file.path or _es_exported(module.root, target)) and not _exports_fixed(self, module.path):
+            return None  # an export something may replace (CommonJS emit)
         bound = module.binding(target)
         parent = bound.parent if bound is not None else None
         if parent is None or not ts_scope.top_level(parent if parent.type != "variable_declarator" else parent.parent):
@@ -10703,9 +11671,23 @@ def _repo_wide_violations(
             continue
         if (
             kind in _SPECIFIER_NODES and repo is not None and (spec := _decoded_string(node))
-            and not _relative_specifier(spec) and _loader_specifier(node) and not _bare_load_ok(repo, here, spec)
+            and spec.startswith("#") and _loader_specifier(node) and not _imports_load_ok(repo, here, spec, closed)
         ):
-            yield node  # `require('#impl')`, `require('own-name/impl')`, a `paths` alias
+            yield node  # `import '#impl'`: the package's `imports` entry, judged by its source
+            continue
+        if (
+            kind in _SPECIFIER_NODES and repo is not None and (spec := _decoded_string(node))
+            and not _relative_specifier(spec) and not spec.startswith("#") and _loader_specifier(node)
+            and not _bare_load_ok(repo, here, spec)
+        ):
+            yield node  # `require('own-name/impl')`, a `paths` alias
+            continue
+        if (
+            kind in _SPECIFIER_NODES and repo is not None and (spec := _decoded_string(node))
+            and not _relative_specifier(spec) and _loader_specifier(node)
+            and not _checkout_package_load_ok(repo, here, spec, closed)
+        ):
+            yield node  # `require('@acme/pkg')`: a package of the repository, judged by its source
             continue
         if kind == "arguments":
             passed = next((i for i in node.named_children if _is_object_prototype(i, aliases)), None)
@@ -10727,6 +11709,8 @@ def _repo_wide_violations(
         ):
             yield node  # `require('inspector')`, `require('vm')` run in this context, `import … from 'node:module'`
             continue
+        if kind == "identifier" and _text(node) == "require" and _require_made_here(node):
+            continue  # `const require = createRequire(import.meta.url)`: each use is judged as `require`'s
         if kind in ("identifier", "shorthand_property_identifier") and _text(node) in ("require", "module") and not _in_type(node):
             key = _handed_require_key(node)
             if (
@@ -11234,6 +12218,781 @@ def _bare_load_ok(repo: "_Repo", here: str, spec: str) -> bool:
     return cache[key]
 
 
+def _imports_load_ok(repo: "_Repo", here: str, spec: str, closed: frozenset[str]) -> bool:
+    """Whether a ``#…`` specifier loads only code that passes
+    :func:`_checkout_file_ok`. Node resolves it through the ``imports`` field
+    of the nearest ``package.json`` above ``here`` (the package scope), by
+    the exact key: every target its conditions name (but ``types`` and
+    ``typings``) is a ``./`` path of that package, each read as the file
+    itself or, for a build output the checkout does not hold, the source
+    ``tsc`` alone compiles it from (:func:`_package_target_source`). Refused: a name a
+    compiler ``paths``, bundler, Jest or Babel alias may send elsewhere
+    anywhere in the checkout (:func:`_package_redirected`), no package
+    scope in the checkout, an unreadable manifest, no exact entry (a
+    pattern such as ``#lib/*`` may map it), a target that names a package
+    or no source, and a target among the scanned sources: what follows a
+    scanned module's importers (an instance it exports, a loader handed
+    in) reads relative loads only, and would not see this one."""
+    cache = repo.__dict__.setdefault("_imports_loads", {})
+    folder = Path(here).resolve().parent
+    key = (str(folder), spec)
+    if key in cache:
+        return cache[key]
+    cache[key] = False  # a cycle back to this load is judged by the first visit
+    found = _imports_sources(repo, folder, spec)
+    scanned = _scanned_paths(repo)
+    ok = (
+        found is not None
+        and not any(str(source.resolve()) in scanned for source in found)
+        and not _package_redirected(_checkout_wide(repo), here, spec, classic=False)
+        and all(_checkout_file_ok(repo, source, closed) for source in found)
+    )
+    cache[key] = ok
+    return ok
+
+
+def _checkout_wide(repo: "_Repo") -> object:
+    """A stand-in for ``repo`` whose root is the whole checkout, for
+    :func:`_package_redirected`: a ``#…`` load may be read from a package
+    outside the configured directories, and a config anywhere in the
+    checkout (a root ``tsconfig.json``'s ``paths``, a Jest
+    ``moduleNameMapper``) may send that name elsewhere. Kept per run."""
+    from types import SimpleNamespace
+
+    wide = repo.__dict__.get("_checkout_wide")
+    if wide is None:
+        wide = repo.__dict__["_checkout_wide"] = SimpleNamespace(root=str(_checkout_top(repo.root)))
+    return wide
+
+
+def _imports_sources(repo: "_Repo", folder: Path, spec: str) -> list[Path] | None:
+    """The source files the package scope of ``folder`` maps ``#…`` ``spec``
+    to (:func:`_imports_load_ok`), None when this cannot name them."""
+    top = _checkout_top(repo.root)
+    directory = None
+    for current in (folder, *folder.parents):
+        if not current.is_relative_to(top):
+            return None
+        if (current / "package.json").is_file():
+            directory = current
+            break
+    if directory is None:
+        return None
+    manifest = _manifest(directory / "package.json")
+    if not isinstance(manifest, dict):
+        return None
+    imports = manifest.get("imports")
+    if not isinstance(imports, dict) or spec not in imports:
+        return None
+    leaves = _export_leaves(imports[spec])
+    if leaves is None:
+        return None
+    found: list[Path] = []
+    for target in leaves:
+        if not target.startswith("./"):
+            return None  # another package, or no path Node accepts
+        source = _package_target_source(directory, target, top)
+        if source is None:
+            return None
+        found.append(source)
+    return found
+
+
+def _checkout_package_load_ok(repo: "_Repo", here: str, spec: str, closed: frozenset[str]) -> bool:
+    """Whether a bare specifier that names a package of the checkout (by its
+    name, through a ``file:``/``link:``/``workspace:`` dependency, or through
+    a ``node_modules`` link into the checkout) loads only code that passes
+    :func:`_checkout_file_ok`. A package from outside the checkout counts as
+    installed, as before; one whose source for the specifier cannot be found
+    (:func:`_checkout_package_sources`) refuses."""
+    if spec.startswith(("node:", "#", "/", "file:")):
+        return True  # a built-in, or :func:`_bare_load_ok`'s to judge
+    package = _package_name(spec)
+    if package is None or package in _NODE_BUILTINS:
+        return True
+    sources = _checkout_package_sources(repo, here, spec, package)
+    return sources is not None and all(_checkout_file_ok(repo, source, closed) for source in sources)
+
+
+def _checkout_package_sources(repo: "_Repo", here: str, spec: str, package: str) -> list[Path] | None:
+    """The source files of the checkout bare ``spec`` may load from ``here``:
+    ``[]`` when it names no package of the checkout, None when one it names
+    has no source this can find.
+
+    The packages are every one :func:`ts_workspace.reach` attributes the
+    specifier to (by name, or by a dependency that installs a package of the
+    checkout under it), and the target of the nearest ``node_modules/<name>``
+    above ``here`` when that is a link into the checkout. Their file is the
+    proven entry when the specifier reaches one package and nothing else and
+    that package is declared built (``built-workspace-packages``: the entry
+    may be a build output read as its source), read as any target is
+    (:func:`_package_target_source`), the files a plain subpath
+    names, or else what each package's manifest names
+    (:func:`_package_subpath_sources`). A name a dependency installs from a
+    tarball of the checkout, or a package pnpm may link from its
+    ``publishConfig.directory``, has no source this can find."""
+    from flag_cleanup import ts_workspace
+
+    cache = repo.__dict__.setdefault("_checkout_package_sources", {})
+    key = (str(Path(here).resolve().parent), spec)
+    if key in cache:
+        return cache[key]
+    top = _checkout_top(repo.root)
+    reach = ts_workspace.reach(spec, repo.root)
+    reached = {d.resolve() for d in reach.directories} if reach is not None else set()
+    directories = set(reached)
+    folder = Path(here).resolve().parent
+    for current in (folder, *folder.parents):
+        installed = current / "node_modules" / package
+        if installed.is_symlink() or installed.exists():
+            try:
+                target = installed.resolve()
+            except (OSError, RuntimeError):
+                cache[key] = None
+                return None
+            if target.is_relative_to(top) and "node_modules" not in target.relative_to(top).parts:
+                directories.add(target)  # `npm link`, a `file:` install: code of the checkout
+            break  # Node loads the nearest copy
+        if current == top:
+            break
+    found: list[Path] | None
+    linked = any(not isinstance(m, dict) or _linked_elsewhere(m) for m in (_manifest(d / "package.json") for d in directories))
+    if ts_workspace.opaque(package, repo.root) or linked:
+        found = None  # a tarball of the checkout, or a folder linked in the package's place
+    elif not directories:
+        found = []
+    elif (
+        reach is not None
+        and directories == reached
+        and len(reached) == 1
+        and reach.entry is not None
+        and (_manifest(next(iter(reached)) / "package.json") or {}).get("name") in ts_workspace._built.get()
+    ):
+        # every entry field of the one package leads there, a build output
+        # read as its source only on the customer's word; what a resolver
+        # that ignores `exports` reads is judged as for any package
+        directory = next(iter(reached))
+        subpath = spec[len(package):].split("?", 1)[0].split("#", 1)[0]
+        legacy = _legacy_sources(directory, subpath, top)
+        entry = Path(reach.entry).resolve()
+        source = (
+            _package_target_source(directory, "./" + entry.relative_to(directory.resolve()).as_posix(), top)
+            if entry.is_relative_to(directory.resolve())
+            else None
+        )  # every check a target gets: a committed file, a build of its own, a config emitting beside
+        found = None if legacy is None or source is None else [source, *legacy]
+    else:
+        found = []
+        subpath = spec[len(package):].split("?", 1)[0].split("#", 1)[0]
+        for directory in sorted(directories):
+            files = _package_subpath_sources(directory, subpath, top)
+            if files is None:
+                found = None
+                break
+            found += files
+    cache[key] = found
+    return found
+
+
+def _package_subpath_sources(directory: Path, subpath: str, stop: Path) -> list[Path] | None:
+    """The source files a package of the checkout loads for ``subpath``
+    (``""`` or ``/sub``), by every field a tool may read: the ``exports``
+    entry for it (every condition but ``types``), and for the package itself
+    ``main``, ``module``, ``source``, ``react-native`` and a string
+    ``browser``. Each names a source of the checkout or a build output that
+    is not there, read as the source ``tsc`` alone compiles it from
+    (:func:`_package_target_source`). None when one of them resolves to
+    neither, when ``exports`` maps the subpath by a pattern, when ``browser``
+    is a map, when the manifest cannot be read, or when it holds a field
+    outside :data:`ts_workspace._INERT_FIELDS` (but ``imports``, which only
+    the package's own ``#…`` loads read, each judged where it is written)
+    that may name another entry some tool reads (``jsnext:main``,
+    ``es2015``, ``svelte``: :func:`_names_no_entry`)."""
+    from flag_cleanup import ts_workspace
+
+    manifest = _manifest(directory / "package.json")
+    if not isinstance(manifest, dict):
+        return None
+    if _linked_elsewhere(manifest):
+        return None
+    unknown = set(manifest) - ts_workspace._INERT_FIELDS - {"imports"}
+    if unknown and not all(_names_no_entry(directory, manifest, manifest[field], stop) for field in unknown):
+        return None
+    key = "." + subpath if subpath not in ("", "/") else "."
+    required: list[str] = []
+    optional: list[str] = []
+    exports = manifest.get("exports")
+    mapped = False
+    if exports is not None:
+        entry = _exports_entry(exports, key)
+        if entry is _PATTERN_EXPORT:
+            return None
+        if entry is not None:
+            mapped = True
+            leaves = _export_leaves(entry)
+            if leaves is None:
+                return None
+            required += leaves
+    if isinstance(manifest.get("browser"), dict):
+        return None
+    if key == ".":
+        fields = [manifest.get(f) for f in ("main", "module", "source", "react-native", "browser")]
+        required += [f for f in fields if isinstance(f, str) and f]
+    elif not mapped:
+        required.append(subpath.lstrip("/"))
+    found: list[Path] = []
+    for target in required:
+        source = _package_target_source(directory, target, stop)
+        if source is None:
+            return None
+        found.append(source)
+    legacy = _legacy_sources(directory, subpath, stop)
+    return None if legacy is None else found + legacy
+
+
+def _legacy_sources(directory: Path, subpath: str, stop: Path) -> list[Path] | None:
+    """What a resolver that ignores ``exports`` (or reads no ``main``) may
+    load for ``subpath`` of the package in ``directory``: the path itself
+    when ``exports`` maps it, or Node's default ``index`` when there is no
+    ``main``. Each is read as :func:`_package_target_source` reads it; one
+    that names nothing refuses (whatever a build writes there) unless it is
+    never there (:func:`_absent_when_built`). None when one refuses."""
+    manifest = _manifest(directory / "package.json")
+    if not isinstance(manifest, dict):
+        return None
+    key = "." + subpath if subpath not in ("", "/") else "."
+    targets: list[str] = []
+    if key == ".":
+        if not isinstance(manifest.get("main"), str):
+            targets.append("index")  # Node's default when there is no `main`
+    elif manifest.get("exports") is not None and _exports_entry(manifest.get("exports"), key) not in (None, _PATTERN_EXPORT):
+        targets.append(subpath.lstrip("/"))  # a resolver that ignores `exports` reads the path itself
+    found: list[Path] = []
+    for target in targets:
+        source = _package_target_source(directory, target, stop)
+        if source is None:
+            if _absent_when_built(directory, manifest, target, stop):
+                continue  # nothing is ever there: a resolver reading it fails loudly
+            return None  # whatever a build writes there
+        found.append(source)
+    return found
+
+
+#: Suffixes a target names a JavaScript file by.
+_JAVASCRIPT_SUFFIXES = frozenset({".js", ".cjs", ".mjs", ".jsx"})
+
+
+def _own_build_writes(directory: Path, manifest: dict, stop: Path) -> bool:
+    """Whether the package in ``directory`` may build or write its own files
+    some way a ``built-workspace-packages`` declaration does not cover: a
+    package manager config of its own (:data:`_PACKAGE_MANAGER_CONFIGS`), a
+    bundler config (:func:`ts_workspace._bundled`), or a script of its
+    manifest, judged by its role: one that runs unasked or builds
+    (:data:`_UNASKED_SCRIPT`) must be a plain ``tsc`` run
+    (:func:`_plain_tsc_script`), any other one must pass
+    :func:`_inert_script` (``bundle: esbuild …``, ``pretest: …``). Every
+    ``tsc`` run must read only configs of the package folder whose options
+    are all on :data:`_TSC_OPTIONS` (:func:`_plain_tsc_words`)."""
+    from flag_cleanup import ts_workspace
+
+    scripts = manifest.get("scripts", {})
+    if not isinstance(scripts, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in scripts.items()):
+        return True
+    if any(os.path.lexists(directory / name) for name in _PACKAGE_MANAGER_CONFIGS):
+        return True
+    if _workspace_tsc_bin(stop):
+        return True
+    for name in scripts:
+        if _UNASKED_SCRIPT.match(name):
+            if not _plain_tsc_script(name, scripts, directory, stop, set()):
+                return True
+        elif not _inert_script(name, scripts, directory, stop, set()):
+            return True
+    return ts_workspace._bundled(directory, manifest, stop)
+
+
+#: Files of a package's own folder that make an install run code or set how
+#: its scripts run: package manager configs (the shell, Node options, install
+#: hooks in ``.pnpmfile.cjs``) and ``binding.gyp``, which npm builds on
+#: install with no script naming it.
+_PACKAGE_MANAGER_CONFIGS = (".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "binding.gyp")
+#: Scripts that run without anyone asking for them (install and publish
+#: lifecycle, with their ``pre``/``post`` hooks) and build scripts.
+_UNASKED_SCRIPT = re.compile(
+    r"^(?:pre|post)?(?:install|dependencies|prepare|prepack|pack|prepublish|publish|build|compile)", re.IGNORECASE
+)
+#: A word of a plain ``tsc`` run: no quote, expansion, redirection or operator.
+_PLAIN_WORD = re.compile(r"[\w@./:+-]+")
+#: Package manager commands that are not a run of a script of the package.
+_MANAGER_COMMANDS = frozenset(
+    {"install", "i", "add", "ci", "exec", "dlx", "x", "link", "rebuild", "pack", "publish", "create", "init", "update", "up", "remove"}
+)
+
+
+def _workspace_tsc_bin(stop: Path) -> bool:
+    """Whether a ``package.json`` of the checkout may install a command named
+    ``tsc`` (``"bin": {"tsc": …}``, a string ``bin`` of a package named
+    ``tsc``, or a ``directories.bin`` folder), which a script's ``tsc`` may
+    then run in place of TypeScript's; also when one that names ``tsc``
+    does not parse."""
+    from flag_cleanup import ts_workspace
+
+    checkout = ts_workspace._checkout(stop)
+    for directory, manifest in checkout.manifests.items():
+        if not isinstance(manifest, dict):
+            if "tsc" in checkout.texts.get(directory, ""):
+                return True
+            continue
+        command = manifest.get("bin")
+        name = manifest.get("name")
+        if isinstance(command, dict) and any(str(k).strip().lower() == "tsc" for k in command):
+            return True
+        if command is not None and not isinstance(command, (dict, str)):
+            return True
+        if isinstance(command, str) and isinstance(name, str) and name.rsplit("/", 1)[-1].strip().lower() == "tsc":
+            return True
+        directories = manifest.get("directories")
+        if isinstance(directories, dict) and "bin" in directories:
+            return True
+    return False
+
+
+def _plain_tsc_script(name: str, scripts: dict, directory: Path, stop: Path, seen: set[str]) -> bool:
+    """Whether script ``name`` runs only plain ``tsc`` (:func:`_plain_tsc_words`),
+    in each part of a ``&&`` chain, or an ``npm``/``pnpm``/``yarn``/``bun``
+    run of a script that does the same: no environment variable, no other
+    tool (a test or lint tool loads code from its config, ``--require`` or
+    plugins), no clean, no shell syntax."""
+    if name in seen:
+        return True
+    seen.add(name)
+    command = scripts.get(name)
+    if not isinstance(command, str) or re.search(r"[\n\r]", command):
+        return False
+    for segment in command.split("&&"):
+        words = segment.split()
+        if not words:
+            continue
+        if not all(_PLAIN_WORD.fullmatch(w) for w in words):
+            return False
+        if words[0] == "tsc":
+            if not _plain_tsc_words(words[1:], directory, stop):
+                return False
+            continue
+        target = _run_target(words)
+        if target is None or not _plain_tsc_script(target, scripts, directory, stop, seen):
+            return False
+    return True
+
+
+def _run_target(words: list[str]) -> str | None:
+    """The script ``npm run x`` (``pnpm x``, ``yarn x``, ``bun run x``) runs,
+    with no option but ``--silent``/``--if-present`` and nothing after the
+    name; None for any other command."""
+    if not words or words[0] not in ("npm", "pnpm", "yarn", "bun"):
+        return None
+    rest = words[1:]
+    ran = rest[:1] in (["run"], ["run-script"])
+    if ran:
+        rest = rest[1:]
+    while rest and rest[0] in ("-s", "--silent", "--if-present"):
+        rest = rest[1:]
+    if len(rest) != 1:
+        return None  # another option (`--filter x`), or arguments the script runs with
+    target = rest[0].strip("'\"")
+    if not ran and (target in _MANAGER_COMMANDS or (words[0] == "npm" and target not in ("test", "start", "stop", "restart"))):
+        return None
+    return target
+
+
+#: Test, lint and format tools: they write no file of the package a load reads.
+_INERT_TOOLS = frozenset({"jest", "vitest", "mocha", "ava", "tap", "eslint", "prettier", "biome"})
+#: Coverage tools, which run the command after their own options.
+_WRAPPING_TOOLS = frozenset({"c8", "nyc"})
+#: ``tsc`` options that change nothing it writes, or where.
+_TSC_QUIET = frozenset({"--pretty", "--incremental", "--skipLibCheck", "--watch", "-w", "--preserveWatchOutput", "--listFiles", "--extendedDiagnostics"})
+
+
+def _inert_script(name: str, scripts: dict, directory: Path, stop: Path, seen: set[str]) -> bool:
+    """Whether script ``name`` only runs, in each part of a ``&&``/``;``/``|``/
+    ``&``/newline chain (no redirection, no command substitution, no
+    ``NODE_OPTIONS`` or ``npm_config_*`` in any case, which load code into
+    any Node tool or set the shell scripts run in): a plain ``tsc`` run
+    (a config of the package folder, nothing that moves its output), ``tsc
+    --noEmit``, a test, lint or format tool (:data:`_INERT_TOOLS`, ``node
+    --test``, and ``c8``/``nyc`` around such a command), a clean (``rimraf``, ``rm -rf``
+    of a path), or ``npm``/``pnpm``/``yarn``/``bun run`` of scripts that are
+    each inert themselves (a pnpm ``/regex/`` included), with no option
+    but ``--silent``/``--if-present`` and no argument after the name (which
+    the named script would run with). Anything else (``node x``, ``npx``, a
+    bundler, a copy, ``--filter`` into another package) may write any file."""
+    if name in seen:
+        return True
+    seen.add(name)
+    command = scripts.get(name)
+    if not isinstance(command, str) or re.search(r"[<>`]|\$\(|node_options|npm_config_", command, re.IGNORECASE):
+        return False
+    for segment in re.split(r"&&|\|\||[;|&\n\r]", command):
+        if not _inert_command(segment.split(), scripts, directory, stop, seen):
+            return False
+    return True
+
+
+def _inert_command(words: list[str], scripts: dict, directory: Path, stop: Path, seen: set[str]) -> bool:
+    """:func:`_inert_script` for one command of a chain, as words."""
+    while words and (re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]) or words[0] == "cross-env"):
+        words = words[1:]
+    if not words:
+        return True
+    program = words[0]
+    if program in ("npm", "pnpm", "yarn", "bun"):
+        target = _run_target(words)
+        if target is None:
+            return False
+        if target.startswith("/") and target.endswith("/") and len(target) > 2 and program == "pnpm":
+            try:
+                pattern = re.compile(target[1:-1])
+            except re.error:
+                return False
+            named = [n for n in scripts if pattern.search(n)]
+        else:
+            named = [target]
+        return bool(named) and all(n in scripts and _inert_script(n, scripts, directory, stop, seen) for n in named)
+    if program in _INERT_TOOLS:
+        return True
+    if program in _WRAPPING_TOOLS:
+        rest = words[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        return not rest or _inert_command(rest, scripts, directory, stop, seen)
+    if program == "rimraf":
+        return True
+    if program == "node":
+        return "--test" in words[1:] and all(w.startswith("--test") or not w.startswith("-") for w in words[1:])
+    if program == "rm":
+        return all(w.startswith("-") and set(w[1:]) <= set("rf") for w in words[1:] if w.startswith("-"))
+    if program == "tsc":
+        return _plain_tsc_words(words[1:], directory, stop)
+    return False
+
+
+def _plain_tsc_words(arguments: list[str], directory: Path, stop: Path) -> bool:
+    """Whether ``tsc`` with ``arguments`` writes nothing (``--noEmit``) or
+    only what :func:`ts_workspace._emits` reads: each config it reads
+    (``-p``/``-b`` naming one in the package folder, or the folder's own
+    ``tsconfig.json``, which must exist: ``tsc`` would otherwise search the
+    folders above) must pass :func:`_plain_tsc_config`."""
+    from flag_cleanup import ts_workspace
+
+    if "--noEmit" in arguments and not any(a.lower() == "false" for a in arguments):
+        return True
+    configs: list[Path] = []
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        if argument in ("-p", "--project", "-b", "--build"):
+            values = []
+            while i + 1 < len(arguments) and not arguments[i + 1].startswith("-"):
+                values.append(arguments[i + 1])
+                i += 1
+            for value in values:
+                place = Path(os.path.normpath(directory / value))
+                if place != directory and not (place.parent == directory and ts_workspace._ANY_CONFIG.match(place.name)):
+                    return False  # a config elsewhere: its output is not one this reads
+                configs.append(place / "tsconfig.json" if place == directory else place)
+        elif argument not in _TSC_QUIET:
+            return False  # `--outDir`, `--rootDir`, a file: output this does not read
+        i += 1
+    return all(config.is_file() and _plain_tsc_config(config, stop) for config in configs or [directory / "tsconfig.json"])
+
+
+def _plain_tsc_config(config: Path, stop: Path) -> bool:
+    """Whether every config of ``config``'s ``extends`` chain sets only
+    ``compilerOptions`` on :data:`_TSC_OPTIONS`, spelled as listed, and no
+    ``references`` (which ``tsc -b`` builds, each into its own output, which
+    may be this package's folder)."""
+    from flag_cleanup import cross_file_ts as ts, ts_workspace
+
+    try:
+        for path, options in ts_workspace._chain(config, stop):
+            if not isinstance(options, dict) or not set(options) <= _TSC_OPTIONS:
+                return False
+            data = json.loads(ts._strip_jsonc(path.read_text(encoding="utf-8")))
+            if not isinstance(data, dict) or "references" in data:
+                return False
+    except (ts_workspace._Unknown, ts._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+#: The ``compilerOptions`` a ``tsc`` run judged plain may set, from the
+#: TypeScript reference (https://www.typescriptlang.org/tsconfig): options
+#: that check types, resolve modules, choose the language, target and JSX,
+#: or shape what is emitted inside the files :func:`ts_workspace._emits`
+#: places (``outDir``, ``rootDir``, ``declarationDir``, judged there). Left
+#: out on purpose, with every option not listed: ``outFile``/``out`` (one
+#: file, anywhere), ``plugins`` (a patched ``tsc`` runs them), ``composite``
+#: and ``tsBuildInfoFile`` (project builds and a file at any path),
+#: ``generateCpuProfile``/``generateTrace`` (files at any path).
+_TSC_OPTIONS = frozenset({
+    # type checking
+    "allowUnreachableCode", "allowUnusedLabels", "alwaysStrict", "exactOptionalPropertyTypes",
+    "noFallthroughCasesInSwitch", "noImplicitAny", "noImplicitOverride", "noImplicitReturns", "noImplicitThis",
+    "noPropertyAccessFromIndexSignature", "noUncheckedIndexedAccess", "noUnusedLocals", "noUnusedParameters",
+    "strict", "strictBindCallApply", "strictBuiltinIteratorReturn", "strictFunctionTypes", "strictNullChecks",
+    "strictPropertyInitialization", "useUnknownInCatchVariables",
+    # modules
+    "allowArbitraryExtensions", "allowImportingTsExtensions", "allowUmdGlobalAccess", "baseUrl", "customConditions",
+    "module", "moduleResolution", "moduleSuffixes", "noResolve", "noUncheckedSideEffectImports", "paths",
+    "resolveJsonModule", "resolvePackageJsonExports", "resolvePackageJsonImports", "rewriteRelativeImportExtensions",
+    "rootDir", "rootDirs", "typeRoots", "types", "libReplacement",
+    # emit, inside the folders `_emits` places
+    "declaration", "declarationDir", "declarationMap", "downlevelIteration", "emitBOM", "emitDeclarationOnly",
+    "importHelpers", "inlineSourceMap", "inlineSources", "mapRoot", "newLine", "noEmit", "noEmitHelpers",
+    "noEmitOnError", "outDir", "preserveConstEnums", "removeComments", "sourceMap", "sourceRoot", "stripInternal",
+    # JavaScript support
+    "allowJs", "checkJs", "maxNodeModuleJsDepth",
+    # interop constraints
+    "allowSyntheticDefaultImports", "erasableSyntaxOnly", "esModuleInterop", "forceConsistentCasingInFileNames",
+    "isolatedDeclarations", "isolatedModules", "preserveSymlinks", "verbatimModuleSyntax",
+    # language and environment
+    "emitDecoratorMetadata", "experimentalDecorators", "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource",
+    "lib", "moduleDetection", "noLib", "reactNamespace", "target", "useDefineForClassFields",
+    # diagnostics, output formatting, completeness
+    "diagnostics", "explainFiles", "extendedDiagnostics", "listEmittedFiles", "listFiles", "traceResolution",
+    "noErrorTruncation", "preserveWatchOutput", "pretty", "skipDefaultLibCheck", "skipLibCheck", "noCheck",
+    # projects, without a build of other projects or a file at a chosen path
+    "incremental", "disableReferencedProjectLoad", "disableSolutionSearching", "disableSourceOfProjectReferenceRedirect",
+    "disableSizeLimit",
+    # backwards compatibility
+    "charset", "ignoreDeprecations", "importsNotUsedAsValues", "keyofStringsOnly", "noImplicitUseStrict",
+    "noStrictGenericChecks", "preserveValueImports", "suppressExcessPropertyErrors", "suppressImplicitAnyIndexErrors",
+})
+
+
+def _absent_when_built(directory: Path, manifest: dict, target: str, stop: Path) -> bool:
+    """Whether ``target`` of a package the ``built-workspace-packages`` input
+    names is absent at run time: nothing the checkout holds completes it,
+    no bundler may build the package, no script of its own may write a file
+    (:func:`_own_build_writes`), no config of it emits beside its sources,
+    and it lies outside every folder its ``tsc`` configs write (the input
+    says ``tsc`` alone builds it). Never for
+    a package not named there: any build may write it."""
+    from flag_cleanup import ts_workspace
+
+    if manifest.get("name") not in ts_workspace._built.get():
+        return False
+    path = Path(os.path.normpath(directory / target))
+    if not path.is_relative_to(directory) or path == directory or path.exists():
+        return False
+    if _node_resolved(path, 0) is not None:
+        return False
+    try:
+        if _own_build_writes(directory, manifest, stop) or ts_workspace._emits_beside(directory, stop):
+            return False
+        emits = ts_workspace._emits(directory, stop)
+    except (ts_workspace._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return False
+    resolved = path.resolve()
+    return not any(
+        resolved.is_relative_to(e.out) or resolved.is_relative_to(e.declarations)
+        or e.out.is_relative_to(resolved) or e.declarations.is_relative_to(resolved)
+        for e in emits
+    )
+
+
+def _names_no_entry(directory: Path, manifest: dict, value: object, stop: Path) -> bool:
+    """Whether a manifest field no resolver this knows reads
+    (``"ghostPackage": {"goldenPath": "compliant", "reason": "…"}``) can
+    name no file a tool might load as an entry. The package must be built
+    by ``tsc`` alone (:func:`ts_workspace._bundled`; a bundler may write any
+    file into it), so the files it holds at run time are the checkout's and
+    what ``tsc`` writes under its ``outDir``/``declarationDir``. Every
+    string in the field (keys included, through objects and lists), read as
+    a path in the package's folder, must then name none of them: not a file
+    or folder there (with Node's suffixes and ``index`` too), nothing at or
+    under an output folder, nothing under ``node_modules``, and nothing
+    outside the package."""
+    from flag_cleanup import ts_workspace
+
+    words: list[str] = []
+
+    def collect(item: object, depth: int) -> bool:
+        if depth > 8:
+            return False
+        if isinstance(item, str):
+            words.append(item)
+            return True
+        if isinstance(item, list):
+            return all(collect(i, depth + 1) for i in item)
+        if isinstance(item, dict):
+            return all(collect(k, depth + 1) and collect(v, depth + 1) for k, v in item.items())
+        return item is None or isinstance(item, (bool, int, float))
+
+    if not collect(value, 0):
+        return False
+    if not words:
+        return True
+    try:
+        if ts_workspace._bundled(directory, manifest, stop):
+            return False
+        outs = [e.out for e in ts_workspace._emits(directory, stop)] + [e.declarations for e in ts_workspace._emits(directory, stop)]
+    except (ts_workspace._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return False
+    home = directory.resolve()
+    for word in words:
+        if not word.strip() or "\\" in word or "\0" in word:
+            return False
+        path = Path(os.path.normpath(home / word))
+        if not path.is_relative_to(home) or path == home or "node_modules" in path.relative_to(home).parts:
+            return False
+        if path.exists() or _node_resolved(path, 0) is not None:
+            return False
+        if any(path == out.resolve() or path.is_relative_to(out.resolve()) or out.resolve().is_relative_to(path) for out in outs):
+            return False
+    return True
+
+
+#: :func:`_exports_entry`'s answer for a subpath an ``exports`` pattern may map.
+_PATTERN_EXPORT = object()
+
+
+def _exports_entry(exports: object, key: str) -> object:
+    """The ``exports`` value for subpath ``key`` (``.`` or ``./sub``): the
+    whole field when it is a string, a list or a conditions object and
+    ``key`` is ``.``; the exact entry of a subpath map; None when nothing
+    maps it; :data:`_PATTERN_EXPORT` when a pattern (``./*``) or a folder
+    (``./dir/``) entry may."""
+    if isinstance(exports, (str, list)) or exports is None:
+        return exports if key == "." else None
+    if not isinstance(exports, dict):
+        return _PATTERN_EXPORT
+    if not any(isinstance(k, str) and k.startswith(".") for k in exports):
+        return exports if key == "." else None  # conditions only
+    if key in exports:
+        return exports[key]
+    if any(isinstance(k, str) and ("*" in k or k.endswith("/")) for k in exports):
+        return _PATTERN_EXPORT
+    return None
+
+
+def _export_leaves(value: object, depth: int = 0) -> list[str] | None:
+    """Every target string of an ``exports`` value, through conditions and
+    fallback lists, but the ``types`` and ``typings`` conditions (they load
+    no code). ``null`` loads nothing. None for anything else."""
+    if depth > 8:
+        return None
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    leaves: list[str] = []
+    items = value if isinstance(value, list) else list(value.values()) if isinstance(value, dict) else None
+    if items is None:
+        return None
+    if isinstance(value, dict):
+        items = [v for k, v in value.items() if k not in ("types", "typings")]
+    for item in items:
+        found = _export_leaves(item, depth + 1)
+        if found is None:
+            return None
+        leaves += found
+    return leaves
+
+
+def _package_target_source(directory: Path, target: str, stop: Path) -> Path | None:
+    """The source file of the checkout a package's ``target`` names, or None.
+
+    A target Node completes with a suffix or an ``index`` (``main:
+    "lib/x"``) is read as the file it completes to, but for a package the
+    ``built-workspace-packages`` input does not name, a missing target
+    written with a JavaScript suffix refuses (``./lib.js`` is whatever a
+    build writes there, not ``lib.ts``); a folder as its own
+    ``package.json`` ``main`` (which must exist: Node would otherwise load
+    whatever a build writes there) or its ``index``. A file the checkout
+    holds is read as itself (a declaration file as the ``.js`` beside it; a
+    file under a ``tsc`` output folder refused, the build replaces it; a
+    JavaScript file beside the TypeScript source a config with no
+    ``outDir`` compiles into it, as that source), and only when it is a
+    TypeScript source (``.ts``, ``.tsx``, ``.mts``, ``.cts``) or the package
+    is named in the ``built-workspace-packages`` input with no script of its
+    own that may write a file (:func:`_own_build_writes`): that nothing builds
+    a JavaScript file cannot be read off a checkout (a root ``tsc -b``, a
+    Makefile, a CI step or a build script anywhere may write it), so for a
+    plain JavaScript package the declaration is the customer's word that it
+    runs as committed. A build output the
+    checkout does not hold is read as the source the package's own
+    ``tsconfig*.json`` compiles it from (:func:`ts_workspace._source_of`)
+    only for a package the ``built-workspace-packages`` input names, which
+    also takes any file the package holds on the customer's word. None for
+    anything else, or a target that leaves the package."""
+    from flag_cleanup import ts_workspace
+
+    path = Path(os.path.normpath(directory / target))
+    if not path.is_relative_to(directory) or path == directory:
+        return None
+    manifest = _manifest(directory / "package.json")
+    if not isinstance(manifest, dict):
+        return None
+    declared = manifest.get("name") in ts_workspace._built.get()
+    try:
+        emits = ts_workspace._emits(directory, stop)
+        if path.is_dir():
+            nested = path / "package.json"
+            main = None
+            if nested.is_file():
+                data = _manifest(nested)
+                if not isinstance(data, dict):
+                    return None
+                main = data.get("main")
+                if main is not None and not isinstance(main, str):
+                    return None
+            if main:
+                completed = _node_resolved(Path(os.path.normpath(path / main)), 2)
+            else:
+                completed = next((c for c in (Path(f"{path / 'index'}{x}") for x in (*_NODE_FILE_SUFFIXES, *_RESOLVE_SUFFIXES)) if c.is_file()), None)
+            if completed is None or not completed.is_relative_to(directory):
+                return None
+            path = completed
+        elif not path.exists():
+            if not declared and path.suffix in _JAVASCRIPT_SUFFIXES:
+                return None  # `./lib.js` missing: whatever a build writes there, not `lib.ts`
+            completed = _node_resolved(path, 0)
+            if completed is not None:
+                path = completed
+        beside = ts_workspace._emits_beside(directory, stop)
+        if path.exists():
+            source = Path(ts_workspace._source_of(directory, "./" + path.relative_to(directory).as_posix(), emits, True, beside))
+            if ts_workspace._typescript_source(str(source)):
+                return source
+            if declared and not _own_build_writes(directory, manifest, stop):
+                return source  # the customer's word: run as committed
+            return None  # a committed JavaScript file: any build may write it
+        if not declared:
+            return None  # a build output nothing here proves the source of
+        if any(os.path.lexists(directory / name) for name in _PACKAGE_MANAGER_CONFIGS):
+            return None  # it may set the shell or Node options the build runs with
+        if _workspace_tsc_bin(stop):
+            return None  # the `tsc` the build runs may be a package of the checkout
+        bundled = ts_workspace._bundled(directory, manifest, stop)
+        return Path(ts_workspace._source_of(directory, "./" + path.relative_to(directory).as_posix(), emits, bundled, beside))
+    except (ts_workspace._Unknown, OSError, UnicodeDecodeError, ValueError, RuntimeError):
+        return None
+
+
+def _linked_elsewhere(manifest: dict) -> bool:
+    """Whether a package manager may link the package from another folder
+    than its own: pnpm's ``publishConfig.directory`` (with ``linkDirectory``
+    not set to ``false``) links the folder it names, often the build
+    output, in its place."""
+    publish = manifest.get("publishConfig")
+    if publish is None:
+        return False
+    if not isinstance(publish, dict):
+        return True
+    return "directory" in publish and publish.get("linkDirectory") is not False
+
+
 def _own_names(repo: "_Repo", folder: Path) -> frozenset[str]:
     """The ``name`` of every ``package.json`` from ``folder`` up to the
     checkout's top. Kept per run."""
@@ -11269,12 +13028,17 @@ def _relative_load_ok(repo: "_Repo", here: str, spec: Node, closed: frozenset[st
     time (``fs.writeFileSync('./gen.js', …); require('./gen.js')``)
     resolves to nothing and refuses."""
     target = _relative_target(repo, here, _decoded_string(spec) or "")
-    if target is None:
-        return False
+    return target is not None and _checkout_file_ok(repo, target, closed)
+
+
+def _checkout_file_ok(repo: "_Repo", target: Path, closed: frozenset[str]) -> bool:
+    """Whether a file of the checkout a load reaches cannot run unread code:
+    JSON, a scanned source, or a source the scan left out that passes
+    :func:`_repo_wide_violations` itself."""
     if target.suffix == ".json":
         return True
     if target.suffix not in _RESOLVE_SUFFIXES:
-        return False  # a native addon, a stylesheet: nothing this reads
+        return False  # a native addon, a stylesheet, a text file: nothing this reads
     key = str(target.resolve())
     if key in _scanned_paths(repo):
         return True
@@ -12581,6 +14345,59 @@ def _plain_import_argument(call: Node) -> bool:
     return not spec.startswith(("/", "#")) and ":" not in spec.removeprefix("node:") and _package_name(spec) is not None
 
 
+def _require_made_here(name: Node) -> bool:
+    """Whether ``name`` is the binding of ``const require =
+    createRequire(import.meta.url)``: Node's own ``createRequire`` (imported
+    unaliased from ``module``/``node:module`` or destructured from a load of
+    it, the only binding of that name in the file), handed exactly
+    ``import.meta.url`` where nothing writes ``import.meta`` or hands it on,
+    held by a ``const`` that is not exported and the file's only binding of
+    ``require``. That ``require`` resolves every specifier as this file's own
+    would, so each of its uses is judged as one of ``require``'s, and the
+    load of ``module`` is judged as always (:func:`_create_require_only`).
+    A renamed or namespaced ``createRequire``, any other base (``__filename``
+    in an ES module is the global object's), a ``let`` or an export is not
+    this binding."""
+    from flag_cleanup import ts_driven_clients as dc
+
+    declarator = name.parent
+    if (
+        declarator is None or declarator.type != "variable_declarator"
+        or declarator.child_by_field_name("name") != name
+    ):
+        return False
+    declaration = declarator.parent
+    if (
+        declaration is None or declaration.type != "lexical_declaration"
+        or not any(c.type == "const" for c in declaration.children)
+        or (declaration.parent is not None and declaration.parent.type == "export_statement")
+    ):
+        return False
+    call = dc._stripped(declarator.child_by_field_name("value"))
+    if call is None or call.type != "call_expression":
+        return False
+    root = name
+    while root.parent is not None:
+        root = root.parent
+    callee = call.child_by_field_name("function")
+    if callee is None or callee.type != "identifier" or not dc._create_require_callee(callee, root):
+        return False
+    if sum(1 for b in ts_syntax.all_binding_nodes(root) if _text(b) == "require") != 1:
+        return False
+    arguments = mock_stubs.ts_arguments(call)
+    if len(arguments) != 1:
+        return False
+    base = dc._stripped(arguments[0])
+    if base is None or base.type != "member_expression":
+        return False
+    prop = base.child_by_field_name("property")
+    return (
+        dc._import_meta(dc._stripped(base.child_by_field_name("object")))
+        and prop is not None and _text(prop) == "url"
+        and dc._meta_untouched(root)
+    )
+
+
 def _loader_use_inert(name: Node) -> bool:
     """Whether a ``require`` or ``module`` mention is one of the uses that
     hand no module and run no text: ``require(…)`` called directly,
@@ -12682,8 +14499,97 @@ def _judged_define(name: Node, spelled: str, closed: frozenset[str]) -> bool:
         if len(items) < 3:
             return False
         key = _define_key(items[1])
-        return (key is not None and key not in closed) or _value_descriptor(items[2])
-    return len(items) >= 2 and _value_descriptors(items[1], closed)
+        if key is not None:
+            return key not in closed or _value_descriptor(items[2])
+        return _value_descriptor(items[2]) or _fresh_define_target(items[0])
+    if len(items) < 2:
+        return False
+    return _value_descriptors(items[1], closed) or (
+        _fresh_define_target(items[0]) and _computed_descriptors(items[1], closed)
+    )
+
+
+def _fresh_define_target(node: Node) -> bool:
+    """Whether a define's target cannot be ``Object.prototype`` or an object
+    the read's class reaches when it is built: an object or array literal
+    written as the argument, or ``C.prototype`` by a fixed name where ``C``
+    is the file's only binding of that name, a class declaration's (not an
+    ambient ``declare class``, which emits nothing), never written, in a
+    file with no ``with``. A class's ``prototype`` is its own
+    new object and cannot be replaced. The read's class extends nothing, so
+    its instances inherit from its own prototype and ``Object.prototype``
+    alone, and any file that can reach that class is held to the stricter
+    list, where a define never passes. Only a define by a computed key (or
+    by keys spread in) relies on this: a literal key the read relies on
+    still refuses on any target."""
+    from flag_cleanup.ts_table_importers import _written
+
+    node = _unwrapped(node)
+    if node.type in ("object", "array"):
+        return True
+    if node.type != "member_expression" or _member_key(node) != "prototype":
+        return False
+    prop = node.child_by_field_name("property")
+    owner = _unwrapped(node.child_by_field_name("object"))
+    if prop is None or prop.type != "property_identifier" or owner.type != "identifier":
+        return False
+    name = _text(owner)
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    bound = [b for b in ts_syntax.all_binding_nodes(root) if _text(b) == name]
+    if len(bound) != 1:
+        return False
+    declaration = bound[0].parent
+    if declaration is None or declaration.type != "class_declaration" or declaration.child_by_field_name("name") != bound[0]:
+        return False
+    ancestor = declaration.parent
+    while ancestor is not None:
+        if ancestor.type == "ambient_declaration":
+            return False  # `declare class C {}` emits nothing: `C` is whatever global holds the name
+        ancestor = ancestor.parent
+    for other in ts_syntax._walk(root):
+        if other.type == "with_statement":
+            return False
+        if other.type in ("identifier", "shorthand_property_identifier_pattern") and _text(other) == name and _written(other):
+            return False
+    return True
+
+
+def _computed_descriptors(node: Node, closed: frozenset[str]) -> bool:
+    """A ``defineProperties`` map for a :func:`_fresh_define_target`: an
+    object literal whose entries are spread in or keyed by a computed name
+    (any descriptor), or keyed by a plain name outside ``closed`` (a
+    :func:`_value_descriptor` for one inside it), never ``__proto__``."""
+    node = _unwrapped(node)
+    if node.type != "object":
+        return False
+    for entry in node.named_children:
+        if entry.type in ("comment", "spread_element"):
+            continue
+        if entry.type == "shorthand_property_identifier":
+            if _decoded_name(entry) in closed or _decoded_name(entry) == "__proto__":
+                return False
+            continue
+        if entry.type not in ("pair", "method_definition"):
+            return False
+        key = entry.child_by_field_name("key" if entry.type == "pair" else "name")
+        if key is None:
+            return False
+        if key.type == "computed_property_name":
+            continue
+        if key.type in ("string", "template_string"):
+            name = _decoded_string(key)
+        elif key.type == "property_identifier":
+            name = _decoded_name(key)
+        else:
+            return False
+        if name is None or name == "__proto__":
+            return False
+        value = entry.child_by_field_name("value") if entry.type == "pair" else None
+        if name in closed and (value is None or not _value_descriptor(value)):
+            return False
+    return True
 
 
 def _judged_set_prototype(name: Node) -> bool:

@@ -340,6 +340,10 @@ _KEY_POSITION_TEMPLATE_MARKER = re.compile(
     r"^#\s*accessor-template:\s*key-(?P<kind>position|property)\b", re.MULTILINE
 )
 _KEY_POSITION = "__KEY_POSITION__"
+#: A ``[[rules]]`` block carrying this is the template for redux-saga's
+#: ``yield call(ACCESSOR, KEY)``, cloned for every accessor read with the key
+#: first (see :mod:`flag_cleanup.ts_saga_calls`). Written inside the block.
+_SAGA_CALL_TEMPLATE_MARKER = re.compile(r"^#\s*accessor-template:\s*saga-call\b", re.MULTILINE)
 #: ``key-property`` is the same for an accessor named with the property of its
 #: object-literal argument that holds the key (``getFlag{key}``): its
 #: ``__KEY_PROPERTY__`` becomes that property's name.
@@ -367,7 +371,10 @@ def _seed_blocks(blocks: list[str], *, kind: str | None = None) -> list[_Block]:
         if _NO_ACCESSOR_TEMPLATE_MARKER.search(block) is not None:
             continue
         marker = _KEY_POSITION_TEMPLATE_MARKER.search(block)
-        if (marker["kind"] if marker is not None else None) != kind:
+        found = marker["kind"] if marker is not None else None
+        if found is None and _SAGA_CALL_TEMPLATE_MARKER.search(block) is not None:
+            found = "saga-call"
+        if found != kind:
             continue
         name = re.search(r'^name = "(.*)"$', block, flags=re.MULTILINE)
         if name is None:
@@ -479,6 +486,9 @@ def with_accessors(
     positions = dict(key_positions or {})
     positional_blocks = blocks if positional_text is None else _split_blocks(positional_text)
     positional = _seed_blocks(positional_blocks, kind="position") if positions else []
+    # Only from a separate positional source: a language whose plain templates
+    # are its own seed rules has no saga form.
+    saga = _seed_blocks(positional_blocks, kind="saga-call") if positional_text is not None else []
     by_property = _seed_blocks(positional_blocks, kind="property") if positions else []
     awaited_templates = [t for t in templates if _AWAITED_QUERY.search(t.text)]
     if async_accessors and not awaited_templates:
@@ -510,7 +520,9 @@ def with_accessors(
                 for template in positional
             ]
         else:
-            chosen = templates_for
+            # Not for an accessor whose reads are decided per site: its
+            # key-constant accounting does not count the saga read either.
+            chosen = [*templates_for, *(saga if accessor not in async_accessors else [])]
         names = generated_rule_names(accessor, len(chosen))
         for new_name, template in zip(names, chosen, strict=True):
             clone = re.sub(
@@ -938,6 +950,10 @@ def cross_file_key_rules(
         kind: [b for b in _split_blocks(_strip_comments_keep_markers(positional_text))[1:] if f"# xconst: {kind}" in b]
         for kind in ("qualified", "bare", "property-qualified", "property-bare")
     } if positional_text is not None and positioned else {}
+    saga_blocks = {
+        kind: [b for b in _split_blocks(_strip_comments_keep_markers(positional_text))[1:] if f"# xconst: saga-{kind}\n" in b]
+        for kind in ("qualified", "bare")
+    } if positional_text is not None else {}
     map_blocks = {
         kind: [b for b in _split_blocks(_strip_comments_keep_markers(positional_text))[1:] if f"# xconst: flag-map-{kind}\n" in b]
         for kind in ("qualified", "bare")
@@ -1003,6 +1019,18 @@ def cross_file_key_rules(
                         r'^name = "(.*)"$',
                         lambda m: f'name = "{m.group(1)}__{index}__accessor_{name}"',
                         _for_accessor(block, name),
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+                    clones.append(_RULE_HEADER + "\n" + clone.removeprefix(_RULE_HEADER).strip() + "\n")
+            for accessor_name in accessors:
+                for template in saga_blocks.get("qualified" if owner is not None else "bare", []):
+                    block = template.replace("__XCONST_OWNER__", _query_text(owner_text))
+                    block = block.replace("__XCONST_MEMBER__", _query_text(member))
+                    clone = re.sub(
+                        r'^name = "(.*)"$',
+                        lambda m: f'name = "{m.group(1)}__{index}__accessor_{accessor_name}"',
+                        _for_accessor(block, accessor_name),
                         count=1,
                         flags=re.MULTILINE,
                     )

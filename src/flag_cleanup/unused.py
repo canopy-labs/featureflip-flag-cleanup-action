@@ -990,6 +990,10 @@ def _read_without_a_spelling(
         return True
     if not dynamic:
         return False
+    if candidate.initializer is None:
+        # `let x;` or a destructured name: nothing says what it holds, and it
+        # may hold a function by the time code built from a string calls it.
+        return True
     return any(node.type in _TS_FUNCTION_VALUES for node in _initializer_nodes(source, candidate, language))
 
 

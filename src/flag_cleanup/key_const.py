@@ -58,7 +58,7 @@ from typing import Callable
 
 from tree_sitter import Node
 
-from flag_cleanup import dead_branches, kotlin_sentinel, rule_synthesis, ts_flag_maps, ts_prototype, ts_syntax
+from flag_cleanup import dead_branches, kotlin_sentinel, rule_synthesis, ts_defaults_tables, ts_flag_maps, ts_prototype, ts_saga_calls, ts_syntax
 from flag_cleanup.tree_walk import preorder
 
 __all__ = ["KeyConst", "path_is_safe", "removable_reads", "supported_languages", "key_consts", "withheld_reason"]
@@ -2556,6 +2556,12 @@ def _ts_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bool:
     a reference the engine deliberately left standing.
     """
     if ts_flag_maps.is_flag_map_read(identifier):
+        return True
+    if ts_defaults_tables.is_proven_entry_key(identifier):
+        # `[K]: false` in a proven defaults table: the entry goes with the flag.
+        return True
+    if ts_saga_calls.is_saga_read(identifier, accessors):
+        # `yield call(accessor, K)`, redux-saga's: the effect folds.
         return True
     slot = ts_syntax.read_slot(identifier)
     if slot is None:

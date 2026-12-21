@@ -176,6 +176,42 @@ def declaring(patterns: Iterable[str]) -> Iterator[None]:
         _DECLARED.reset(token)
 
 
+_INDEPENDENT: ContextVar[tuple[str, ...]] = ContextVar("independent_test_files", default=())
+
+
+@contextlib.contextmanager
+def declaring_independent(patterns: Iterable[str]) -> Iterator[None]:
+    """The run's ``independent-test-files`` input: globs (the grammar of ``isolated-test-files``)
+    of the test files whose tests the customer declares each pass whatever other tests of the file
+    ran before them, and leave no stored snapshot behind when removed."""
+    token = _INDEPENDENT.set(tuple(patterns))
+    try:
+        yield
+    finally:
+        _INDEPENDENT.reset(token)
+
+
+def independent(path: str, repo_dir: str) -> bool:
+    """Whether the customer named the test file ``path`` in ``independent-test-files``: a glob,
+    relative to the checkout root of ``repo_dir``, matches it. A path outside the checkout never
+    matches, and neither does a file with stored snapshots at the runner's default place
+    (``__snapshots__/<file>.snap`` beside it): removing one of its tests could leave a snapshot
+    obsolete, which fails a CI run (a snapshot stored elsewhere is the declaration's promise)."""
+    patterns = [p for p in _INDEPENDENT.get() if pattern_problem(p) is None]
+    if not patterns:
+        return False
+    here = os.path.realpath(path)
+    if os.path.lexists(os.path.join(os.path.dirname(here), "__snapshots__", os.path.basename(here) + ".snap")):
+        return False
+    from flag_cleanup import source_index
+
+    base = os.path.realpath(source_index.checkout_root(repo_dir))
+    relative = os.path.relpath(os.path.realpath(path), base).replace(os.sep, "/")
+    if relative == ".." or relative.startswith("../"):
+        return False
+    return any(_glob_regex(pattern).fullmatch(relative) for pattern in patterns)
+
+
 class Isolation:
     """The verdict of :func:`read` for one checkout."""
 

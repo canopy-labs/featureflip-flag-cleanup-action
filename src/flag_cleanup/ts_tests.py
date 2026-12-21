@@ -1915,6 +1915,11 @@ def _key_text(key: Node, data: bytes) -> str | None:
         fragments = key.named_children
         if len(fragments) == 1 and fragments[0].type == "string_fragment":
             return _text(fragments[0], data)
+    if key.type == "computed_property_name":
+        # `[KEY]` of a pin `ts_test_pins` proved in this very file.
+        from flag_cleanup import ts_test_pins
+
+        return ts_test_pins.pin_key(key, data)
     return None
 
 
@@ -1924,6 +1929,8 @@ def _pins(pair: Node, data: bytes, flag_key: str, untreated: str) -> bool:
         return False
     key = pair.child_by_field_name("key")
     value = pair.child_by_field_name("value")
+    if key is not None and value is not None and key.type == "computed_property_name" and value.type == untreated:
+        return _key_text(key, data) == flag_key
     if key is None or value is None or key.type != "string" or value.type != untreated:
         return False
     fragments = key.named_children

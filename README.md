@@ -824,10 +824,12 @@ entries dropped.
 | `trusted-loggers` | `FEATUREFLIP_TRUSTED_LOGGERS` | *(none)* | Go only, for now: comma-separated logging entry points you declare harmless, each the import path of a package and its logging function joined by a dot (`github.com/acme/app/pkg/logger.L`). When a wrapper is judged, a call rooted at one, through an import of exactly that path (`logger.L().Warn(ctx, "…", zap.String("flag", key))`), counts as a logging call; what it is handed is still judged. On your word, not a proof: a wrong declaration produces wrong removals. See [Wrapping the SDK](#wrapping-the-sdk). |
 | `trusted-sources` | `FEATUREFLIP_TRUSTED_SOURCES` | *(none)* | TypeScript and JavaScript, with `flag-maps`: comma-separated getters you declare read text from outside your code, each a receiver and a method joined by a dot (`store.get`). A flag-map write keyed by the result of one (an override a person sets by hand) is inert once the flag is gone, like one keyed by `localStorage.getItem`; the receiver's first name must be bound by an import in the file. On your word, not a proof: a wrong declaration produces wrong removals. See [`flag-maps`](#flag-maps-trusted-sources). |
 | `key-aliases` | `FEATUREFLIP_KEY_ALIASES` | *(none)* | `featureflip-key=code-key` entries, one per line or comma-separated, for code that spells a flag's key differently from Featureflip (`experimental-agents=experimental.agents`). The removal searches the code for the right-hand spelling; everything else about the flag keeps its Featureflip key. See "Keys spelled differently in your code" below. |
-| `flag-maps` | `FEATUREFLIP_FLAG_MAPS` | *(none)* | TypeScript and JavaScript: comma-separated names of objects whose keys are flag keys (`featureToggles, unleashToggles`), so that `state.featureToggles[KEY]` (or `state.featureToggles.KEY`, for a key that is a plain identifier) is a read of the flag where it is a boolean condition (`if`, `while`, ternary, `!`, `&&`, `||`). Every object with a listed name is treated as the flag map, so use a distinctive name; a write to it refuses the flag. The maps you name must hold flag values only: a function stored in one that looks keys up by a computed name is not followed, so name such a map only if it holds no such function. |
+| `flag-maps` | `FEATUREFLIP_FLAG_MAPS` | *(none)* | TypeScript and JavaScript: comma-separated names of objects whose keys are flag keys (`featureToggles, unleashToggles`), so that `state.featureToggles[KEY]` (or `state.featureToggles.KEY`, for a key that is a plain identifier) is a read of the flag where it is a boolean condition (`if`, `while`, ternary, `!`, `&&`, `||`) or a value (an `&&`/`||` operand, a property's value, a `return` value, an arrow function's body), and lodash's `get(state.featureToggles, KEY, false)` is one wherever it stands. Every object with a listed name is treated as the flag map, so use a distinctive name; a write to it refuses the flag. The maps you name must hold flag values only, and a read of one before it is loaded is taken as the flag's decided value: a function stored in one that looks keys up by a computed name is not followed, so name such a map only if it holds no such function. |
 | `workspace-packages` | `FEATUREFLIP_WORKSPACE_PACKAGES` | `off` | TypeScript and JavaScript monorepos: `follow` follows an import of another package of your repository by name (`import { FLAG } from "@acme/flags"`) to that package's source; `off` leaves it `import-unresolved`. Set `follow` only if no bundler, test runner, Babel plugin or loader in your build maps a workspace package to a different implementation than its source. See "Workspace packages" below. Any other value fails the run (exit 2). |
+| `independent-test-files` | `FEATUREFLIP_INDEPENDENT_TEST_FILES` | *(none)* | TypeScript and JavaScript: comma- or newline-separated path globs, relative to the repository root, of the test files whose tests you declare each pass whatever other tests of the same file ran before them, and leave no stored snapshot behind when removed (`packages/**/*.unit.test.ts`). A `describe.each` table row testing only a removed flag's wrapper is then cut from a named file even when the Action cannot prove the row's test leaves the others alone. The declaration covers tests, not hooks: a snapshot, a snapshot file beside the test file, a hook outside the closed form or one that can count the file's tests, or a matcher the Action trusts (`toBe`, `toEqual`, …) that a setup file may redefine still keeps the row. On your word, not a proof: if a kept test depends on a cut one, your test run fails it. Glob syntax as for `isolated-test-files`. See [Wrapping the SDK](#wrapping-the-sdk). |
 | `isolated-test-mocks` | `FEATUREFLIP_ISOLATED_TEST_MOCKS` | `false` | TypeScript and JavaScript: `true` declares that each test file runs in a module registry of its own (the Jest and Vitest default) and that no setup file loads your application code under a test's mocks. A test that replaces the module declaring a flag's key constant is then listed in the pull request only when its own imports, or a setup file's, may reach a read of that constant (such a test never stops the removal). On your word, not a proof: a wrong declaration leaves a test off that list. See [Declared in another file](#declared-in-another-file). |
 | `isolated-test-files` | `FEATUREFLIP_ISOLATED_TEST_FILES` | *(none)* | TypeScript and JavaScript: comma- or newline-separated path globs, relative to the repository root, of the test files you declare run in a module registry of their own (`packages/**/*.unit.test.ts`), whatever your runner configuration and scripts say. This and `isolated-test-mocks` are the only ways an accessor's own test is deleted: the Action infers no runner's isolation. Another test file's mocks, spies and writes are set aside for the files the globs name and for no other file. On your word, not a proof: a wrong declaration produces wrong removals. See [Declared in another file](#declared-in-another-file). |
+| `built-workspace-packages` | `FEATUREFLIP_BUILT_WORKSPACE_PACKAGES` | *(none)* | TypeScript and JavaScript, with `workspace-packages: follow`: comma- or newline-separated names of workspace packages of your repository (`@acme/utils`) that you declare `tsc` builds from their own source, with the package's own `tsconfig`, before your tests run (a root `tsc -b`, say), or, for a package with no `tsconfig` that emits, that runs its committed JavaScript files as they are. An import of a named package is followed from its build output back to its source as for a package whose own build script runs `tsc`, or to the committed file of a plain JavaScript package; a bundler config, or a non-`tsc` `build*`, `compile*`, `prepare`, `prepublish*`, `prepack` or install script the repository shows, still refuses, and so does, for a plain JavaScript package, a script of its own that runs unasked or builds and is not exactly a plain `tsc` run, or any other script that is not also a test, lint or format tool or a clean (see "Workspace packages" below). The check of an un-awaited read typed by a constructor's JSDoc reads another package's build output as its source only for a package named here too (see [Wrapping the SDK](#wrapping-the-sdk)). On your word, not a proof. A value that is not a package name, or the input without `workspace-packages: follow`, fails the run (exit 2). See "Workspace packages" below. |
 | `ignore` | `FEATUREFLIP_IGNORE` | *(none)* | Comma-separated flag keys to always skip. |
 | `flags` | `FEATUREFLIP_FLAGS` | *(none)* | Comma-separated flag keys this run may propose, as an ALLOWlist — leave unset to consider every candidate. Does not re-propose a flag that already has a pull request — to re-run against one whose pull request is already open or closed, comment `@featureflip-cleanup rerun` on it instead, see [Re-run a removal from a comment](#re-run-a-removal-from-a-comment). `ignore` wins when a key is in both. |
 | `base-branch` | `FEATUREFLIP_BASE_BRANCH` | the repository's default branch | Base branch each removal PR targets. Unset means "look it up" — see below. In the archive modes, the only branch a removal's merge counts on: give them the same value as the cleanup workflow. |
@@ -2201,7 +2203,13 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
        result is called directly or `.resolve`d (never `.cache`, `.main`,
        `.extensions` or `.resolve.paths`, nor handed on);
      - mentions `require` but called with one plain string, `require.main
-       === module`, the registry uses below, or as the value of a plain key
+       === module`, the registry uses below, its binding in `const require
+       = createRequire(import.meta.url)` (Node's own `createRequire`,
+       imported or destructured under its name, the file's only `require`,
+       not exported, and `import.meta` neither written nor handed on: that
+       `require` resolves as the file's own, so each of its uses is held
+       to this same list; another base, a `let` or a renamed
+       `createRequire` still counts), or as the value of a plain key
        in an object literal passed as written to `new C(…)` or `f(…)`,
        where `C` or `f` is one class or function declared in your
        repository (in the file, or imported by name, unaliased, from a
@@ -2238,10 +2246,20 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
        a declaration file (`.d.ts`) is never loaded, so `./types` beside
        only `types.d.ts` names no file;
      - hands one of those loaders a `#…` name (a `package.json` `imports`
-       alias), an absolute path or `file:` URL, the name of a
-       `package.json` in the file's own folder or above it (a package
-       loading itself), or a name a compiler `paths`, bundler, Jest or
-       Babel alias may send to a file of the checkout;
+       alias), unless it is one exact entry of the `imports` of the
+       nearest `package.json`, every target of which (each condition but
+       `types`) is a `./` path to a source outside the configured
+       directories that passes these checks itself (a build output your repository does not hold is read as
+       the source `tsc` compiles it from only for a package named in
+       `built-workspace-packages`, as for a package loaded by its name
+       below), and no compiler `paths`, bundler, Jest or Babel alias
+       anywhere in your repository may send that name elsewhere (a Babel
+       `module-resolver` key starting with `^` or ending with `$` is a
+       regular expression, and counts for every name it may match);
+     - hands one of those loaders an absolute path or `file:` URL, the
+       name of a `package.json` in the file's own folder or above it (a
+       package loading itself), or a name a compiler `paths`, bundler,
+       Jest or Babel alias may send to a file of the checkout;
      - in a file with no `'use strict'` and no `import` or `export`, uses
        the `this` of a plain `function` (not a method or anything in a
        class), or a name bound to it there (`const self = this`), to
@@ -2262,7 +2280,15 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
        key a plain string that is none of the class's members, the
        member, the accessors, `prototype`, `__proto__`, `constructor` or
        `then` (any descriptor), or else a descriptor that is an object
-       literal with its own `value` (`{ value: v, writable: true }`);
+       literal with its own `value` (`{ value: v, writable: true }`).
+       `defineProperty` and `defineProperties` also pass with keys that
+       are computed or spread in (`{ ...descriptors }`) when the target
+       cannot be `Object.prototype`: an object or array literal written in
+       the call (`Object.defineProperties({}, …)`), or `C.prototype` where
+       `C` is a class declared in the file (not an ambient `declare
+       class`, which emits nothing), that file's only binding of the name,
+       never reassigned. A plain key from the list above still
+       counts there, and `__proto__` among the keys always does;
        `setPrototypeOf` only of a function or class declared in the file
        and never reassigned. A method or a plain key of that name in an
        object literal (a `Proxy` handler's `defineProperty() {}`) is fine;
@@ -2312,6 +2338,65 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
      method of a name the class does not have, such as `o.update(…)`); a
      field of another class named like one of the class's members; a name
      or key spelled with an escape.
+     A file of your repository such a load reaches is held to the same
+     list, even outside the configured directories. That includes another
+     package of your repository loaded by its name (a workspace package, a
+     `file:` or `link:` dependency or a plain path one, which npm installs
+     the same way, `file:vendor/x` included, or a `node_modules` link into
+     the repository). Such a load reaches the source each field and condition
+     names for that path: `exports` (every condition but `types`), `main`,
+     `module`, `source`, `browser` and `react-native`, plus what a resolver
+     that ignores `exports` reads (the path itself, or `index.js` with no
+     `main`). A field naming a file your repository holds is checked as that
+     file (one under a `tsc` output folder refuses: the build replaces it),
+     but for a package not named in `built-workspace-packages` only when it
+     is a TypeScript source (`.ts`, `.tsx`, `.mts`, `.cts`): any committed
+     JavaScript file of such a package refuses, since that nothing builds it
+     cannot be read off a repository (a root `tsc -b`, a script anywhere, a
+     Makefile or a CI step may write it). Naming a plain JavaScript package
+     there declares that its committed files run as they are; an install,
+     publish or build script of its own that is not exactly a plain `tsc`
+     run, any other script that is not also a test, lint or format tool or
+     a clean (`node scripts/build.js`, `npx …`, a bundler, a copy), a
+     `tsconfig` whose options go beyond plain type-checking, module,
+     language and output-folder ones (`outFile`, `composite`, `plugins`) or
+     that lists `references`, a package manager config or `binding.gyp` in
+     the package's folder, or a bundler config, still refuses. A JavaScript file beside the
+     TypeScript source a `tsconfig` with no `outDir` compiles into it is read
+     as that source, never as the committed file. A path a resolver may read
+     that names nothing refuses as well (a build may write it), unless the
+     package is named in `built-workspace-packages`, no bundler builds it,
+     every script of its own passes that same check, and the path lies
+     outside every folder its `tsc` configs write. For a package not named
+     there, a missing target written with a JavaScript suffix (`main:
+     "./lib.js"` beside `lib.ts`) refuses: whatever a build writes there
+     need not be compiled from `lib.ts`. A target written without one
+     (`"./lib"`) is still completed to the file it names. Generated sources
+     are read as they are committed: a code generator that rewrites a
+     source before your tests run is not seen. A source outside a
+     config's `rootDir` makes `tsc` fail with TS6059; output it writes
+     before the failure is not judged. A build output
+     your repository does not hold (`build/cjs/index.js`) is read as the
+     source the package's own `tsconfig.json` compiles it from (under its
+     `outDir`, mapped back under its explicit `rootDir`) only for a package
+     you name in `built-workspace-packages`: nothing in a repository proves
+     what writes a build output (a `tsc` argument, a copy step, a root
+     script or an install hook may each write it), so only your declaration
+     maps one, and even then a bundler config in the package's folder
+     (`tsup`, Vite, webpack, ...) or a build script other than `tsc` still
+     refuses. The load refuses when no such source exists, when it names a
+     file that is not JavaScript or TypeScript (a `main` of `impl.txt`),
+     when `exports` maps the path by a pattern, when the dependency is a
+     `file:` tarball of your repository or uses a protocol other than a
+     path (`file:`, `link:`, `portal:`, `workspace:`, or a range starting
+     with `.`, which npm reads as one), a registry
+     (`npm:`, `jsr:`, `catalog:`) or a remote source (`git+https:`,
+     `github:`, a URL), such as `git+file:`, `exec:` or `patch:`, when the package sets
+     `publishConfig.directory` (pnpm may link that folder in its place;
+     `"linkDirectory": false` says it does not), or when the `package.json`
+     holds a field no resolver this knows reads that may name an entry some
+     tool does (`jsnext:main`, `es2015`): only a field of plain words naming
+     nothing the package holds or `tsc` writes passes.
    A file that only receives an instance (a service handed it through a
    constructor), or loads the class by a computed name
    (`require(__dirname + '/api')`), is not checked for these: what it does
@@ -2320,8 +2405,7 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    time that reaches a property definition (`({})[a][b](…)`), an
    installed dependency handed `Object` or `Object.prototype` under a
    spelling not listed above (its code is not read, and a package can
-   patch `Object.prototype` itself when it loads; another package of a
-   workspace, loaded by its name, counts as installed), a loader called with
+   patch `Object.prototype` itself when it loads), a loader called with
    a computed name (`require('v' + 'm')`), a `<script>` in a page the
    run does not read, a plain function's `this` handed on (a template
    helper's context, `fn(this)`), such a key's function in an object
@@ -2488,7 +2572,81 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    naming no `any` or `unknown`, holding one of these, that the body only
    returns or reads members of; and a call of a hook proven the same way.
    Each of these is a new object on every call, so no other code can reach
-   the one a reader destructures. A `const` of the module or one imported,
+   the one a reader destructures. A hook (or a function it calls) that a
+   module exports counts only while no code can replace that export. Emitted
+   as CommonJS (`"module": "commonjs"`, a `.cts` file, Babel or `ts-jest`),
+   every export is a property of the module's `exports` object, which
+   importers read on each call and which `tsc` reads even for the module's
+   own calls of it. So the module must be provably an ES module (a `.mts`
+   file, or a package declaring `"type": "module"`, with no CommonJS in the
+   file, a `tsconfig.json` over it that does not compile it to CommonJS,
+   AMD, UMD or System, and nothing in the repository that may compile it
+   so: no `tsconfig*.json` anywhere whose `module` is one of those, or is
+   unset under a `target` before ES2015; no Babel config; no Jest config,
+   `jest` field or script running `jest` without `extensionsToTreatAsEsm`,
+   and with `ts-jest` its `useESM`), or every use of its module object in the
+   repository must only read it by a fixed name (`m.useInfos()`,
+   `import { useInfos }`). Any of these leaves the read alone: an
+   assignment to a member (`(m as any).useInfos = …`, `exports.useInfos = …`
+   in the module itself); an assignment, update or destructuring into a
+   binding imported from it (`useInfos = …`, which CommonJS emit writes on
+   the module object); a default import of it used other than by calling it
+   or reading a member (an ES module importing a CommonJS one gets the whole
+   object), counting an import whose specifier a bundler, compiler or Babel
+   alias may map to the module (`~/useInfos`); `Object.defineProperty(m,
+   …)`, `jest.spyOn(m, …)`, handing it to any other call, or storing it;
+   `process` used other than to read `env`, `argv`, `platform`, `cwd`,
+   `exit`, `version`, `versions`, `nextTick`, `stdin`, `stdout`,
+   `stderr`, `hrtime`, `memoryUsage`, `pid`, `exitCode` or `arch`
+   (`process.mainModule`, `process.getBuiltinModule` load any module), or
+   to call `on`, `once`, `addListener`, `prependListener`,
+   `prependOnceListener`, `off` or `removeListener` as a statement whose
+   result is dropped (it returns `process`) with listeners that cannot see
+   their `this` (an arrow, or a function that never names `this` or
+   `arguments`: a listener's `this` is `process`); in
+   any scanned file, `eval` or other code run from a string, a string
+   where a loader reads it (an `import` or `export … from` source, the
+   first argument of `require`, `import()`, `require.resolve`,
+   `getBuiltinModule` or `createRequire(…)(…)`) naming
+   one of Node's built-in modules other than `assert`, `buffer`, `console`,
+   `constants`, `crypto`, `dgram`, `dns`, `domain`, `events`, `fs`, `http`,
+   `http2`, `https`, `net`, `os`, `path`, `perf_hooks`, `punycode`,
+   `querystring`, `readline`, `stream`, `string_decoder`, `sys`, `timers`,
+   `tls`, `tty`, `url`, `util`, `zlib` (and their subpaths), bare or
+   `node:` (`vm`, `inspector`, `worker_threads`, `module`, any built-in
+   added later), or the global object (`globalThis`, `window`,
+   `self`, `global`) used other than to read a member by a fixed name that
+   is not `eval`, `Function`, `process`, `require`, `module`,
+   `constructor` or `__proto__` (a computed key, `const g = globalThis`
+   or `Reflect.get(globalThis, k)` may reach `eval`); and a function of the module (or of one it re-exports
+   from) that writes `this.useInfos`, or a computed member of `this`, since
+   called as `m.install()` its `this` is the module object. A `this.<name>`
+   write naming no export of the module does not count, nor does a class
+   constructor's when the `tsconfig.json` `target` is ES2015 or later (under
+   ES5 a class is a function anyone can call with any `this`). A
+   re-export from a package (`export { mixin } from 'lodash'`) counts as
+   writing any name. A string naming `process` or `node:process` where a loader
+   reads it counts too, unless it is the source of a static `import … from` or the one
+   argument of a plain `require(…)` whose bindings are read the same way as
+   the global name (a re-export of it, or `import('process')`, refuses). A
+   string `'constructor'` where it may be a key (a call argument, a
+   computed member, an object key; not a comparison or a `case` label) or
+   a `constructor` destructuring key counts as
+   code run from a string (a function's `constructor` is `Function`).
+   Some ways to replace an export remain that this check does not see, so
+   they are a limit of it: a member computed at run time of any object that
+   reaches the `Function` constructor (`Reflect.get(fn, 'constru' +
+   'ctor')`); in a CommonJS script file without `'use strict'`, a plain
+   function's `this` (the global object) or `arguments.callee`; a
+   dependency that runs strings as code (a template engine); and a build or
+   test tool that compiles to CommonJS configured somewhere other than a
+   `tsconfig*.json`, a Babel config or a Jest config (swc, a bundler
+   loader's own compiler options, a `jest` run only from a CI workflow);
+   and a file your own code writes at run time and then loads
+   (`fs.writeFileSync(path, code)` followed by `require(path)`). A string
+   outside a loader's argument names no module: loading one by a value
+   rather than a literal already refuses.
+   A `const` of the module or one imported,
    holding the object every call returns, proves nothing: any code that
    gets hold of it (`Object.assign(useInfos(), patch)`, a namespace import,
    `import.meta.glob`) could replace the member unchecked. Neither does a
@@ -3132,6 +3290,20 @@ folds too), and its declaration goes only when every reference to it
 is such a read: a use in another slot, or any other use, keeps the declaration
 and every read of it, and the run lists them.
 
+An accessor you list is also read through redux-saga's `call` effect, without
+`call[1]`: `yield call(checkForFeatureFlag, OLD)` resumes the saga with what
+`checkForFeatureFlag(OLD)` returns, so the effect folds as that read would, with
+a string key or a constant (same file or imported), and only that slot: the
+first argument must be the accessor's own name. `call` must be shown to be
+redux-saga's by the file: imported unrenamed from `redux-saga/effects`, not
+bound again anywhere in the file (no parameter, local, destructured name or
+assignment of that name), used only as a callee, and no `with` in the file. A
+file that has the shape for the flag without that proof refuses the flag. A
+`yield*` of it, a context form (`call([ctx, fn], OLD)`), a member
+(`call(helpers.check, OLD)`) or another argument is left as written. A test
+that asserts the effect (`expect(step).toEqual(call(checkForFeatureFlag,
+OLD))`) still spells the key, so the constant is kept and the run says why.
+
 The `yield` is dropped only for a saga that is defined and driven in the same
 module and is not exported: a `function*` (or a `const` bound to one) with no
 `export` of any kind, whose every reference in the file is the generator
@@ -3294,19 +3466,41 @@ the same chain (no `?.`, no call), and accounted for the same way below. A
 member whose name merely starts with the key (`featureToggles.newNavigationV2`)
 is another flag.
 
+lodash's `get` with a boolean default is a read too: `get(state.featureToggles,
+KEY, false)` (or `true`) is folded wherever it stands, since its value is the
+flag's, the same `KEY` forms as above. The callee must be shown to be lodash's
+`get` by the file's own binding of it: `import { get } from 'lodash'` (or
+`lodash-es`, renamed with `as` or not), a default import of `lodash/get` or
+`lodash.get`, `const { get } = require('lodash')` or `const get =
+require('lodash/get')`, with every other mention of that name in the file a call
+(no parameter or local of the same name, no assignment, no `export { get }`, no
+`with`). The call must have exactly those three arguments, the map a plain name
+or member chain (no call, `?.` or subscript in it). A call of that shape that is
+not shown to be lodash's `get` (`get` from your own store module, `setFlag(…)`)
+may write the flag into the map, so it refuses the flag.
+
 **Every object with a listed name, in every file and scope, is treated as the
 flag map.** Nothing can tell your flag map from another object that happens to
 share its name (a CLI's parsed `flags`, a form's `toggles`), so list a
 distinctive name, not `flags`.
 
-The read is folded only where it is a boolean condition: the condition of an
+The read is folded where it is a boolean condition: the condition of an
 `if`, a `while` or a ternary (`cond ? a : b`), the operand of `!`, and an
 operand of `&&` or `||` that is itself in one of those positions (nested up to
-three `&&`/`||` deep, one pair of parentheses around the whole allowed). Every
+three `&&`/`||` deep, one pair of parentheses around the whole allowed). It is
+also folded where it is the value: an operand of `&&` or `||` wherever that
+stands (`const on = toggles[KEY] && ready`), a property's value (`{ swap:
+toggles[KEY] }`), a `return` value and an arrow function's body
+(`useSelector((state) => state.featureToggles[KEY])`), with at most one pair of
+parentheses around the read. That is part of what naming a map tells the
+Action: **a listed map holds flag values only, and a read of it before it is
+loaded is taken as the flag's decided value**. If your map can hold something
+other than `true` or `false` under a flag's key, or your code tells a missing
+entry apart from `false` (`toggles[KEY] === undefined`), do not list it. Every
 other position is left as written: `const on = toggles[KEY]`, `toggles[KEY] ===
-'on'`, an object property, an argument, a `return`, and a read through `?.`, a
-call (`getToggles().featureToggles[KEY]`) or a name that merely contains the
-listed one. A constant whose every reference is a folded read is deleted with
+'on'`, an argument, an array element, and a read through `?.`, a call
+(`getToggles().featureToggles[KEY]`) or a name that merely contains the listed
+one. A constant whose every reference is a folded read is deleted with
 them; one still read in a left-over position is kept.
 
 **The flag is refused, naming the file and line, when the key is spelled
@@ -3373,6 +3567,93 @@ or an argument of `.set`, `Reflect.*`, `Object.defineProperty` or
 `const t = toggles`) whose index is not a string literal or a constant of a
 known value (`toggles['a' + 'b'] = …`, `toggles[parts.join('-')] = …`,
 `toggles[k] = …`).
+
+**A defaults table holding the flag as `false` loses that entry instead.** A
+top-level `const` bound to an object literal of plain `key: literal` pairs
+(`export const FEATURE_TOGGLE_DEFAULTS = { [SWAP]: false, 'other': false }`),
+every key a string, a plain name or a constant declared once, with `const`, at
+the top of the same file and holding a string, whose entry for the flag is
+`false`, the value a missing entry reads as, is not refused when every other
+mention of the table's name in the checkout is one of:
+
+- its import or export, unrenamed, from its own file;
+- a spread into the value of a listed map (`featureToggles: { ...T }`, or
+  `featureToggles = { ...T }`), a copy that is then the map itself, which the
+  `flag-maps` contract covers. In a test file that exports nothing (no
+  `export`, no `module.exports` or `exports`), a spread is also test data
+  inside a callback of `it`, `test`, `describe`, `beforeEach` or `beforeAll`
+  (the runner's own, not renamed), or in a top-level function of the file
+  named only there, when its object is the only argument of an
+  action creator handed straight to `<store>.dispatch(...)` as a statement of
+  its own (`store.dispatch(setFeatureToggles({ ...T }));`). The creator must
+  be imported from a relative path, and that module's export of the name must
+  only wrap its one parameter, once, as a property value:
+  `(toggles) => ({ type: types.SET, payload: toggles })`, or a function
+  returning that object, holding no `__proto__` key. Nothing may stand in
+  for that module: anywhere in your code, a string naming it may only be the
+  source of an import of named specifiers (`import { a } from`) or of an
+  `export { a } from` re-export, never a namespace, default, `export *`,
+  `import x = require`, a loader's argument or any other place; no `mock`,
+  `doMock` or like call (on `jest`, `vi` or any other name), `require`,
+  `import()` or `require.resolve` may name a module by anything but a plain
+  string, nor take whole a specifier that is neither relative, a Node
+  built-in nor a package your manifests or lockfiles install from outside
+  the checkout (a `#name` from an `imports` map, a `compilerOptions.paths`
+  key of any tsconfig or jsconfig, or one of your own or workspace packages
+  may be the creator's module); no `__mocks__` file sits beside it; no
+  tsconfig or jsconfig is unreadable; and no Jest `moduleNameMapper`,
+  `resolver`, `automock`, `moduleDirectories`, `modulePaths` or `roots`, nor
+  a Vite, Vitest or Babel `alias`, in your configs. A test `const` holding
+  the spread counts too when each use is one of those, or a row of
+  `test.each`, `it.each` or `describe.each` whose arrow callback uses its
+  parameter for it only in those places (a `function` callback that names
+  `arguments` does not count). No test file counts while any other file of
+  your code mentions a snapshot matcher, or a setup file the runner config
+  names cannot be read, nor one with a stored snapshot beside it, since a
+  snapshot would still show the entry. What this cannot see: a stand-in or
+  file snapshot installed from a file the checkout does not list (a
+  gitignored or generated helper, or code under `node_modules` that no file
+  of yours hands the module's name); a Jest `preset` package's own config,
+  or a base tsconfig extended from a package not in the checkout; what a
+  custom Jest `transform` does to the source; a `NODE_PATH` set where the
+  tests run; and a module loaded through `createRequire`, which is a
+  separate instance, not the one the test imports. As for a stripped pin, a
+  test whose assertion depends on the set of keys such a fixture holds (a
+  reducer that lists them, say) may fail after the removal. A run that
+  deletes such an entry checks every listed map of the checkout for writes
+  of the flag, whatever its own reads are;
+- `T[k] || false`, `T[k] ?? false`, or `T[k]` as a boolean condition, which
+  answer the same for `false` and a missing entry;
+- `T[OTHER]` or `T['other']` for another key of the table, `OTHER` bound in the
+  file only by the table file's own `const` or by an unrenamed import of it;
+- `JSON.stringify(T)`, through the global `JSON`, with no replacer, a `null`
+  one or an array of strings that does not hold the flag's key;
+- a type position.
+
+The table's module must not be used whole either: a namespace import or a
+`require` of it read by anything but fixed names, a dynamic `import()` of it or
+a re-export of it under a namespace refuses as well. The entry is then deleted
+with the flag and listed in the pull request with the other flag-keyed entries.
+Anything else (the table handed on, renamed, re-exported under another name,
+imported as a namespace or by `require`, `Object.keys(T)`, a member read,
+`T[SWAP]` or `T['token-swap']` (a read of the table at the flag's key), a use
+inside `with`, a name spelled with escapes, its name in a string or in a file
+the run does not parse) keeps the entry, and the flag is refused as above.
+
+**A map forced off loses that entry when the flag is removed as off.** An
+entry `[KEY]: false` (or `'key': false`) of an object literal that is the whole
+new value of a listed map, assigned to its name with `=` or declaring it
+(`featureToggles = { ...featureToggles, [PUSH]: false }`), outside a test file,
+with every other member a spread or a plain `key: value` pair, writes the value
+every folded read already has once the flag is removed as off. Only code that
+enumerates the map's keys can tell the deleted entry from `false`, and that is
+harmless while the server serves the removed flag as off. The key must be
+the flag's: a string of it, or a name the file binds once, as a top-level
+`const` holding it or an unrenamed import of such a `const` from the file
+declaring it. With the flag removed as off, the entry is deleted with the flag
+and listed in the pull request. Removed as on, the entry would turn the flag
+back off under some condition, which the removal cannot keep, so the flag is
+refused, naming the line. Any other shape is refused as above.
 
 **A map written through a dynamic key anywhere is never eligible.** A Redux
 reducer such as `state.featureToggles[action.key] = action.value` may write the
@@ -3889,7 +4170,66 @@ literal array of plain strings as the table, one plain parameter that is used
 only as `<factory call or const holding one>[method](...)`, and no call in the
 body other than the factory, those subscript calls, `expect(...)` and
 `vi.fn()`/`jest.fn()` stubs. Any other shape refuses the flag (see the next
-paragraph). In plain JavaScript a function
+paragraph). A table of objects, `describe.each([{ method: 'isA', key: 'a' },
+…] as const)('$method', ({ method, key }) => { … })`, loses the removed
+member's row too, when every row names its member by a string in the same
+field. Its callback may call file-local helpers, but only ones the Action can
+prove leave the file's other tests alone. When that proof fails (the test
+builds a real client, calls an imported helper, writes module state), the row
+stays unless you name the file in `independent-test-files`: that input
+declares each test of the file passes whatever other tests of the file ran
+before it, and that removing one leaves no stored snapshot behind. The
+declaration speaks for tests, not hooks, so even then the row stays when the
+test takes a snapshot, a snapshot file (`__snapshots__/<file>.snap`) sits
+beside the test file, the `describe` body runs anything besides
+`it(title, fn)`/`test(title, fn)` (that code runs before every test of the
+file), or the file may register a hook other than a top-level
+`beforeAll`/`beforeEach`/`afterEach(...)` that counts nothing. A hook counts
+when it is an `afterAll`, writes state it does not declare, constructs
+anything, or calls anything besides the runner (`vi.restoreAllMocks()`,
+`expect(...)`) and mock methods on a mock it made. A hook name anywhere else
+(inside a `describe`, a block or an `if`, as `globalThis.afterAll`, bound
+to another name, or imported under another name or through a namespace
+import of the runner) keeps the row, and so does any mention of
+`globalThis`. The table must be called on the runner's own `describe`,
+`it` or `test`, imported from `vitest` or `@jest/globals` by that name or
+used as a global: an `it` from `test.extend` (whose fixtures run around
+every test) or from another module keeps the row. The modules the file
+loads are read too, and so are the modules those load, all the way down:
+every `import`, `export … from`, `import()`, `require()`, `vi.mock` and
+`vi.importActual` specifier, resolved the way your runner resolves it
+(a Vite or Vitest `resolve.alias`/`test.alias` or Jest `moduleNameMapper`
+entry, `tsconfig` `paths` and `baseUrl`, and a workspace package's source
+when `workspace-packages` follows it). The aliases are read from every
+config Vitest or Vite would take by its name (`vite.unit.config.ts`
+included), from every config a `projects` or `workspace` list, or a
+project's `extends`, names by path or glob, from a `vitest.workspace`
+file, and from every module of the repository those configs load
+(`{ ...shared }`, `mergeConfig(base, …)`, a JSON file read as an alias
+map); a load the Action cannot follow, a JSON file that does not parse,
+or a project glob with a brace set (`{ts,mts}`), keeps the row. The row stays when one of those modules names a hook or `globalThis`,
+when a specifier resolves to nothing and is not a package the repository
+declares, locks or installs (`@/x`, `@x` and `~/x` have no package's name,
+so they count as unresolved, as does a workspace package the Action cannot
+follow to its source), when a specifier is not a plain string, or when a
+runner config with aliases, or a project list, cannot be read. A type-only import loads nothing; a stylesheet, an image or
+a JSON file loads no code. The same holds without the declaration. The row also stays
+when the file uses the word `extend` at all, or a setup file may define a
+matcher the Action trusts (`toBe`, `toEqual`, …): only a plain
+`expect.extend({ … })` whose keys are all plain new names (`toBeUUID`)
+counts as harmless. A setup file runs around every test of every file, so
+it, and every module it loads (read the same way), must not name `afterAll`,
+`globalThis`, `global`, `onTestFinished` or `onTestFailed`, nor give a
+fixture a `scope` other than `"test"`: any of those may count the tests that
+ran. Per-test hooks in a setup file (`afterEach(cleanup)`) see one test at a
+time and are not judged. That leaves one residue, with or without the
+declaration: a test that stays and asserts a count a setup file's per-test
+hook keeps (`beforeEach(() => state.n++)` in the setup file,
+`expect(state.n).toBe(3)` in the test) sees a different count once a row is
+cut. When your runner configuration names its setup files
+in a way the Action cannot read, the row stays. Rows are
+cut the same way for a wrapper that stays (an interface also declares the
+member, say): its read is folded either way. In plain JavaScript a function
 wrapper's own test does not reach this rule yet: its call is refused first,
 while the run decides whether the read may return a Promise (see "A
 TypeScript or JavaScript accessor that may return a Promise keeps its type"
@@ -7021,6 +7361,27 @@ heuristic, so the pull request lists every test it deleted, with its title,
 under "tests were deleted". A test it should have deleted and did not fails in
 your CI, and one it deleted wrongly is in the diff.
 
+**An override keyed by a constant** (`{ [OLD_CHECKOUT]: true }`) is one of
+these overrides too, in a test file, with `flag-maps`, when the constant is
+the flag's (a top-level `const` holding the key, or an unrenamed import of one
+from the file declaring it, bound once in the test file) and its object is
+handed to the store or mock setup that reads it as the flag map, and nothing
+else: the value of a property named like a listed map
+(`featureToggles: { [OLD_CHECKOUT]: true }`), the only argument of an
+imported action creator that only wraps it, handed to `<store>.dispatch(...)`
+as a statement of its own inside a test
+(`store.dispatch(setFeatureToggles({ [OLD_CHECKOUT]: true }));`, on the same
+terms as a defaults table's spread above), a test `const` used only in those
+places or as a `.each` row whose callback parameter is (one named like a
+listed map counts only so, by its uses, with `{ featureToggles }` among
+them), or the value of a
+property that a helper of the same file destructures from its first
+parameter and only spreads into one of those
+(`render({ toggles: { [OLD_CHECKOUT]: true } })`). The object must hold only
+spreads and plain pairs, and the file must export nothing. Handed anywhere
+else (to the code under test, say), or while a snapshot may be stored, the
+override still refuses the flag.
+
 Stripping the overrides can leave **two tests that do exactly the same
 thing**: one that pinned the flag to the removed branch and its twin that
 pinned it to the kept one, under titles that need not say which is which.
@@ -7943,7 +8304,7 @@ behaviour above: the declaration is left in place and nothing is deleted.
 | Go | A package-level `const` declaring one name with a plain double-quoted string, typed (`const NewCheckout Key = "..."`) or not, alone or as one entry of a `const ( ... )` block. Bare `NAME` in any other file of the same package (the same directory and the same `package` clause, test files of that clause included); `pkg.NAME` for an exported constant from another package of the same module, or of another module of the repository that imports it as described in [Go workspaces](#go-workspaces-and-modules-that-import-each-other), where `pkg` is the import's alias or, for an unaliased import, the package clause, which must then match the import path's last segment (a `/vN` segment or `.vN` suffix dropped) so the import can be removed once its last use folds. An external test package (`package flags_test`) is another package and reads it the same way. The read is the first argument of a `BoolVariation(...)` call, the second of an OpenFeature `Boolean(ctx, ...)` call, the first or second of an accessor you named, or the slot you named for an accessor written with its key's index (`GetFlagEnabled[2]`), in a call with no comment among its arguments. A package-level `var NAME = NewBoolFlag("key", fallback)` (a call to a plain function name or `pkg.Name` whose first argument is the key as a double-quoted string, alone or one entry of a `var ( ... )` block) is a flag handle only when the constructor is one function declared in your repository, with no type parameters and an unnamed result, whose first parameter is the key as a `string` that the body only reads, and whose other parameters, if it has any, include a `bool` (a constructor taking only an int, a string or a JSON value besides the key builds another type of flag). Its last statement must be its only `return` (a function literal's aside), returning `T{…}` or `&T{…}`, or a local declared once at the top of the body as `f := T{…}` or `var f = T{…}`. `T` must be a struct type declared in your repository with no embedded field, and the literal must set every field: the key parameter in exactly one, and in each of the others only a parameter declared `bool` or a literal that is not a string or a rune (`true`, `false`, `nil`, a number). A field of any other type could be the one your reads use, so a named string type, a `[]byte`, a struct or a string literal keeps the handle. After its declaration the local may only be read field by field (`f.name` as a value) and returned: assigning it or a field, taking an address, calling a method or using a method value, or handing the whole local to anything keeps the handle. Anything else the constructor does is allowed: registering the flag in a store or a fallback map, or logging it. Deleting the declaration then skips the rest of that body for this flag only, and the pull request lists each such handle, since code that lists or counts every registered flag (a test asserting the set, say) sees one fewer. Such a constructor must still run for another key, so another package-level `var` of the same package must be initialised by a call of it, outside test files, cgo files and files with a build constraint; a handle that is its last such call is kept as `constructor-last-call`, since nothing would run the rest of its body any more. And when anything in the repository still mentions the key after the rewrite, the whole removal is refused, since that code may depend on what the constructor did for it (an `init` checking the store for the key, say). The handle's own call may not call anything or receive from a channel in its other arguments (`NewBoolFlag("key", Default())`, `<-ready`), since deleting it would stop that running; a conversion to a basic type (`bool(x)`) and a function listed in `side-effect-free-calls` are allowed, and any other is kept as `handle-argument-call`. A constructor from a dependency or the standard library, or one not declared exactly once, is kept as `constructor-unresolved`, and one outside the rules above, or in a package that declares its own `bool` or `string`, as `constructor-unproven`, each reported at the declaration. A handle is read as `ff.BoolFlag(ctx, pkg.NAME)` through an accessor you named and resolved the same way, so a handle of another type (`NewIntFlag`, `NewStringFlag`) read through its own accessor is a `not-a-read` mention that keeps it; a handle handed to a local closure that only forwards it (`boolFlag := func(f featureflags.BoolFlag) bool { return flags.BoolFlag(ctx, f) }`, then `boolFlag(featureflags.NAME)`) is read as the accessor call the closure stands for, and the closure is deleted once no call is left; that holds when the closure's body is just that one call with its parameter as the key (the receiver and other arguments names, selectors or literals, the call on one line, no comment), every other mention of the closure in the function is a direct call with one argument (not reassigned, not handed on, not under `go` or `defer`), and each name the body reads means the same thing at the call; otherwise the call stays a `not-a-read` mention that keeps the handle; a file that also mentions the handle in a way that keeps it (`NAME.Fallback()`, a registry) is left untouched, closure included; `NAME.Fallback()` returns the constructor's default, which is neither the flag's value nor something the tool proves from your code, so it is kept as `handle-fallback` at that call; the handle must not be mentioned anywhere else in its file (`not-a-read`), and any assignment, address-of, method call or other use of it elsewhere keeps it. Left alone, and the declaration kept: a constant in a `const ( ... )` block that uses `iota` or has an entry with no value (removing one entry could change the others, since `iota` counts entries and an entry with no value repeats the one above), a `var`, a raw string, a read from a file of another module (one with its own `go.mod`) unless every build of it reads this repository's copy (see [Go workspaces](#go-workspaces-and-modules-that-import-each-other)), a read through a dot import, a qualifier or bare name a local variable, parameter or constant shadows (any spelling of it in the file), a file that also declares a local or parameter named like the import's qualifier anywhere, any other use of the name (a log line, a map entry, a typed key's method), a read under `go` or `defer`, a discarded read whose arguments call something or receive from a channel, one in parentheses, or one in an `if`, `switch` or `for` header, and any read in an external test package that declares a named `Example` function. An example function named after the constant (`ExampleNewCheckout`, `ExampleNewCheckout_suffix`) in a test file of its package keeps the declaration, since `go vet` resolves that name. A second package-level declaration of the name in the same package, such as one per build constraint (`keys_linux.go` beside `keys_darwin.go`), keeps both (`name-not-unique`). Strings, comments and other file types are not mentions: Go cannot reach a constant by name at run time. An exported constant is deleted once every read in the repository has folded, as it is when it is read only in its own file, so if your module is a library other modules import, read the deletion in the diff before merging. A declaration kept by another file's mention (a test seeding a store with it, say) keeps only itself: Go cannot assign a constant, so the reads of it in its own file still fold, and the pull request lists the mention that kept it |
 | Java | `Owner.NAME`, with `Owner` in the same package or imported (`import pkg.Owner;`, `import pkg.*;`); bare `NAME` under `import static pkg.Owner.NAME;` or `import static pkg.Owner.*;`. The read is the first argument of a `boolVariation(...)` call or of an accessor you named |
 | Kotlin | `Owner.NAME` for a `const val` in a top-level `object`, or in the `companion object` of a top-level class (`Owner` is the class; `Owner.Companion.NAME`, or `Owner.Keys.NAME` for a companion named `Keys`, works too), with `Owner` imported or in the same package. A star import of another package (`import androidx.work.*`) beside the read leaves it alone, except when `Owner` is imported by name: that import wins over any star import, so the read is still followed unless a package or class the star import names in your repository declares something called `Owner`. Bare `NAME` (or its `as` alias) under `import pkg.Owner.NAME`, `import pkg.Owner.Companion.NAME` or `import pkg.NAME`, or in the same package for a top-level `const val`. The read is the first argument of a `boolVariation(...)` call, of an OpenFeature `getBooleanValue(...)` call in a file that imports something from `dev.openfeature` (in any other file, a same-key `getBooleanValue` refuses the flag), or of an accessor you named. A subclass of the class can read a companion's constant without naming it, so a constant read that way is kept |
-| TypeScript / TSX / JavaScript | an `export const` read through `import { NAME }` (or `as`), `import * as ns` (`ns.NAME`), `const ns = require(...)`, or `const { NAME } = require(...)`. Relative specifiers, and `paths` (against its `baseUrl`) from the nearest `tsconfig.json` or `jsconfig.json`, written there or inherited through `extends`, are followed, and so is a workspace package of your repository named by a bare specifier when `workspace-packages` is `follow` (see "Workspace packages"); a bare specifier that only `baseUrl` would resolve is not. The read is the first argument of a non-optional `boolVariation(...)` or `useFeatureFlag(...)`, an awaited `getBooleanValue(...)`, or an accessor you named, or the index of a `flag-maps` subscript (`featureToggles[NAME]`) in one of the boolean positions that input folds. A top-level `export const featureX = new Feature('key', false)` holds the key in a constructed object, read as `useFeature(featureX)` (or `ns.featureX`) through an accessor you named, never through an SDK call. It is followed only when `Feature` is a class declared in the same file, or imported by name, unrenamed, from a file of your repository that exports it, and the class has no superclass and no decorator, its constructor's first parameter is a required `string` (or untyped) stored unmodified in a field, either as a parameter property (`public readonly id: string`) or by `this.id = id`, its constructor does nothing but store its parameters, its instance fields start at literals, no accessor or method has the key field's name, and every `this` in the class is a plain `this.name` that never writes the key field outside the constructor (`this['id']`, `delete this.id`, `const self = this`, `Object.assign(this, …)` are not proven). No code in a TypeScript or JavaScript file of your repository may be able to change the class's prototype, read from the parsed code so strings, comments, template text and JSX text never count. A file counts when its code spells the class's name (or a name an import or re-export gives it) together with `prototype`, `defineProperty`, `defineProperties`, `setPrototypeOf`, `__proto__`, `getPrototypeOf`, `Reflect`, `constructor` (other than a class's own constructor), `assign`, `eval` or `Function` (other than as a type). It also counts, whether it spells the class or not, for: `Feature.prototype` (also under an aliased import, a renaming or default re-export, `import F = M.Feature`, `ns.Feature` or a destructured `require`); `Object.defineProperty`, `defineProperties`, `setPrototypeOf`, `Object.assign`, `Reflect.defineProperty`, `Reflect.setPrototypeOf` or `Reflect.set`, however they are reached (`const { defineProperty } = Object`, `const d = Object.defineProperty`, `.call`), whose first argument is the class, its prototype or, in a file that imports or declares the class, a value that may be either; the class, or one of those functions, handed to other code (an argument, an assignment, a return, an object or array element); a change to `Object.prototype` (reading one of its methods, `Object.prototype.hasOwnProperty.call(…)`, is fine); a prototype or class taken from an instance (`Object.getPrototypeOf(x)`, `x.__proto__`, `x.constructor`, or destructuring `constructor`, `__proto__`, `prototype` or a computed key) and used for anything but a comparison, a test or a read; and `eval` or `Function`; the `default` member of a module whose default export is the class (`m.default.prototype`); `Reflect.get(x, "constructor")`, `Reflect.get(Object, "prototype")` and `Object.getOwnPropertyDescriptor(Object, "prototype")`; string-keyed reflection (`Object["defineProperty"](…)`); `eval` in any spelling (`(0, eval)(s)`, `window.eval`, `const e = eval`, `Reflect.apply(eval, …)`) and `Function(s)`, in any file; and an alias of a reflection function exported from any file (`export const def = Object.defineProperty`). In a file that lies in the import-connected part of your repository that spells the class (the part an instance can reach), it also counts for the `vm` module and a timer given a string, and for a module used whole: `Object.values(ns)`, `{ ...ns }`, `export { ns }` or a for-in over `import * as ns`, `import ns = require(…)`, `require("./x")`/`import("./x")` handed on, `import("./x").then(ns => …)`, or an `export * as ns` re-exported and imported elsewhere, when the module may hold the class: its text spells the class (or a name it is exported under) and exports, or it re-exports from a module that does through `export *` or `export { … } from`, followed through any chain. An image, font, stylesheet, `.json`, `.md` or other data suffix holds none, and a target that looks like a file of your repository but cannot be resolved is taken to hold it. `const { a, b } = ns` reads named members like `ns.a`; a rest element or a computed key takes the module whole. `import.meta.glob(…)` and `require.context(…)` count when a pattern could match a module of that part. A fixed key counts as the member it names (`const k = "constructor"; o[k]`, `"con" + "structor"`, a union type). A fixed key is followed in any file, including one that names only an instance, when the file spells `constructor`, `prototype` or `__proto__` as a string or calls `Reflect.get`; a key assembled from pieces in such a file (`"con" + "structor"`) is followed only where the file also spells the class. Not asked, and so not withheld: a computed member read whose key the file does not fix (`x[k]` with `k: string`), which measured as a plain lookup table nine times in ten; a setup, polyfill or config-loaded file that no import connects to the class (jest `setupFiles`, a webpack entry); a timer given a string held in a parameter; and a holder instance changed through another name (`f.id = 'x'` inside a function it is passed to). A comment between the words of `export default Feature` does not hide the alias. A file that does not parse counts when it spells the class's name and `prototype`, `defineProperty`, `defineProperties` or `setPrototypeOf`, or spells `__proto__`, `getPrototypeOf` or `Object.prototype`. Each holder kept this way is listed, as `unsupported-form`, at the first line that can reach the prototype. The holder must be typed boolean: a type argument, if any, is exactly `<boolean>`, and otherwise the second argument is `true`, `false`, a `!` or a comparison, or a `const` name bound to one in the file or imported by name from a file of your repository (`isDevelopment`). Every other argument must be a literal, a name, a member read or an object or array of them. The holder must not be mentioned anywhere else in its own file (a list of features, `export { featureX }`) nor sit under a `// @ts-expect-error` comment, past blank lines and other comments, which would apply to the next line once it is gone. A constructed object can be changed from any file that names it, so a mention elsewhere that is not an accessor read (`featureX.id`, `Object.assign(featureX, …)`, `typeof featureX`, an SDK call, an object argument such as `useFeatureGate({ feature: featureX })`, whose result is not the flag's value) keeps the holder and every read of it, and each is listed; so does a module handed on whole. A holder that is not proven keeps its file as it is, and a property of an object of holders (`feature.showRoadmap`) is not followed. Once every read has folded the holder's line is deleted; a reader's import of a module that still constructs other holders is kept as a bare `import` for its load |
+| TypeScript / TSX / JavaScript | an `export const` read through `import { NAME }` (or `as`), `import * as ns` (`ns.NAME`), `const ns = require(...)`, or `const { NAME } = require(...)`. Relative specifiers, and `paths` (against its `baseUrl`) from the nearest `tsconfig.json` or `jsconfig.json`, written there or inherited through `extends`, are followed, and so is a workspace package of your repository named by a bare specifier when `workspace-packages` is `follow` (see "Workspace packages"); a bare specifier that only `baseUrl` would resolve is not. The read is the first argument of a non-optional `boolVariation(...)` or `useFeatureFlag(...)`, an awaited `getBooleanValue(...)`, or an accessor you named, or the index of a `flag-maps` subscript (`featureToggles[NAME]`) in one of the positions that input folds. A top-level `export const featureX = new Feature('key', false)` holds the key in a constructed object, read as `useFeature(featureX)` (or `ns.featureX`) through an accessor you named, never through an SDK call. It is followed only when `Feature` is a class declared in the same file, or imported by name, unrenamed, from a file of your repository that exports it, and the class has no superclass and no decorator, its constructor's first parameter is a required `string` (or untyped) stored unmodified in a field, either as a parameter property (`public readonly id: string`) or by `this.id = id`, its constructor does nothing but store its parameters, its instance fields start at literals, no accessor or method has the key field's name, and every `this` in the class is a plain `this.name` that never writes the key field outside the constructor (`this['id']`, `delete this.id`, `const self = this`, `Object.assign(this, …)` are not proven). No code in a TypeScript or JavaScript file of your repository may be able to change the class's prototype, read from the parsed code so strings, comments, template text and JSX text never count. A file counts when its code spells the class's name (or a name an import or re-export gives it) together with `prototype`, `defineProperty`, `defineProperties`, `setPrototypeOf`, `__proto__`, `getPrototypeOf`, `Reflect`, `constructor` (other than a class's own constructor), `assign`, `eval` or `Function` (other than as a type). It also counts, whether it spells the class or not, for: `Feature.prototype` (also under an aliased import, a renaming or default re-export, `import F = M.Feature`, `ns.Feature` or a destructured `require`); `Object.defineProperty`, `defineProperties`, `setPrototypeOf`, `Object.assign`, `Reflect.defineProperty`, `Reflect.setPrototypeOf` or `Reflect.set`, however they are reached (`const { defineProperty } = Object`, `const d = Object.defineProperty`, `.call`), whose first argument is the class, its prototype or, in a file that imports or declares the class, a value that may be either; the class, or one of those functions, handed to other code (an argument, an assignment, a return, an object or array element); a change to `Object.prototype` (reading one of its methods, `Object.prototype.hasOwnProperty.call(…)`, is fine); a prototype or class taken from an instance (`Object.getPrototypeOf(x)`, `x.__proto__`, `x.constructor`, or destructuring `constructor`, `__proto__`, `prototype` or a computed key) and used for anything but a comparison, a test or a read; and `eval` or `Function`; the `default` member of a module whose default export is the class (`m.default.prototype`); `Reflect.get(x, "constructor")`, `Reflect.get(Object, "prototype")` and `Object.getOwnPropertyDescriptor(Object, "prototype")`; string-keyed reflection (`Object["defineProperty"](…)`); `eval` in any spelling (`(0, eval)(s)`, `window.eval`, `const e = eval`, `Reflect.apply(eval, …)`) and `Function(s)`, in any file; and an alias of a reflection function exported from any file (`export const def = Object.defineProperty`). In a file that lies in the import-connected part of your repository that spells the class (the part an instance can reach), it also counts for the `vm` module and a timer given a string, and for a module used whole: `Object.values(ns)`, `{ ...ns }`, `export { ns }` or a for-in over `import * as ns`, `import ns = require(…)`, `require("./x")`/`import("./x")` handed on, `import("./x").then(ns => …)`, or an `export * as ns` re-exported and imported elsewhere, when the module may hold the class: its text spells the class (or a name it is exported under) and exports, or it re-exports from a module that does through `export *` or `export { … } from`, followed through any chain. An image, font, stylesheet, `.json`, `.md` or other data suffix holds none, and a target that looks like a file of your repository but cannot be resolved is taken to hold it. `const { a, b } = ns` reads named members like `ns.a`; a rest element or a computed key takes the module whole. `import.meta.glob(…)` and `require.context(…)` count when a pattern could match a module of that part. A fixed key counts as the member it names (`const k = "constructor"; o[k]`, `"con" + "structor"`, a union type). A fixed key is followed in any file, including one that names only an instance, when the file spells `constructor`, `prototype` or `__proto__` as a string or calls `Reflect.get`; a key assembled from pieces in such a file (`"con" + "structor"`) is followed only where the file also spells the class. Not asked, and so not withheld: a computed member read whose key the file does not fix (`x[k]` with `k: string`), which measured as a plain lookup table nine times in ten; a setup, polyfill or config-loaded file that no import connects to the class (jest `setupFiles`, a webpack entry); a timer given a string held in a parameter; and a holder instance changed through another name (`f.id = 'x'` inside a function it is passed to). A comment between the words of `export default Feature` does not hide the alias. A file that does not parse counts when it spells the class's name and `prototype`, `defineProperty`, `defineProperties` or `setPrototypeOf`, or spells `__proto__`, `getPrototypeOf` or `Object.prototype`. Each holder kept this way is listed, as `unsupported-form`, at the first line that can reach the prototype. The holder must be typed boolean: a type argument, if any, is exactly `<boolean>`, and otherwise the second argument is `true`, `false`, a `!` or a comparison, or a `const` name bound to one in the file or imported by name from a file of your repository (`isDevelopment`). Every other argument must be a literal, a name, a member read or an object or array of them. The holder must not be mentioned anywhere else in its own file (a list of features, `export { featureX }`) nor sit under a `// @ts-expect-error` comment, past blank lines and other comments, which would apply to the next line once it is gone. A constructed object can be changed from any file that names it, so a mention elsewhere that is not an accessor read (`featureX.id`, `Object.assign(featureX, …)`, `typeof featureX`, an SDK call, an object argument such as `useFeatureGate({ feature: featureX })`, whose result is not the flag's value) keeps the holder and every read of it, and each is listed; so does a module handed on whole. A holder that is not proven keeps its file as it is, and a property of an object of holders (`feature.showRoadmap`) is not followed. Once every read has folded the holder's line is deleted; a reader's import of a module that still constructs other holders is kept as a bare `import` for its load |
 | PHP | A single-element `const` in a class, interface or enum declared at the top of a file or namespace block and not `private` (typed or not), or a namespace-level `const`. `Owner::NAME` with `Owner` imported (`use Ns\Owner;`, `use Ns\Owner as Alias;`, `use Ns\{Owner, ...};`), in the reader's namespace, fully qualified (`\Ns\Owner::NAME`), qualified through an imported namespace, or `namespace\`-relative; class names match in any case. Bare `NAME` under `use const Ns\NAME;` or in the constant's own namespace (a global constant only from a file with no namespace). The read is the whole first argument of a `boolVariation(...)` method or function call, or of an accessor you named. Left alone, and the declaration kept: a read through a subclass, an implementer, a `class_alias`, or `self::`/`static::`/`parent::` that may reach it (inside a closure, always), a `use const ... as Alias`, a qualified constant name (`\Ns\NAME`), a named argument, a read inside string interpolation, the name in a string (`constant('...')`), a heredoc or a docblock annotation, a Blade view, a Twig, Latte, Smarty or Volt template or Symfony YAML/XML or Nette configuration that spells it, and a file holding PHP under another suffix (`.theme`, `.install`, `.profile`, `.engine`, `.ctp`, `.php7`). A trait's constant is never resolved across files. A file under a Composer `vendor/` directory (beside a `composer.json`) is never rewritten; it keeps the declaration only when it names the owner itself, and it competes only when it parses. A class taken whole keeps every key constant it owns, since reflection, `constant()` with a computed name and `$cls::{$n}` all reach a constant without spelling it: `Owner::class`, a dynamic fetch (`Owner::{$n}`) or a string naming the class (`'Ns\Owner'`, `'Ns\Owner::' . $n`, `'Ns\Owner::NEW_' . $x`, `"Ns\\Owner::$n"`, the same in a heredoc or nowdoc or with a `b` prefix, and with double-quoted escapes such as `\x4B` decoded; a class in the global namespace only when the string starts with a capital, `'Owner'`, or holds `::`) in any PHP file, the class's own included, and the same for a class proven to inherit the constants (`Sub::class`) and, inside the class or one of those, `static::class`, `self::class`, `$this::class`, `__CLASS__`, `get_called_class()`, `get_class($this)`, `get_parent_class()`, `static::{$n}` or `'static::'`, each refused as `unsupported-form`. `static`, `$this` and a trait's `self` count for every class that may stand for them, a base class's `static` included. A string holding one of the class's constants' whole names after `::` reads that constant alone. An instance reaches every constant too (`new \ReflectionObject($k)`, `get_class($k)`, `$k::{$n}`), and where it goes is not followed, so creating one (`new Owner()`, `new static()`), a parameter, property or return type naming the class (which a container autowires), and `$this` handed on or returned inside such a class each keep the declaration. A service that declares its own flag constants and is constructed or injected therefore keeps them. A namespace constant is kept the same way when its name is built at run time: a string that starts its qualified name and holds a backslash (`'Ns\\' . $n`, `"Ns\\$n"`, `'Ns\\NEW_' . $x`), `__NAMESPACE__` inside that namespace, and `get_defined_constants()`, which lists every user constant and so keeps every namespace and global key constant of the run. A Twig, Latte, Smarty or Volt template, a Blade view, a file holding PHP under another suffix, or Symfony configuration with a constant marker keeps every key constant of the class too, refused as `unsupported-form`, when its text holds the class's name followed by `::` and anything but one of its constants' whole names, a static property or a method call (`constant('Ns\\Owner::' ~ name)`, `constant(\Ns\Owner::class . '::' . $name)`, `Owner::{$n}`, `"Ns\\Owner::$n"`), or a quoted string that is the class's qualified name (`'Ns\\Owner' ~ '::' ~ name`, `new ReflectionClass('Ns\Owner')`). It is matched by text, a bare class name by its short name or by an alias the text imports it as (`use Ns\Owner as K`, `@use('Ns\Owner', 'K')`), and the file is never rewritten. Not seen: a template under a plain `.html` suffix (Craft CMS), an inheritance through a class outside the checkout or under Composer's `vendor/`, and a class name assembled from parts |
 | Ruby | A constant assigned exactly the key (`NAME = "key"`, or with `.freeze`) at the top of a file, or directly in the body of a `class` or `module` nested only in other classes and modules (`App::Flags` written as `module App; module Flags` or as `module App::Flags`). `Owner::NAME` with the owner spelled as its full path (`App::Flags::NAME`, `::App::Flags::NAME`), or as the tail of it inside a scope that holds the rest (`Flags::NAME` inside `module App`); bare `NAME` inside the owner reopened in another file, or anywhere for a top-level constant. Ruby looks a constant up through the reader's enclosing scopes and their ancestors before the top level, so a relative spelling is resolved only when nothing in the checkout's Ruby declares a class, module, constant or `autoload` of its first name anywhere else, in a string of Ruby (`module_eval <<~RUBY`) or as a namespace a compact class name implies (`class Admin::Flags::Beta`) included (`Flags::NAME` inside `module Admin` reads `Admin::Flags` when one exists, and `Flags` assigned inside a superclass or an included module wins too), and a bare `NAME` only when nothing else declares a constant of that name. The read is the whole first argument of a `bool_variation(...)` call, or of an accessor you named, called with `.` or with no receiver; ERB templates are rewritten with the Ruby run when `erb` is configured. Left alone, and the declaration kept: a read through `include Flags` or a subclass (`Sub::NAME`, or bare `NAME` in the including class), inside `class << self`, through `&.`, `Object::NAME` or `::NAME`, the name in a string or a symbol (`stub_const('Flags::NAME', ...)`, `const_get(:NAME)`), any assignment of it (`Flags::NAME = ...`), any other mention of it in the declaring file than a bare read there (a second assignment, `const_set`, `private_constant`, `deprecate_constant`, a mutation such as `NAME.replace(...)`), any mention in a view, project file or script that is not `.rb`, `.rake` or `.erb` (`.haml`, `.jbuilder`, `.ruby`, `Rakefile`, `bin/*`) or in YAML holding ERB tags, a file that does not parse, an owner assigned as a constant elsewhere (`Flags = PaidFlags`), a second declaration of the same constant in another file, the owner, or a class or module on its path, reached whole as described below, and a constant in a gem (a directory holding a `.gemspec`) that any other file spells, since code outside the repository may read it. A Ruby constant can be assigned again from any file, so a kept declaration keeps every read of it, each listed as `declaration-kept`. Not seen: a class, module or constant of the owner's name declared outside the repository, such as in a gem the reader's class inherits from |
 | Python | a module-level `NAME = "key"` (annotated, `NAME: str = "key"`, and a plain f-string with nothing to fill in count too), read through `from pkg.keys import NAME` (or `as K`), a relative form (`from .keys import NAME`), `import pkg.keys` (`pkg.keys.NAME`), `import pkg.keys as k` (`k.NAME`) or `from pkg import keys` (`keys.NAME`, `as` alias included). An absolute import is resolved when exactly one file in the checkout ends in `pkg/keys.py` or `pkg/keys/__init__.py`; with two, as in a repository holding two services that each have a `pkg` package, the read is refused. The read is the first argument of `variation(...)` with a `True`/`False` default (positional or `default=`), of `get_boolean_value(...)`, or of an accessor you named. Only an import at the top of the module counts |
@@ -8377,8 +8738,46 @@ package (`build*`, `compile*`, `prepare`, `prepublish*`, `prepack`, and their
 `rimraf` or `madge` around it, every Nx build target (in the package or in
 `nx.json` `targetDefaults`) must use a `tsc` executor, and no bundler config
 may sit in the package's directory or at the root of its workspace (a root
-`vite.*config` that only configures Vitest is fine). Otherwise only fields that
-name a source file directly count. A version range (`^1.2.0`, `*`, `catalog:`) refuses,
+`vite.*config` that only configures Vitest is fine). A package built some other
+way, by a root `tsc -b` say, has no build script of its own that runs `tsc`; name
+it in `built-workspace-packages` to declare that `tsc` builds it from its own
+source, with its own `tsconfig`, before your tests run:
+
+```yaml
+with:
+  workspace-packages: follow
+  built-workspace-packages: |
+    @acme/utils
+    @acme/types
+```
+
+For a named package that declaration stands in for the build script, and every
+other condition here still applies: a non-`tsc` `build*`, `compile*`, `prepare`, `prepublish*` or `prepack` script, a bundler config
+or an Nx bundler target still refuses, and so does a config without a `rootDir`.
+
+The same input declares a plain JavaScript package (one with no `tsconfig` that
+emits): name it to say its committed `.js` files run as they are. Nothing in a
+repository proves that no root `tsc -b`, script, Makefile or CI step rewrites a
+committed JavaScript file, so a package not named here has only its TypeScript
+sources read as themselves. For a named plain JavaScript package, the scripts of its
+own `package.json` are judged by role. A script that runs without anyone asking for it (`preinstall`, `install`, `postinstall`, `prepare`, `prepack`, `prepublish*`, and their `pre`/`post` hooks) or builds (`build*`, `compile*`), and any script it runs through `npm run`, must be exactly a plain `tsc` run (`-p`/`-b` naming a config in the package, no environment variable, no other tool); any other script may also run a test, lint or format tool (Jest, Vitest, Mocha, `node --test`, c8, nyc, AVA, tap, ESLint, Prettier, Biome), a clean (`rimraf`, `rm -rf`), or an `npm run` of such scripts. Each `tsc` run must read only configs of the package's own folder (its `tsconfig.json` must exist) whose `compilerOptions` are all plain type-checking, module, language, JSX, emit-format and output-folder options (`outDir`, `rootDir`, `declarationDir`); any other option (`outFile`, `composite`, `tsBuildInfoFile`, `plugins`, one this does not know), anywhere in the `extends` chain, or a `references` list refuses. A `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pnpmfile.cjs` or `binding.gyp` in the package's own folder refuses as well.
+Anything else (`node scripts/build.js`, `npx …`, a bundler, a copy,
+`postinstall: jest --config …`, `NODE_ENV=production tsc`), or a bundler config
+beside it, refuses: the declaration does not override what the package itself
+shows. A package manager config at the repository root falls under your
+declaration. Generated sources
+are read as they are committed: a code generator that rewrites a source before
+your tests run is not seen. A source outside a config's `rootDir` makes `tsc`
+fail with TS6059; output it writes before the failure is not judged. Any
+package of your repository that installs a command named `tsc` (a `bin` entry,
+a package named `tsc`, or a `directories.bin` folder) refuses, since a script's
+`tsc` may run it.
+It is your word, not a proof: if something else writes the package's build
+output (a bundler run from a root script, a copy step), the removal can be
+wrong. A root script that runs one of the package's own scripts, or passes it
+extra arguments (`npm run build -w @acme/utils -- --outDir .`), falls under the
+declaration the same way. When no build script runs `tsc` and the package is not named in
+`built-workspace-packages`, only fields that name a source file directly count. A version range (`^1.2.0`, `*`, `catalog:`) refuses,
 since the registry's copy may be installed instead, and so does a pattern
 export, a `null` target, a subpath `exports` does not list, fields that
 disagree, a build output that is committed, a config without a `rootDir`, and

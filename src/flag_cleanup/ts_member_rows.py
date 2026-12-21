@@ -63,7 +63,7 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_keys, ts_syntax
+from flag_cleanup import cross_file_keys, source_bytes, ts_syntax
 
 #: The receiver a proven row is recorded under in a wrapper's sibling pairs.
 EACH = "[each]"
@@ -485,15 +485,113 @@ class _Strict:
 
 #: A matcher the file defines may be one the whitelist trusts (`toBe`).
 EXTENDS = re.compile(r"\bexpect\s*\.\s*extend\b")
+#: Any spelling that may reach ``expect.extend``: the bare word.
+_EXTEND_WORD = re.compile(rb"\bextend\b")
+#: The modules a test runner's globals are imported from.
+_RUNNER_MODULES = frozenset({"vitest", "@jest/globals", "bun:test"})
+
+
+def extends_trusted(source: str, language: str) -> bool:
+    """Whether ``source`` may define a matcher the whitelist trusts. A closed
+    whitelist: every occurrence of the word ``extend`` (code, string or
+    comment) must be the property of a plain ``expect.extend({ ... })`` call,
+    ``expect`` the runner's own (a global, or imported by that name from the
+    runner, never bound in the file), whose one argument is an object literal
+    of plain keys (``toBeUUID(received) {...}``, ``toBeIso: fn``,
+    ``"toBeSha": fn``), none of them a trusted matcher. Any other spelling
+    (``expect["extend"]``, a comment inside, an alias, ``.call``, a cast) counts."""
+    data = source.encode("utf-8")
+    words = [m.start() for m in _EXTEND_WORD.finditer(data)]
+    if not words:
+        return False
+    program = ts_syntax._parse(source, language)
+    if not _runner_expect(program):
+        return True
+    harmless: set[int] = set()
+    for node in cross_file_keys.walk(program):
+        if node.type != "call_expression":
+            continue
+        callee, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        if callee is None or arguments is None or callee.type != "member_expression" or _text(callee) != "expect.extend":
+            continue
+        if arguments.type != "arguments" or any(c.type == "comment" for c in arguments.children):
+            continue
+        args = arguments.named_children
+        if len(args) != 1 or args[0].type != "object" or not _plain_new_keys(args[0]):
+            continue
+        harmless.add(callee.child_by_field_name("property").start_byte)
+    return any(word not in harmless for word in words)
+
+
+def _plain_new_keys(literal: Node) -> bool:
+    """Whether every entry of an object literal is a plain key (an identifier
+    or a string of identifier characters) naming no trusted matcher, with no
+    spread, computed key, getter or setter."""
+    for entry in literal.named_children:
+        if entry.type == "comment":
+            continue
+        if entry.type == "pair":
+            key = entry.child_by_field_name("key")
+        elif entry.type == "method_definition":
+            key = entry.child_by_field_name("name")
+            if any(c.type in ("get", "set", "*") for c in entry.children):
+                return False
+        elif entry.type == "shorthand_property_identifier":
+            key = entry
+        else:
+            return False
+        if key is None or key.type not in ("property_identifier", "shorthand_property_identifier", "string"):
+            return False
+        text = _text(key)
+        if key.type == "string":
+            text = text[1:-1]
+        if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", text) or text in _MATCHERS:
+            return False
+    return True
+
+
+def _runner_expect(program: Node) -> bool:
+    """Whether ``expect`` in the file is the runner's: imported from it by that
+    name, or a global no declaration or other import binds."""
+    for node in cross_file_keys.walk(program):
+        if node.type in ("identifier", "shorthand_property_identifier_pattern") and _text(node) == "expect":
+            parent = node.parent
+            if parent is None:
+                continue
+            if parent.type == "import_specifier":
+                statement = parent
+                while statement is not None and statement.type != "import_statement":
+                    statement = statement.parent
+                source = statement.child_by_field_name("source") if statement is not None else None
+                if source is None or _plain_string(source) not in _RUNNER_MODULES or parent.child_by_field_name("alias") is not None:
+                    return False
+                continue
+            if parent.type in _BINDERS and not (
+                parent.type == "variable_declarator" and parent.child_by_field_name("name") != node
+            ) and not (parent.type == "pair_pattern" and parent.child_by_field_name("key") == node):
+                return False
+            if parent.type in ("import_clause", "namespace_import", "function_declaration", "class_declaration"):
+                return False
+    return True
+
+
 #: Hooks that run once per test of the file: one that writes what outlives
 #: it counts the file's tests, which a cut row changes.
 _PER_TEST_HOOKS = frozenset({"afterEach", "beforeEach"})
 
 
+#: Mock methods a per-test hook may call on a mock it made itself.
+_MOCK_METHODS = frozenset({"mockReset", "mockClear", "mockRestore", "mockReturnValue", "mockResolvedValue", "mockImplementation"})
+
+
 def _hooks_see_rows(program: Node) -> bool:
     """Whether a top-level hook of the file can see how many tests ran: any
     ``afterAll``, or an ``afterEach``/``beforeEach`` that writes a name it
-    does not declare."""
+    does not declare, constructs anything, or calls anything but the runner
+    (``vi.restoreAllMocks()``, ``expect(...)``) and a mock method on a mock it
+    made (``fresh.mockReset()``): a function of the file or an import may
+    count."""
+    framework = _Strict(program, frozenset(), set())
     for statement in program.named_children:
         call = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else None
         if call is None or call.type != "call_expression":
@@ -510,17 +608,139 @@ def _hooks_see_rows(program: Node) -> bool:
                         target = target.child_by_field_name("object") or (target.named_children[0] if target.named_children else None)
                     if target is None or target.type != "identifier" or _text(target) not in inside:
                         return True
-                if n.type == "call_expression":
+                if n.type == "new_expression":
+                    return True
+                if n.type == "call_expression" and n.id != call.id:
                     hook_root, hook_members = _root_name(n)
-                    if hook_members and hook_root not in inside and hook_root not in _FRAMEWORK:
-                        return True  # `seen.push(...)`: a member call on module state
+                    if hook_root in ("vi", "jest") and hook_members and framework.framework(hook_root):
+                        continue
+                    if hook_root == "expect" and framework.framework(hook_root):
+                        continue
+                    if hook_root in inside and hook_members and hook_members[-1] in _MOCK_METHODS:
+                        continue
+                    return True  # `bump()`, `seen.push(...)`: may count the file's tests
+    return False
+
+
+#: The words through which a test file may register a lifecycle hook.
+_HOOK_WORDS = re.compile(rb"\b(?:afterAll|afterEach|beforeAll|beforeEach|globalThis|global)\b")
+_HOOK_NAMES = frozenset({"afterAll", "afterEach", "beforeAll", "beforeEach"})
+
+
+def mentions_hooks(source: str) -> bool:
+    """Whether ``source`` names a lifecycle hook or the global object anywhere
+    (code, string or comment)."""
+    return _HOOK_WORDS.search(source.encode("utf-8")) is not None
+
+
+def _hooks_closed(program: Node) -> bool:
+    """Whether every hook the file registers is in the closed form: a
+    top-level ``afterAll|afterEach|beforeAll|beforeEach(...)`` statement
+    calling the runner's hook by its own name. The hook words may appear
+    nowhere else (a nested ``describe``, a block, an ``if``, a member
+    ``globalThis.afterAll``, a binding ``const x = afterAll``), the global
+    object is not named, and no runner module is imported under another name
+    or whole."""
+    if _renames_runner(program):
+        return False
+    allowed: set[int] = set()
+    for statement in program.named_children:
+        named = [c for c in statement.named_children if c.type != "comment"]
+        if statement.type == "expression_statement" and len(named) == 1 and named[0].type == "call_expression":
+            function = named[0].child_by_field_name("function")
+            if function is not None and function.type == "identifier" and _text(function) in _HOOK_NAMES:
+                allowed.add(function.start_byte)
+        elif statement.type == "import_statement":
+            source = statement.child_by_field_name("source")
+            if source is not None and _plain_string(source) in _RUNNER_MODULES:
+                for n in cross_file_keys.walk(statement):
+                    if n.type == "import_specifier" and n.child_by_field_name("alias") is None:
+                        name = n.child_by_field_name("name")
+                        if name is not None:
+                            allowed.add(name.start_byte)
+    data = source_bytes.of(program)
+    return all(m.start() in allowed for m in _HOOK_WORDS.finditer(data))
+
+
+def _file_guards_hold(program: Node) -> bool:
+    """Whether the file defines no matcher (one could be a matcher the
+    whitelist trusts: any ``extend`` word counts, whatever its spelling), its
+    hooks are in the closed form (:func:`_hooks_closed`), and none of them can
+    count its tests (:func:`_hooks_see_rows`)."""
+    data = source_bytes.of(program)
+    return _EXTEND_WORD.search(data) is None and _hooks_closed(program) and not _hooks_see_rows(program)
+
+
+def _runner_own(program: Node, name: str) -> bool:
+    """Whether the ``describe``/``it``/``test`` a table is called on is the
+    runner's own: imported from the runner by that name, or a global the file
+    never binds. A ``test.extend`` fixture's ``it``, a local binding or another
+    module's export may run code around every test, counting them."""
+    strict = _Strict(program, frozenset(), set())
+    if name in strict.imports:
+        return strict.imports[name] in _RUNNER_MODULES
+    return name not in strict.declarations
+
+
+def _independent_ok(callee: str, body: Node, program: Node) -> bool:
+    """Whether a table of objects in a file the customer declared independent
+    may lose a row: the file-level guards hold (:func:`_file_guards_hold`:
+    no matcher defined, every hook in the closed form and counting nothing;
+    the declaration speaks for tests, not hooks), and a suite's body only
+    registers tests (``it(title, fn)``/``test(title, fn)``): what the body
+    runs at collection time runs before every test of the file, which the
+    declaration does not speak for."""
+    if not _file_guards_hold(program):
+        return False
+    if callee in ("it", "test"):
+        return True
+    strict = _Strict(program, frozenset(), set())
+    for statement in body.named_children:
+        if statement.type == "comment":
+            continue
+        named = [c for c in statement.named_children if c.type != "comment"]
+        if statement.type != "expression_statement" or len(named) != 1 or named[0].type != "call_expression":
+            return False
+        function, arguments = named[0].child_by_field_name("function"), named[0].child_by_field_name("arguments")
+        if function is None or function.type != "identifier" or _text(function) not in ("it", "test"):
+            return False
+        if not strict.framework(_text(function)) or arguments is None:
+            return False
+        args = [a for a in arguments.named_children if a.type != "comment"]
+        if len(args) != 2 or _title(args[0]) is None or args[1].type not in _CALLBACKS:
+            return False
+    return True
+
+
+def _renames_runner(program: Node) -> bool:
+    """Whether the file binds a runner module's export under another name, or
+    the module as a whole (``import { afterAll as done }``, ``import * as v``,
+    ``require("vitest")``)."""
+    for node in cross_file_keys.walk(program):
+        if node.type == "import_statement":
+            source = node.child_by_field_name("source")
+            if source is None or _plain_string(source) not in _RUNNER_MODULES:
+                continue
+            for n in cross_file_keys.walk(node):
+                if n.type == "namespace_import" or (n.type == "import_specifier" and n.child_by_field_name("alias") is not None):
+                    return True
+                if n.type == "import_clause" and any(c.type == "identifier" for c in n.named_children):
+                    return True  # a default import
+        elif node.type == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is not None and _text(function) == "require":
+                arguments = node.child_by_field_name("arguments")
+                if arguments is not None and any(
+                    a.type == "string" and _plain_string(a) in _RUNNER_MODULES for a in arguments.named_children
+                ):
+                    return True
     return False
 
 
 def _strict(callback: Node, program: Node, factories: frozenset[str], subscripts: list[Node]) -> bool:
     """:class:`_Strict` over a table of objects' callback, in a file that
     defines no matcher and has no hook counting its tests."""
-    if EXTENDS.search(_text(program)) or _hooks_see_rows(program):
+    if not _file_guards_hold(program):
         return False
     return _Strict(program, factories, {s.id for s in subscripts}).ok(callback)
 
@@ -657,8 +877,14 @@ def _after_ok(found: list[Each], source: str, language: str) -> bool:
     return ts_emptied_tests._only_residue(root.named_children, b"", True) and not ts_emptied_tests._exports(after, language)
 
 
-def analyse(statement: Node, source: str, language: str) -> Each | None:
-    """The :class:`Each` of a statement of exactly the whitelisted shape, else ``None``."""
+def analyse(statement: Node, source: str, language: str, independent: bool = False) -> Each | None:
+    """The :class:`Each` of a statement of exactly the whitelisted shape, else ``None``.
+
+    ``independent``: the file is one the customer named in ``independent-test-files``, whose
+    tests each pass whatever other tests of the file ran before them. A table of objects there
+    may lose a row whatever its tests run (:class:`_Strict` is not asked); the file-level
+    guards still hold, a suite's body may only register tests (:func:`_independent_ok`), and
+    the snapshot check below holds as everywhere."""
     if statement.type != "expression_statement" or statement.parent is None or statement.parent.type != "program":
         return None
     named = [c for c in statement.named_children if c.type != "comment"]
@@ -749,19 +975,26 @@ def analyse(statement: Node, source: str, language: str) -> Each | None:
     frozen = frozenset(factories)
     if not (_nested_tests_take_nothing(body) if loose else _calls_allowed(body, subscripts, frozen)):
         return None
-    cuttable = not loose or _strict(callback, statement.parent, frozen, subscripts)
+    cuttable = not loose or (
+        _runner_own(statement.parent, _text(root))
+        and (
+            _independent_ok(_text(root), body, statement.parent)
+            if independent
+            else _strict(callback, statement.parent, frozen, subscripts)
+        )
+    )
     return Each(
         statement, SCOPE + title, tuple(rows), frozen, frozenset((s.start_byte, s.end_byte) for s in subscripts), literals,
         cuttable,
     )
 
 
-def statements(source: str, language: str, joint: bool = True) -> list[Each]:
+def statements(source: str, language: str, joint: bool = True, independent: bool = False) -> list[Each]:
     """Every whitelisted statement of the file. ``joint``: only when the file
     stays sound with all of them gone (:func:`_after_ok`); without it, each
     cut is checked on its own (:func:`_cut_ok`)."""
     root = ts_syntax._parse(source, language)
-    found = [e for e in (analyse(n, source, language) for n in root.named_children) if e is not None]
+    found = [e for e in (analyse(n, source, language, independent) for n in root.named_children) if e is not None]
     if not joint:
         return found
     return found if found and _after_ok(found, source, language) else []
@@ -807,21 +1040,21 @@ def _objects(each: Each) -> bool:
     return any(row.type == "object" for _n, row in each.rows)
 
 
-def _found(source: str, language: str) -> list[Each]:
+def _found(source: str, language: str, independent: bool = False) -> list[Each]:
     """The statements this module acts on: a table of strings under the joint
     check, a table of objects per cut."""
-    loose = [e for e in statements(source, language, joint=False)]
-    joint = {e.statement.start_byte for e in statements(source, language)}
+    loose = [e for e in statements(source, language, joint=False, independent=independent)]
+    joint = {e.statement.start_byte for e in statements(source, language, independent=independent)}
     return [e for e in loose if _objects(e) or e.statement.start_byte in joint]
 
 
-def row_of(node: Node, source: str, language: str) -> tuple[Each, str] | None:
+def row_of(node: Node, source: str, language: str, independent: bool = False) -> tuple[Each, str] | None:
     """``(statement, name)`` when ``node`` (a string, or its fragment) is a row
     of a whitelisted statement whose scope is the file's only one of that title."""
     literal = node.parent if node.type == "string_fragment" else node
     if literal is None or literal.type != "string":
         return None
-    found = _found(source, language)
+    found = _found(source, language, independent)
     for each in found:
         for (name, _row), span in zip(each.rows, each.literals):
             if span == (literal.start_byte, literal.end_byte):
@@ -833,7 +1066,9 @@ def row_of(node: Node, source: str, language: str) -> tuple[Each, str] | None:
     return None
 
 
-def cut(source: str, language: str, names: frozenset[str], scopes: frozenset[str]) -> tuple[str, list[tuple[str, str]]]:
+def cut(
+    source: str, language: str, names: frozenset[str], scopes: frozenset[str], independent: bool = False
+) -> tuple[str, list[tuple[str, str]]]:
     """``source`` with the rows naming one of ``names`` cut from the statements
     whose scope is in ``scopes``, and what was cut: ``(title, name)`` for a
     row, ``(title, "")`` for a statement left with none."""
@@ -841,7 +1076,7 @@ def cut(source: str, language: str, names: frozenset[str], scopes: frozenset[str
 
     removed: list[tuple[str, str]] = []
     while True:
-        found = _found(source, language)
+        found = _found(source, language, independent)
         counts: dict[str, int] = {}
         for each in found:
             counts[each.scope] = counts.get(each.scope, 0) + 1
@@ -873,6 +1108,18 @@ def cut(source: str, language: str, names: frozenset[str], scopes: frozenset[str
             start, end = target.rows[index - 1][1].end_byte, row.end_byte
         source = (data[:start] + data[end:]).decode("utf-8")
         removed.append((title, name))
+
+
+def removals(cut_rows: list[tuple[str, str]]) -> list:
+    """What :func:`cut` reports, as the run lists it: a row as ``title (row name)``,
+    a statement left with none by its title alone."""
+    from flag_cleanup.mock_stubs import OWN_TEST, Removal
+
+    return [
+        Removal(OWN_TEST, f"{t} (row {n})" if n else t)
+        for t, n in cut_rows
+        if n or not any(x == t and y for x, y in cut_rows)
+    ]
 
 
 def row_subscript(node: Node, source: str, language: str) -> bool:

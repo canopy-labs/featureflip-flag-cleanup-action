@@ -117,6 +117,24 @@ def following(enabled: bool) -> Iterator[None]:
     finally:
         _follow.reset(token)
 
+#: The packages the ``built-workspace-packages`` input names; see :func:`declaring_built`.
+_built: ContextVar[frozenset[str]] = ContextVar("ts_workspace_built", default=frozenset())
+
+
+@contextmanager
+def declaring_built(names) -> Iterator[None]:
+    """The run's ``built-workspace-packages`` input: the workspace packages the
+    customer declares are built by ``tsc`` from their own source, with the
+    package's own ``tsconfig``, before the tests run. For a package named
+    here the declaration stands in for the build script that would say so
+    (:func:`_bundled`); every other check of the mapping still applies."""
+    token = _built.set(frozenset(names))
+    try:
+        yield
+    finally:
+        _built.reset(token)
+
+
 #: The dependency fields a package manager installs from.
 _DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 #: The manifest fields some tool reads as the package's entry.
@@ -193,6 +211,10 @@ class _Checkout:
     #: other than its own (``"flags": "file:../flags"``,
     #: ``"legacy": "workspace:@acme/flags@*"``, ``npm:@acme/flags@1``).
     aliases: dict[str, set[Path]] = field(default_factory=dict)
+    #: Names a dependency installs from a path of the checkout that is no
+    #: package folder this reads (a ``file:`` tarball, a missing folder):
+    #: code of the checkout nothing here can attribute to a source.
+    opaque: set[str] = field(default_factory=set)
     #: The resolver-capable scripts (:mod:`flag_cleanup.ts_resolver_files`).
     capable: frozenset[Path] | None = None
     #: Those capable on their own (rules 1, 2, 4, 5), not only as imported.
@@ -271,6 +293,19 @@ def _checkout(stop: Path) -> _Checkout:
     return found
 
 
+#: Dependency protocols read here (a path or a package of the checkout), or
+#: that fetch from outside it (a registry, a remote git host, a URL); any other
+#: (``git+file:``, ``exec:``, ``patch:``) may install code of the checkout
+#: this does not read.
+_PARSED_PROTOCOLS = frozenset({
+    "file", "link", "portal", "workspace", "npm", "catalog", "jsr",
+    "http", "https", "git", "git+http", "git+https", "git+ssh", "ssh", "github", "gitlab", "bitbucket", "gist",
+})
+#: How a dependency range that is a plain path starts: npm installs it as
+#: ``file:`` of that path.
+_PATH_SPECS = ("./", "../", "/", "~/")
+
+
 def _alias_dependencies(checkout: _Checkout) -> None:
     """Fill :attr:`_Checkout.aliases`: every dependency key whose range
     installs a package of the checkout (by path, or by ``workspace:`` or
@@ -295,13 +330,27 @@ def _alias_dependencies(checkout: _Checkout) -> None:
                 if not isinstance(key, str) or not isinstance(value, str):
                     continue
                 key = key.rsplit(">", 1)[-1].lstrip("*/")  # `a>b`, `**/b`
+                if value.startswith((*_PATH_SPECS, ".")):
+                    value = "file:" + value  # npm reads a plain path (`.vendor/x`, `..`) as `file:`
+                scheme = re.match(r"([A-Za-z][A-Za-z0-9+.-]*):", value)
+                if scheme is not None:
+                    if scheme.group(1).lower() not in _PARSED_PROTOCOLS:
+                        checkout.opaque.add(key)  # `git+file:`, `exec:`, `patch:`: may install code of the checkout
+                        continue
+                    value = scheme.group(1).lower() + value[scheme.end(1):]  # `FILE:` is `file:`
                 targets: list[Path] = []
                 for protocol in ("file:", "link:", "portal:", "workspace:"):
                     if value.startswith(protocol):
                         rest = value[len(protocol) :]
-                        if rest.startswith((".", "/", "~")):
-                            target = Path(os.path.normpath(directory / rest))
-                            targets += [d for d in checkout.manifests if _same(target, d)]
+                        if protocol != "workspace:" or rest.startswith((".", "/", "~")):
+                            # npm reads `file:vendor/x` as `file:./vendor/x`
+                            rest = rest[2:] if protocol == "file:" and rest.startswith("//") else rest
+                            target = Path(os.path.normpath(directory / os.path.expanduser(rest)))
+                            matched = [d for d in checkout.manifests if _same(target, d)]
+                            targets += matched
+                            stop = checkout.stop
+                            if not matched and rest and (stop is None or _inside(target, stop)):
+                                checkout.opaque.add(key)  # a tarball, or no package this reads
                         elif protocol == "workspace:" and re.match(r"@?[^@\s]+@", rest):
                             targets += by_name.get(_without_range(rest), [])
                 if value.startswith("npm:"):
@@ -870,6 +919,23 @@ def _workspace_range(value: object, manifest_dir: Path, directory: Path) -> bool
         if value.startswith(protocol):
             return _same(manifest_dir / value[len(protocol) :], directory)
     return False
+
+
+def _inside(path: Path, directory: Path) -> bool:
+    try:
+        return Path(os.path.normpath(path)).resolve().is_relative_to(directory.resolve())
+    except (OSError, RuntimeError):
+        return True
+
+
+def opaque(name: str, repo_dir: str) -> bool:
+    """Whether a dependency of the checkout installs ``name`` from a path of
+    the checkout this cannot read as a package folder (a ``file:`` tarball,
+    a folder without a ``package.json``)."""
+    from flag_cleanup import source_index
+
+    stop = Path(source_index.checkout_root(repo_dir)).resolve()
+    return name in _checkout(stop).opaque
 
 
 def _same(path: Path, directory: Path) -> bool:
@@ -2405,7 +2471,11 @@ class _Emit:
 
 def _emits(directory: Path, stop: Path) -> list[_Emit]:
     """Where every ``tsconfig*.json``/``jsconfig*.json`` in the package's
-    directory that emits writes its output."""
+    directory that emits writes its output. A config whose ``noEmit`` is in
+    force as ``true`` (through ``extends`` too) writes nothing, so its other
+    output options are not read (a test config's ``"outDir": null``), unless
+    a script names it with a ``--noEmit false`` override
+    (:func:`_emit_forced`)."""
     from flag_cleanup import cross_file_ts as ts
 
     found: list[_Emit] = []
@@ -2415,6 +2485,13 @@ def _emits(directory: Path, stop: Path) -> list[_Emit]:
         chain = _chain(config, stop)
         try:
             no_emit, _ = ts._in_force(chain, "noEmit", False)
+        except ts._Unknown as error:
+            raise _Unknown(str(config)) from error
+        if no_emit is True:
+            if not _emit_forced(config, directory, stop):
+                continue
+            no_emit = False  # the script's run emits under the config's other options
+        try:
             out, out_in = ts._in_force(chain, "outDir", None)
             root, root_in = ts._in_force(chain, "rootDir", None)
             declarations, declarations_in = ts._in_force(chain, "declarationDir", None)
@@ -2441,6 +2518,79 @@ def _emits(directory: Path, stop: Path) -> list[_Emit]:
         out_dir = path(out, out_in)
         found.append(_Emit(out_dir, path(declarations, declarations_in) or out_dir, path(root, root_in)))
     return found
+
+
+def _emits_beside(directory: Path, stop: Path) -> bool:
+    """Whether a ``tsconfig*.json``/``jsconfig*.json`` in the package's
+    directory emits with no ``outDir`` (and not ``emitDeclarationOnly``):
+    ``tsc`` then writes each ``.js`` beside the source it compiles, so a
+    JavaScript file there with a TypeScript sibling is that sibling's
+    output, whatever the checkout commits (:func:`_source_of`)."""
+    from flag_cleanup import cross_file_ts as ts
+
+    for config in sorted(directory.iterdir()):
+        if not (_ANY_CONFIG.match(config.name) and config.is_file()):
+            continue
+        chain = _chain(config, stop)
+        try:
+            no_emit, _ = ts._in_force(chain, "noEmit", False)
+        except ts._Unknown as error:
+            raise _Unknown(str(config)) from error
+        if no_emit is True and not _emit_forced(config, directory, stop):
+            continue  # writes nothing: its other output options are not read
+        try:
+            out, out_in = ts._in_force(chain, "outDir", None)
+            declarations_only, _ = ts._in_force(chain, "emitDeclarationOnly", False)
+        except ts._Unknown as error:
+            raise _Unknown(str(config)) from error  # `"outDir": null` on a config that emits
+        if not isinstance(no_emit, bool) or not isinstance(declarations_only, bool):
+            raise _Unknown(str(config))
+        if out_in is None and not declarations_only:
+            return True
+    return False
+
+
+#: The TypeScript sources ``tsc`` compiles into each JavaScript suffix.
+_COMPILED_FROM = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+
+
+def _sibling_source(path: Path) -> Path | None:
+    """The one TypeScript source beside ``path`` that ``tsc`` compiles into
+    it, or None."""
+    suffix = path.suffix
+    found = [Path(str(path)[: -len(suffix)] + s) for s in _COMPILED_FROM.get(suffix, ())]
+    found = [f for f in found if f.is_file()]
+    return found[0] if len(found) == 1 else None
+
+
+#: A ``tsc`` option that turns emitting back on (``--noEmit false``).
+_EMIT_OVERRIDE = re.compile(r"--noEmit(?:\s+|\s*=\s*)['\"]?false\b", re.IGNORECASE)
+
+
+def _emit_forced(config: Path, directory: Path, stop: Path) -> bool:
+    """Whether a script of the package, or of a ``package.json`` above it up
+    to the checkout root, names ``config`` with a ``--noEmit false``
+    override: that run emits under the config's other options. A manifest
+    that cannot be read counts as one."""
+    current = directory
+    while True:
+        manifest = current / "package.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(_read(manifest) or "")
+            except ValueError:
+                return True
+            scripts = data.get("scripts", {}) if isinstance(data, dict) else None
+            if not isinstance(scripts, dict):
+                return True
+            for command in scripts.values():
+                if not isinstance(command, str):
+                    return True
+                if config.name in command and _EMIT_OVERRIDE.search(command):
+                    return True
+        if current == stop or current.parent == current or not current.is_relative_to(stop):
+            return False
+        current = current.parent
 
 
 def _entry(directory: Path, manifest: dict, subpath: str, stop: Path) -> str:
@@ -2517,7 +2667,12 @@ def _bundled(directory: Path, manifest: dict, stop: Path) -> bool:
     ``project.json``, and ``nx.json`` ``targetDefaults``) a ``tsc`` executor;
     and no bundler config may sit in the package's directory or at the root
     of a workspace holding it, except a ``vite.config`` that only configures
-    Vitest (it imports ``vitest/config`` and nothing runs ``vite``)."""
+    Vitest (it imports ``vitest/config`` and nothing runs ``vite``).
+
+    A package the customer names in ``built-workspace-packages``
+    (:func:`declaring_built`) needs no build of its own saying ``tsc``: the
+    declaration is that evidence. Everything above that could say another
+    tool builds it still refuses."""
     for entry in directory.iterdir():
         if _BUNDLER_CONFIG.match(entry.name) or entry.name.lower().startswith("webpack."):
             return True
@@ -2552,8 +2707,8 @@ def _bundled(directory: Path, manifest: dict, stop: Path) -> bool:
             return True
     # The package's own targets (not `targetDefaults`) can say tsc builds it.
     built = built or any(isinstance(b, dict) and _tsc_executor(b.get("targets", {})) for b in targets[:own])
-    if not built:
-        return True  # no build of the package says it is tsc's
+    if not built and manifest.get("name") not in _built.get():
+        return True  # no build of the package says it is tsc's, and the customer does not either
     return _root_bundler(directory, stop)
 
 
@@ -2757,10 +2912,13 @@ def _leaves(target: object) -> list[str]:
     raise _Unknown(repr(target))
 
 
-def _source_of(directory: Path, leaf: str, emits: list[_Emit], bundled: bool = False) -> str:
+def _source_of(directory: Path, leaf: str, emits: list[_Emit], bundled: bool = False, beside: bool = False) -> str:
     """The source file ``leaf`` (a path in the package) is, or is built from.
     ``bundled``: a bundler may build the package, so only a leaf that is a
-    source file itself counts."""
+    source file itself counts. ``beside``: a config of the package emits
+    beside its sources (:func:`_emits_beside`), so a JavaScript leaf with a
+    TypeScript sibling is that sibling's output, read as the sibling,
+    committed or not (and refused when it is ambiguous)."""
     from flag_cleanup import cross_file_ts as ts
 
     written = leaf[2:] if leaf.startswith("./") else leaf
@@ -2772,6 +2930,15 @@ def _source_of(directory: Path, leaf: str, emits: list[_Emit], bundled: bool = F
     declaration = next((s for s in _DECLARATION_SUFFIXES if path.name.endswith(s)), None)
     resolved = path.resolve()
     under = [e for e in emits if resolved.is_relative_to(e.declarations if declaration else e.out)]
+    if beside and declaration is None and path.suffix in _COMPILED_FROM and not under:
+        found = [Path(str(path)[: -len(path.suffix)] + s) for s in _COMPILED_FROM[path.suffix]]
+        if sum(f.is_file() for f in found) > 1:
+            raise _Unknown(leaf)
+        sibling = _sibling_source(path)
+        if sibling is not None:
+            if bundled and not path.exists():
+                raise _Unknown(leaf)
+            return str(sibling.resolve())  # `tsc` writes this file from it: never read the committed one
     if path.exists():
         if under or not path.is_file():
             raise _Unknown(leaf)  # a committed build output, or a directory
