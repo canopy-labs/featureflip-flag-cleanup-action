@@ -24,6 +24,9 @@ wherever the call can see: an assignment, a parameter, a ``def``, a loop or
 the class body the call sits in directly (a method does not see class-level
 names), an import of the name from elsewhere, or a ``*`` import anywhere in the
 file makes it unresolved. A relative import is never resolved.
+
+TypeScript and JavaScript entries (``src/lib/features#isOn``) are
+:mod:`flag_cleanup.ts_trusted_reads`'s.
 """
 
 from __future__ import annotations
@@ -222,8 +225,11 @@ def python_qualified(call: Node, root: Node, memo: dict[str, str | None]) -> str
     """The qualified name a Python call's callee resolves to through the module's
     imports, or None."""
     function = call.child_by_field_name("function")
-    if function is None:
-        return None
+    return None if function is None else _qualified(function, call, root)
+
+
+def _qualified(function: Node, call: Node, root: Node) -> str | None:
+    """The qualified name ``function``, read at ``call``, resolves to, or None."""
     parts = _dotted(function)
     if parts is None:
         return None
@@ -342,3 +348,20 @@ def python_calls_trusted(
             return False
         seen = True
     return seen
+
+
+def python_hand_off_trusted(path: str, spans, trusted: frozenset[str], repo_dir: str) -> bool:
+    """Whether every reference to the accessor in a hand-off of the key
+    (:class:`flag_cleanup.python_key_reach.HandOff`) resolves to a ``trusted`` name."""
+    from flag_cleanup.wrapper_python import _read, parse
+
+    text = _read(path)
+    if text is None or not spans:
+        return False
+    root = parse(text)
+    for start, end in spans:
+        node = root.descendant_for_point_range(start, end)
+        qualified = _qualified(node, node, root) if node is not None else None
+        if qualified not in trusted or rebound_elsewhere(repo_dir, qualified):
+            return False
+    return True

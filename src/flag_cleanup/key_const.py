@@ -3941,7 +3941,11 @@ _PROFILES.update(
         ),
         "dart": _Profile(
             key_consts=_dart_key_consts,
-            is_reference=lambda n, b, name: _is_named_identifier(n, b, name, ("identifier",)),
+            # `'$NAME'` is its own leaf type. No rule substitutes the short
+            # form, so it is never a removable read.
+            is_reference=lambda n, b, name: _is_named_identifier(
+                n, b, name, ("identifier", "identifier_dollar_escaped")
+            ),
             is_binding=_dart_is_binding,
             is_removable_read=_dart_is_removable_read,
             withholds=_dart_withholds,

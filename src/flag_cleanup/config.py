@@ -763,17 +763,27 @@ def _parse_trusted_accessors(value: str, accessors: tuple[str, ...]) -> tuple[st
     """Split and validate ``FEATUREFLIP_TRUSTED_ACCESSORS``: qualified callables
     (``sentry.features.has``) whose last segment is one of ``accessors``. A name that is
     not qualified, or that names no accessor, would trust nothing, silently."""
-    names = _split_csv(value, default=())
-    invalid = [name for name in names if not _TRUSTED_RE.match(name)]
+    from flag_cleanup import ts_trusted_reads
+
+    names = tuple(_split_csv(value.replace("\n", ","), default=()))
+    ends = {
+        name: ts_trusted_reads.accessor(name) if ts_trusted_reads.is_entry(name) else name.rpartition(".")[2]
+        for name in names
+    }
+    invalid = [
+        name for name in names
+        if (ends[name] is None if ts_trusted_reads.is_entry(name) else not _TRUSTED_RE.match(name))
+    ]
     if invalid:
         raise ConfigError(
             "unsupported FEATUREFLIP_TRUSTED_ACCESSORS value(s): "
             f"{', '.join(repr(name) for name in invalid)}; each must be a qualified "
             "name, the module path and the accessor's name joined by dots "
-            "(`myapp.features.has`)"
+            "(`myapp.features.has`), or, for TypeScript and JavaScript, the module's path from "
+            "the repository root, `#` and the export (`src/lib/features#isOn`)"
         )
     plain = {a.split("[", 1)[0].split("{", 1)[0] for a in accessors}
-    unknown = [name for name in names if name.rsplit(".", 1)[1] not in plain]
+    unknown = [name for name in names if ends[name] not in plain]
     if unknown:
         raise ConfigError(
             "FEATUREFLIP_TRUSTED_ACCESSORS value(s) "

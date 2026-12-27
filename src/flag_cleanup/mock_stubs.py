@@ -1440,6 +1440,31 @@ def _ruby_governed_tests(hook: Node, data: bytes) -> list[Node]:
     return found
 
 
+def _ruby_pin_span(statement: Node, data: bytes) -> tuple[int, int]:
+    """A pin's line, with the ``;`` that parts it from a neighbour on it."""
+    start, end = _line_span(statement, data)
+    after = re.match(rb"[ \t]*;[ \t]*", data[end:])
+    if after:
+        return start, end + after.end()
+    before = re.search(rb"[ \t]*;[ \t]*\Z", data[:start])
+    return (before.start() if before else start), end
+
+
+def _ruby_pin_spans(pins: list[Node], data: bytes) -> list[tuple[int, int]]:
+    """:func:`_ruby_pin_span` of each of one hook's ``pins``, in order. Two
+    neighbours on a line both claim the ``;`` between them: the first keeps
+    it, and gives up the one before it instead, which would be left over."""
+    spans = [_ruby_pin_span(p, data) for p in pins]
+    order = sorted(range(len(spans)), key=lambda i: spans[i])
+    for left, right in reversed(list(zip(order, order[1:]))):
+        if spans[right][0] < spans[left][1]:
+            spans[right] = (spans[left][1], spans[right][1])
+            before = re.search(rb"[ \t]*;[ \t]*\Z", data[: spans[left][0]])
+            if before:
+                spans[left] = (before.start(), spans[left][1])
+    return spans
+
+
 def _ruby_pinned_hooks(
     statements: list[Node], data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool
 ) -> tuple[list[Node], list[tuple[int, int, Removal]]]:
@@ -1476,7 +1501,11 @@ def _ruby_pinned_hooks(
         if len(body) == len(pins):
             spans.append((_with_leading_comments(hook, data), hook.end_byte, Removal(STUB, " ".join(_text(pins[0][0], data).split()))))
         else:
-            spans += [(*_line_span(s, data), Removal(STUB, " ".join(_text(s, data).split()))) for s, _, _ in pins]
+            lines = [s for s, _, _ in pins]
+            spans += [
+                (*span, Removal(STUB, " ".join(_text(s, data).split())))
+                for s, span in zip(lines, _ruby_pin_spans(lines, data))
+            ]
     return decided, spans
 
 
@@ -1485,6 +1514,115 @@ def _ruby_block_body(call: Node) -> Node | None:
     if block is None:
         return None
     return next((c for c in block.named_children if c.type in ("body_statement", "block_body")), None)
+
+
+def ruby_left_pins(
+    source: str, flag_key: str, treatment: bool, accessors: tuple[str, ...], spellings: tuple[str, ...]
+) -> tuple[list[str], list[str]]:
+    """``(pins, tests)`` of one Ruby spec that the removal does not clean up,
+    for the pull request to name: under a ``before`` of the removed value, a
+    group with a test pinning the kept one is left whole when it is the hook's
+    own or sits below it. ``tests`` are its examples with no pin of the kept
+    value around them, ``pins`` the hooks of a nested group, which stay in the
+    file. Reads only; nothing here edits."""
+    reads = "|".join(re.escape(n) for n in sorted(_RUBY_FLAG_READ_CALLEES | set(accessors), key=len, reverse=True))
+    profile = _PROFILES["ruby"]
+    data = source.encode("utf-8")
+    root = profile.parse(source, "ruby")
+    consts = [k.name for k in key_const.key_consts(root, data, "ruby", flag_key)]
+    key = _ruby_key(flag_key, [*consts, *spellings])
+    symbol = rf"(?::(?:{reads})|['\"](?:{reads})['\"])"
+    mention = re.compile(
+        rf"{_FLIPPER}\s*(?:\.\s*\w+\s*\(?\s*{key}|\[\s*{key})"
+        rf"|\b(?:receive|have_received|stubs|expects)\(\s*{symbol}\s*\)[\s\S]*?{key}"
+    )
+    if not mention.search(source):
+        return [], []
+    patterns = [(kind, re.compile(p)) for kind, p in _flipper_patterns(key, reads)]
+    kept = "true" if treatment else "false"
+    removed = "false" if treatment else "true"
+
+    def own_group(statement: Node) -> Node | None:
+        """The group ``statement`` is written in, when no example holds it."""
+        test = _enclosing_test(statement, profile, data)[0]
+        return test if test is not None and _ruby_callee(test, data) in _RUBY_GROUP_CALLEES else None
+
+    values: list[tuple[Node, str]] = []
+    for statement in _statements(root, data, profile, lambda text: mention.search(text) is not None):
+        kind, value, _ = _recognise(_text(statement, data), patterns)
+        if kind == STUB and value is not None:
+            values.append((statement, value))
+    # A write after a test's code, or in an after-hook, is a reset. One written
+    # in a group but in none of its examples (a hook, a `let!`, a helper) sets
+    # the flag for them, wherever in its body it sits.
+    keeping = [
+        s for s, v in values
+        if v == kept and (
+            _ruby_enclosing_hook(s, data, direct=True) is not None
+            or not _in_ruby_after_hook(s, data) and (own_group(s) is not None or not _ruby_trailing_reset(s, data))
+        )
+    ]
+
+    def holds(node: Node) -> bool:
+        return any(node.start_byte <= s.start_byte and s.end_byte <= node.end_byte for s in keeping)
+
+    def red(group: Node) -> list[str]:
+        """The examples of ``group`` no pin of the kept value reaches."""
+        if any(own_group(s) == group for s in keeping):
+            return []
+        found: list[str] = []
+        for test in _ruby_governed_tests_of(group, data):
+            if _ruby_callee(test, data) in _RUBY_GROUP_CALLEES:
+                found += red(test)
+            elif not holds(test):
+                found.append(_ruby_test(test, data) or "")
+        return found
+
+    pins: list[str] = []
+    tests: list[str] = []
+    for statement, value in values:
+        hook = _ruby_enclosing_hook(statement, data, direct=True)
+        if value != removed or hook is None:
+            continue
+        group = _enclosing_test(hook[0], profile, data)[0]
+        if group is not None:
+            if _ruby_callee(group, data) in _RUBY_GROUP_CALLEES and holds(group):
+                pins.append(" ".join(_text(statement, data).split()))
+                tests += red(group)
+            continue
+        for test in _ruby_governed_tests(hook[0], data):
+            if _ruby_callee(test, data) in _RUBY_GROUP_CALLEES and holds(test):
+                tests += red(test)
+    return list(dict.fromkeys(pins)), list(dict.fromkeys(tests))
+
+
+def _ruby_governed_tests_of(group: Node, data: bytes) -> list[Node]:
+    """The outermost tests inside the group ``group``."""
+    found: list[Node] = []
+    stack = list(group.children)
+    while stack:
+        node = stack.pop(0)
+        if _ruby_test(node, data) is not None:
+            found.append(node)
+            continue
+        stack = list(node.children) + stack
+    return found
+
+
+def _ruby_enclosing_hook(statement: Node, data: bytes, direct: bool = False):
+    """For a line written directly in a ``before``/``setup``: the group the
+    hook belongs to, or with ``direct`` a ``(hook,)`` pair; else ``None``."""
+    body = statement.parent
+    if body is None or body.parent is None:
+        return None
+    holder = body.parent
+    hook = holder.parent if holder.type in ("do_block", "block") else holder
+    if not (
+        hook.type == "call" and _ruby_callee(hook, data) in _RUBY_BEFORE_HOOKS
+        or hook.type == "method" and _text(hook.child_by_field_name("name"), data) == "setup"
+    ):
+        return None
+    return (hook,) if direct else _enclosing_test(hook, _PROFILES["ruby"], data)[0]
 
 
 #: Blocks a Flipper write may sit in and still say which branch its test runs.
@@ -3742,7 +3880,12 @@ def _apply(
     # A shared helper the parameter was passed on to builds the same fake.
     spans += [(start, end, kept_literal) for _, pin, _ in live for start, end in pin.forwards]
     spans += extra
-    spans.sort(key=lambda span: span[0])
+    spans.sort(key=lambda span: (span[0], -span[1]))
+    if language == "ruby":
+        outermost = _outermost_spans(spans)
+        if outermost is None:
+            return source, []
+        spans = outermost
     result = source
     # Last first, so every earlier span's offsets still hold. A line and a test
     # take the same treatment: whole lines, plus the blank line that would be
@@ -3787,6 +3930,20 @@ def _apply(
         for call, name in rebuilt
         if not any(t.start_byte <= call.start_byte < t.end_byte for t in deleted)
     ]
+
+
+def _outermost_spans(spans: list[tuple]) -> list[tuple] | None:
+    """``spans`` (sorted by start, longest first) without those another one
+    holds: every source of deletions is cut once. ``None`` when two only
+    partly overlap, since cutting one would move the other's bytes."""
+    kept: list[tuple] = []
+    for span in spans:
+        if kept and span[0] < kept[-1][1]:
+            if span[1] > kept[-1][1]:
+                return None
+            continue
+        kept.append(span)
+    return kept
 
 
 def _cs_class_pins(

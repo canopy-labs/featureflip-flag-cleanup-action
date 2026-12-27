@@ -688,7 +688,8 @@ def _directives(source: str, language: str) -> list[tuple[bool, int, int, int, i
                     child.start_point[0],
                     child.start_point[1] - indent,
                     end,
-                    data[child.start_byte : child.end_byte],
+                    # Without its `;`, which can stand on the next line.
+                    data[child.start_byte : child.end_byte].rstrip(b"; \t\r\n"),
                 )
             )
     return found

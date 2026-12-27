@@ -68,7 +68,7 @@ without naming the accessor (NSubstitute's ``ReceivedCalls()``, Moq's
 ``Invocations``, FakeItEasy's ``Fake.GetCalls``, asserted directly or through
 FluentAssertions), which then counts one fewer; a call in ``Received.InOrder``; an any-key Moq setup that a
 ``VerifyAll()`` (or ``Verifiable()`` with ``Verify()``, a ``MockRepository``,
-an undeclared base class) may check; and any other any-key answer, a
+an undeclared base class) may check, in another file too (:mod:`flag_cleanup.cs_moq_reach`); and any other any-key answer, a
 Moq setup's too, unless it is ONE value written in the same statement (a literal, or a parameter or
 local written ``bool``) whose result is neither kept nor chained on (a
 callback, a method group or a later ``AndDoes`` may keep a count the test
@@ -136,7 +136,7 @@ def apply(
     of ``accessors`` with any key that only the reads this run folds can have
     satisfied, recording each edit in ``stub_pass``; the ones it cannot
     decide, as ``{path: ["line N: …"]}``, for the run to refuse."""
-    from flag_cleanup import git_ops
+    from flag_cleanup import cs_moq_reach, git_ops
 
     names = sorted({a.rsplit(".", 1)[-1] for a in accessors if a}, key=len, reverse=True)
     if not names:
@@ -186,6 +186,8 @@ def apply(
     expectations = _Expectations(root)
     #: ``(path, accessor, line, text, why)``: what refuses whenever this flag's reads of the accessor go.
     held: list[tuple[str, str, int, str, str]] = []
+    #: Moq setups for any key that nothing in their own file or bases verifies: ``(path, accessor, call, text, bytes)``.
+    setups: list[tuple[str, str, Node, str, bytes]] = []
     for path, text in sorted(texts.items()):
         data = text.encode("utf-8")
         tree = mock_stubs._PROFILES["csharp"].parse(text, "csharp")
@@ -227,6 +229,8 @@ def apply(
                         "answers it with something other than one literal written in the same statement, or its "
                         "setup is kept or chained on, so whether it counts the call this removal deletes cannot be told"
                     )
+                if why is None and how == "moq":
+                    setups.append((path, accessor, call, " ".join(_text(_statement_of(holder), data).split()), data))
                 if why is not None:
                     statement = _statement_of(holder)
                     held.append((path, accessor, call.start_point[0] + 1, " ".join(_text(statement, data).split()), why))
@@ -273,6 +277,11 @@ def apply(
     for path, accessor, line, shown, why in held:
         if accessor in reads_this:
             unresolved.setdefault(path, []).append(f"line {line}: `{shown}` {why}")
+    reach = cs_moq_reach.Reach(expectations.texts(), root) if any(s[1] in reads_this for s in setups) else None
+    for path, accessor, call, shown, data in setups:
+        why = reach.why(path, call, data) if reach is not None and accessor in reads_this else None
+        if why is not None:
+            unresolved.setdefault(path, []).append(f"line {call.start_point[0] + 1}: `{shown}` {why}")
     if reads_this:
         # A count of every call a double received names no accessor: it
         # counts the reads this removal deletes unless its double cannot be

@@ -1235,8 +1235,6 @@ class KeyProfile:
     def key_receivers(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]) -> frozenset[str] | None:
         """The annotated classes of the receivers of ``path``'s calls of ``accessor`` handed
         the key, or None when one is a bare call or resolves to no annotated class."""
-        from flag_cleanup import key_proof
-
         text = _read(path)
         if text is None:
             return None
@@ -1261,18 +1259,62 @@ class KeyProfile:
             positional = [c for c in _call_items(node) if c.type != "keyword_argument"]
             if not any(p < len(positional) and _hands_key_py(positional[p], key, constants, names) for p in positions):
                 continue
-            receiver = function.child_by_field_name("object")
-            definition = node.parent
-            while definition is not None and definition.type != "function_definition":
-                definition = definition.parent
-            if receiver is None or definition is None:
+            kind = self._receiver_kind(path, function)
+            if kind is None:
                 return None
-            at = key_proof.Declaration(path, 0, (), (), definition.child_by_field_name("body"), definition)
-            found = self._resolve(receiver, at)
-            if found is None or found[0] is None:
-                return None
-            kinds.add(found[0])
+            kinds.add(kind)
         return frozenset(kinds)
+
+    def _receiver_kind(self, path: str, function: Node) -> str | None:
+        """The annotated class of the object ``function`` (``x.accessor``) is read from."""
+        from flag_cleanup import key_proof
+
+        receiver = function.child_by_field_name("object")
+        definition = function.parent
+        while definition is not None and definition.type != "function_definition":
+            definition = definition.parent
+        if receiver is None or definition is None:
+            return None
+        at = key_proof.Declaration(path, 0, (), (), definition.child_by_field_name("body"), definition)
+        found = self._resolve(receiver, at)
+        return found[0] if found is not None else None
+
+    def hand_off_site(
+        self, path: str, spans, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]
+    ) -> tuple[frozenset[int], frozenset[int], frozenset[str] | None]:
+        """What :func:`key_proof.key_refusal` is asked of a call that may hand the key on in
+        another value (:class:`python_key_reach.HandOff`, ``spans`` its references to the
+        accessor): ``(positions, argument counts, receivers)``, as :meth:`key_calls` and
+        :meth:`key_receivers` answer them for a call they see handed the key. A position
+        they do see it handed at is left out: that call is judged already."""
+        text = _read(path)
+        if text is None or not spans:
+            return positions, frozenset(), None
+        root = parse(text)
+        names = python_locals.Lazy(path, text)
+        arities: frozenset[int] = frozenset()
+        kinds: set[str | None] = set()
+        for start, end in spans:
+            function = root.descendant_for_point_range(start, end)
+            if function is None:
+                return positions, frozenset(), None
+            kinds.add(self._receiver_kind(path, function) if function.type == "attribute" else None)
+            call = function.parent
+            if len(spans) > 1 or call is None or call.type != "call" or call.child_by_field_name("function") != function:
+                continue  # handed on as a value: any argument count
+            items = _call_items(call)
+            if not any(c.type in ("list_splat", "dictionary_splat") for c in items):
+                arities = frozenset({len(items)})
+            name = function.child_by_field_name("attribute") if function.type == "attribute" else function
+            if name is None or _text(name) != accessor:
+                continue
+            if any(_hands_key_py(value, key, constants, names) for value in _keyword_values(items)):
+                return frozenset(), arities, None
+            positional = [c for c in items if c.type != "keyword_argument"]
+            positions = frozenset(
+                p for p in positions if not (p < len(positional) and _hands_key_py(positional[p], key, constants, names))
+            )
+        return positions, arities, None if None in kinds else frozenset(k for k in kinds if k is not None)
 
     def value_bindings(self, repo_dir: str, name: str) -> list[tuple[str, int]]:
         """Assignments of ``name`` at module or class level, or to ``self.<name>``: a lambda,

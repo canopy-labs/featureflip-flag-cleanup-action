@@ -84,6 +84,9 @@ ENUM_UNPROVEN = "enum-unproven"
 #: A use of the whole enum (iteration, a name lookup, a class literal) that can
 #: reach an entry without spelling it. Reported, never a reason to refuse.
 ENUM_DYNAMIC = "enum-dynamic"
+#: Code of this repository writes the REMOVED value for the entry, into a map
+#: an accessor may read it from: its reads are not the flag's value alone.
+ENTRY_WRITTEN = "entry-written"
 #: Not a refusal: an entry whose every read was folded, left in place.
 KEPT = "kept"
 #: Not a refusal either: an entry some refusal names, reported at its own
@@ -93,6 +96,10 @@ LEFT = "left"
 #: another declaration can stand in for it, so no read through it was judged
 #: and none is listed.
 LEFT_COMPETING = "left-competing"
+#: A test's provider override of a removed flag, carried with the enum findings.
+TEST_OVERRIDE = "test-override"
+#: The same, dropped by the run: it set the kept value and nothing reads it.
+TEST_OVERRIDE_DROPPED = "test-override-dropped"
 
 
 @dataclass(frozen=True)
@@ -188,6 +195,7 @@ class Refusal:
     #: enumeration, a spread into a new object, ``typeof``): it names the use
     #: and voids nothing. Every other escape of a mutable owner may rewrite
     #: the entry, and voids its reads (:attr:`KeyDeclaration.mutable_owner`).
+    #: Likewise a Dart doc comment linking to an enum entry, which stays.
     harmless: bool = field(default=False, compare=False)
     #: C#: the key's text, when the mention is the key of a call DESCRIBED to a
     #: mock (``Setup(x => x.IsEnabled(Keys.X))``), an expression tree no reader
@@ -931,6 +939,9 @@ def _line_of(path: str, needle: str) -> tuple[int, str]:
 #: (Dart's entry NAMED like the key). Unset outside one, where such a profile
 #: reports what it cannot judge.
 RESOLVING: ContextVar[tuple[str, frozenset[str]] | None] = ContextVar("resolving", default=None)
+#: The value the flag is being removed as while :func:`resolve` runs; None when
+#: its caller did not say.
+REMOVED_AS: ContextVar[bool | None] = ContextVar("removed_as", default=None)
 
 
 def resolve(
@@ -943,12 +954,15 @@ def resolve(
     treatment: bool | None = None,
 ) -> Resolution:
     """Which files read the declarations ``key_files`` hold, and which
-    declarations may go: :func:`_resolve`, with :data:`RESOLVING` set."""
+    declarations may go: :func:`_resolve`, with :data:`RESOLVING` and
+    :data:`REMOVED_AS` set."""
     accessors = tuple(accessors)
     token = RESOLVING.set((repo_dir, frozenset(accessors)))
+    removed_as = REMOVED_AS.set(treatment)
     try:
         return _resolve(repo_dir, language, flag_key, key_files, accessors, treatment=treatment)
     finally:
+        REMOVED_AS.reset(removed_as)
         RESOLVING.reset(token)
 
 
@@ -2029,7 +2043,7 @@ def still_mentions(
         # Its mentions stay with the kept declaration; only a read left unfolded counts.
         judge = profile.reads_beside_mentions
     reads, refused = judge(resolved, source, visible, frozenset(accessors), repo_dir)
-    return bool(reads or refused)
+    return bool(reads or any(not r.harmless for r in refused))
 
 
 def enum_findings(resolution: Resolution) -> tuple[Refusal, ...]:

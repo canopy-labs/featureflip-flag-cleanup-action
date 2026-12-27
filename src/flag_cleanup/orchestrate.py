@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, trusted_sources, ts_isolation, ts_key_mocks, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, python_key_reach, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, trusted_sources, ts_isolation, ts_key_calls, ts_key_mocks, ts_trusted_reads, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -484,11 +484,13 @@ def run(
             config.test_setters
         ), ts_key_names.declaring(config.code_keys()), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), ts_workspace.declaring_built(config.built_workspace_packages), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
+        ), ts_workspace.declaring_built(config.built_workspace_packages), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_trusted_reads.declaring(config.trusted_accessors), ts_key_mocks.isolating(
             config.isolated_test_mocks
         ), ts_isolation.declaring(config.isolated_test_files), ts_isolation.declaring_independent(
             config.independent_test_files
         ):
+            for entry, why in ts_trusted_reads.unresolved(config.directories, config.languages, config.trusted_accessors):
+                logger.warning("trusted-accessors entry %r trusts nothing: %s", entry, why)
             proposed = 0
             for candidate in resolved_client.removal_candidates(
                 config.org, config.project, config.staleness
@@ -2158,9 +2160,14 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
     def root_of(path: str) -> str:
         return next((r for r in roots if os.path.abspath(path).startswith(os.path.abspath(r) + os.sep)), roots[0])
 
-    def refuse(path: str, name: str, finding) -> None:
+    def refuse(path: str, name: str, finding, hand_off=None) -> None:
+        reads = (
+            f"reads the flag through `{name}`"
+            if hand_off is None
+            else f"line {hand_off.line} may hand the flag's key to `{name}` in a form that cannot be folded (`{hand_off.snippet}`)"
+        )
         reasons[path] = (
-            f"reads the flag through `{name}`, and the declaration at {os.path.relpath(finding.path)}:{finding.line} "
+            f"{reads}, and the declaration at {os.path.relpath(finding.path)}:{finding.line} "
             f"{finding.why}, so the call may not return this flag's value"
         )
 
@@ -2216,6 +2223,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
         read = {root: _language_sources(root, suffixes) for root in roots}
         # The files whose names an operand of the language can spell, every checkout's.
         constant_sources: list[tuple[str, str]] | None = None
+        reach: python_key_reach.Reach | None = None
         held_cache: dict = {}  # (the same files and key for this flag's whole pre-check)
         for root in roots:
             version, texts = read[root]
@@ -2244,6 +2252,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                     continue
                 word = re.compile(rf"(?<!\w){re.escape(name)}(?![\w$])")
                 called = _CALL_SPELLINGS[language](name)
+                holders: dict[str, frozenset[str]] = {}  # path -> the names it hands the key by
                 for path, text in [(p, t) for p, t in texts if name in t and word.search(t)]:
                     if path in reasons or root_of(path) != root or not os.path.exists(path):
                         continue  # (a file an earlier flag's removal deleted calls nothing)
@@ -2264,6 +2273,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                         held = frozenset(key_holders_among(constant_sources, code_key, opaque, held_cache))
                         if held:
                             calls = profile.key_calls(path, name, code_key, held, at)
+                    holders[path] = held
                     if calls is not None and not calls:
                         continue
                     if calls is None and called is not None and not called.search(text):
@@ -2295,6 +2305,40 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                         )
                         if finding is not None:
                             refuse(path, name, finding)
+                            break
+                if language != "python" or reasons:
+                    continue  # (a flag already refused is not searched further)
+                # The key also reaches a call inside another value: a dictionary's entry, a
+                # `partial`, a splat, a `parametrize` list.
+                if reach is None:
+                    reach = python_key_reach.Reach(
+                        [pair for r in roots for pair in read[r][1]],
+                        code_key,
+                        frozenset(spelled),
+                        lambda p, judge=profile: judge.is_test(p, root_of(p)),
+                    )
+                for path, text in [(p, t) for p, t in texts if name in t and word.search(t)]:
+                    if path in reasons or root_of(path) != root or not os.path.exists(path):
+                        continue
+                    test_caller = profile.is_test(path, root)
+                    context = failing["test" if test_caller else "production"]
+                    if not unparsed and not any(profile.visible(path, d) for d in context):
+                        continue
+                    for hand_off in reach.hand_offs(path, text, name, at):
+                        if trusted and trusted_accessors.python_hand_off_trusted(path, hand_off.accessors, trusted, root):
+                            continue
+                        left, arities, kinds = profile.hand_off_site(
+                            path, hand_off.accessors, name, code_key, holders.get(path, frozenset()), at
+                        )
+                        if not left:
+                            continue  # a call the loop above judged
+                        finding = key_proof.key_refusal(
+                            profile, root, name, left, arities, test_caller=test_caller, caller=path,
+                            # The memo is per caller, and one file's calls differ in receiver.
+                            version=(version, kinds), receivers=lambda k=kinds: k, flag_key=code_key,
+                        )
+                        if finding is not None:
+                            refuse(path, name, finding, hand_off)
                             break
     if not reasons:
         return
@@ -2938,6 +2982,14 @@ def _warn_on_unprocessed_references(
             flag_key,
             "; ".join(f"{show(path)}: {text}" for path, text in sorted_out.wildcard_stubbed),
         )
+    if sorted_out.kept_assertions:
+        logger.warning(
+            "%d test assertion(s) expect a call with the text of flag %r and were kept, because the call each "
+            "matches is another function's; run them: %s",
+            len(sorted_out.kept_assertions),
+            flag_key,
+            "; ".join(f"{show(path)}:{line}: {text}" for path, line, text in sorted_out.kept_assertions),
+        )
     unprocessed = _not_comment_only(unprocessed, sorted_out)
     if unprocessed and "go" in config.languages:
         # A Go accessor named without its key's index reads the key first or
@@ -2985,6 +3037,8 @@ def sort_residue(
         generated_spelled=generated_spellings(config, flag_key),
         wildcard_stubbed=wildcard_stub_lines(config, diff),
         refusals=refusal_lines(config, diff),
+        kept_assertions=ts_key_calls.reported(flag_key) if diff else (),
+        unused_trust=ts_trusted_reads.notes(config.directories, config.languages, config.trusted_accessors),
     )
 
 

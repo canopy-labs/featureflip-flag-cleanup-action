@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Callable
 
 from tree_sitter import Node
 
@@ -247,7 +248,10 @@ def _assertion_root(call: Node) -> str | None:
     return None
 
 
-def called_with_key(source: str, language: str, key: str, names: frozenset[str] = frozenset()) -> list[str]:
+def called_with_key(
+    source: str, language: str, key: str, names: frozenset[str] = frozenset(),
+    unrelated: Callable[[Node], bool] | None = None,
+) -> list[str]:
     """Each assertion in ``source`` that something was called with the key
     (the literal, or a constant holding it: ``names``, or a ``const`` of the
     file): a called-with matcher whose arguments spell it
@@ -255,7 +259,9 @@ def called_with_key(source: str, language: str, key: str, names: frozenset[str] 
     'k')``, ``calledOnceWithMatch``), or an ``expect``/``expect.soft``/``assert``
     statement that reads a mock's recorded calls (``m.mock.calls``, directly or
     through a name bound to them) and spells the key. A ``.not`` called-with
-    matcher is not one: it passes once nothing makes the call."""
+    matcher is not one: it passes once nothing makes the call. ``unrelated``
+    is asked of each called-with matcher, and one it proves is about something
+    other than the flag (:mod:`flag_cleanup.ts_key_calls`) is left out."""
     if language not in ("ts", "tsx", "js") or (key not in source and not any(n in source for n in names)):
         return []
     found: list[str] = []
@@ -275,6 +281,8 @@ def called_with_key(source: str, language: str, key: str, names: frozenset[str] 
             subject = function.child_by_field_name("object")
             if label is not None and _CALLED_WITH.match(_text(label)) and not _negated(subject):
                 hit = _spells_key(arguments, key, names)
+                if hit and unrelated is not None and unrelated(node):
+                    continue
         if not hit and (node.parent is None or node.parent.type not in ("member_expression", "call_expression")):
             # The outermost call of an assertion statement: `expect(…).x.y(…)`,
             # `expect.soft(…)…`, `assert.deepStrictEqual(…)`, `assert(…)`. A

@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1544,6 +1545,23 @@ def _registration(plan: Plan, site: _Site, path: str, node: Node, data: bytes) -
 # Applying a plan
 
 
+class _Applied(mock_stubs.Prepass):
+    """The plan's text edits, and the files it deleted whole: undoing the pass
+    writes both back, so a run that fails later leaves nothing deleted."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        #: path -> ``(text, mode)`` of each file deleted whole.
+        self.deleted: dict[str, tuple[str, int]] = {}
+
+    def restore_all(self) -> None:
+        super().restore_all()
+        for path, (text, mode) in self.deleted.items():
+            mock_stubs._write_exact(path, text)
+            os.chmod(path, mode)
+        source_index.remember(self.deleted)
+
+
 def apply(
     plan: Plan,
     repo_dir: str,
@@ -1565,7 +1583,7 @@ def apply(
 
     gate_set = {str(Path(p).resolve()) for p in gate_paths}
     edited = plan.edited()
-    prepass = mock_stubs.Prepass("csharp", flag_key, False, tuple(accessors), repo_dir=repo_dir)
+    prepass = _Applied("csharp", flag_key, False, tuple(accessors), repo_dir=repo_dir)
     prepass.removed_a_read = True  # the gate is a read of the key, and it goes
 
     def write(path: str) -> None:
@@ -1580,14 +1598,26 @@ def apply(
     last = [p for p in sorted(edited) if str(Path(p).resolve()) in gate_set]
     whole_first = [p for p in plan.deleted_files() if str(Path(p).resolve()) not in gate_set]
     whole_last = [p for p in plan.deleted_files() if str(Path(p).resolve()) in gate_set]
-    for path in first:
-        write(path)
-    gone = file_deletion.delete([], whole_first, Rewrite)
-    if between is not None:
-        between()
-    for path in last:
-        write(path)
-    gone = file_deletion.delete(gone, whole_last, Rewrite)
+
+    def delete(gone: list, whole: list[str]) -> list:
+        prepass.deleted.update(
+            {str(Path(p).resolve()): (mock_stubs._read_exact(p), stat.S_IMODE(os.stat(p).st_mode)) for p in whole}
+        )
+        return file_deletion.delete(gone, whole, Rewrite)
+
+    try:
+        for path in first:
+            write(path)
+        gone = delete([], whole_first)
+        if between is not None:
+            between()
+        for path in last:
+            write(path)
+        gone = delete(gone, whole_last)
+    except BaseException:
+        # The caller doesn't have this pass yet, so nobody else can undo it.
+        prepass.restore_all()
+        raise
     for path, rows in plan.rows.items():
         prepass.removals[path] = [mock_stubs.Removal(kind, text) for kind, text in rows]
     return prepass, gone

@@ -160,7 +160,9 @@ def inline_literal_bindings(
     return after  # pragma: no cover - bounded by the number of bindings
 
 
-def _literal_binding_names(source: str) -> set[tuple[tuple[str, ...], str]] | None:
+# Cached: one file's `before` is asked about once per rewrite of it.
+@lru_cache(maxsize=4)
+def _literal_binding_names(source: str) -> frozenset[tuple[tuple[str, ...], str]] | None:
     """``(scope path, name)`` for each name ``source`` already binds to a
     boolean literal; ``None`` if unparseable.
 
@@ -173,11 +175,11 @@ def _literal_binding_names(source: str) -> set[tuple[tuple[str, ...], str]] | No
         tree = python_view.parse(source)
     except (SyntaxError, ValueError):
         return None
-    return {
+    return frozenset(
         (path, binding[0])
         for node, path, _owner in _scoped_statements(tree)
         if (binding := _literal_binding(node)) is not None
-    }
+    )
 
 
 #: The ``ast`` nodes that open a scope a plain assignment can sit in directly.
@@ -248,7 +250,7 @@ def _literal_binding(node: ast.AST) -> tuple[str, bool] | None:
 
 
 def _inline_once(
-    source: str, preexisting: set[tuple[tuple[str, ...], str]], marker: str | None = None
+    source: str, preexisting: frozenset[tuple[tuple[str, ...], str]], marker: str | None = None
 ) -> str | None:
     """Inline the first eligible binding; ``None`` if there is none.
 
@@ -256,8 +258,8 @@ def _inline_once(
     after it, so a batch of edits computed against the original text would be
     stale for every edit after the first.
     """
-    analysis = _Analysis.of(source)
-    if analysis is None:  # pragma: no cover - Gate 1 owns unparseable input
+    analysis = _Analysis.of(source, preexisting)
+    if analysis is None:
         return None
     for node, name, value, owner in analysis.candidates(preexisting):
         if analysis.refusal(name, node, owner) is not None:
@@ -669,6 +671,19 @@ def unresolved_bindings(before: str, after: str) -> list[tuple[str, int, str]]:
     return found
 
 
+def _new_literal_bindings(
+    statements: list[tuple[ast.AST, tuple[str, ...], ast.AST]],
+    preexisting: frozenset[tuple[tuple[str, ...], str]],
+) -> list[tuple[ast.AST, str, bool, ast.AST]]:
+    """``(node, name, value, owner)`` for each literal binding not in ``preexisting``."""
+    return [
+        (node, binding[0], binding[1], owner)
+        for node, path, owner in statements
+        if (binding := _literal_binding(node)) is not None
+        and (path, binding[0]) not in preexisting
+    ]
+
+
 class _Analysis:
     """One parse of a file: its ``ast``, its symbol table and its NAME tokens."""
 
@@ -678,21 +693,30 @@ class _Analysis:
         tree: ast.AST,
         table: symtable.SymbolTable,
         tokens: list[tuple[str, int]],
+        statements: list[tuple[ast.AST, tuple[str, ...], ast.AST]],
     ) -> None:
         self.tree = tree
         self.table = table
         self.tokens = tokens
         self.data = source.encode("utf-8")
         self.lines = _line_offsets(self.data)
-        self.statements = _scoped_statements(tree)
+        self.statements = statements
 
     @classmethod
-    def of(cls, source: str) -> _Analysis | None:
+    def of(
+        cls, source: str, preexisting: frozenset[tuple[tuple[str, ...], str]] | None = None
+    ) -> _Analysis | None:
+        """``None`` if ``source`` cannot be analysed or, when ``preexisting`` is
+        given, holds no binding to judge: the symbol table and the tokens cost
+        more than the parse, and the last round of every inline finds nothing."""
         # Newer syntax elsewhere in the file is read through a same-length view,
         # so every offset holds in `source` (see `python_view`). Tokens still
         # come from `source`, so a name only the view hides is still counted.
         analysed, tree = python_view.analysed(source)
         if tree is None:
+            return None
+        statements = _scoped_statements(tree)
+        if preexisting is not None and not _new_literal_bindings(statements, preexisting):
             return None
         try:
             table = symtable.symtable(analysed, "<inline>", "exec")
@@ -701,19 +725,14 @@ class _Analysis:
         tokens = _name_tokens(source)
         if tokens is None:  # pragma: no cover - unparseable is caught above
             return None
-        return cls(source, tree, table, tokens)
+        return cls(source, tree, table, tokens, statements)
 
     def candidates(
-        self, preexisting: set[tuple[tuple[str, ...], str]]
+        self, preexisting: frozenset[tuple[tuple[str, ...], str]]
     ) -> list[tuple[ast.AST, str, bool, ast.AST]]:
         """Each new literal binding, in source order (so a file with several
         is rewritten the same way every run), with its owner scope node."""
-        found = [
-            (node, binding[0], binding[1], owner)
-            for node, path, owner in self.statements
-            if (binding := _literal_binding(node)) is not None
-            and (path, binding[0]) not in preexisting
-        ]
+        found = _new_literal_bindings(self.statements, preexisting)
         found.sort(key=lambda item: (item[0].lineno, item[0].col_offset))
         return found
 

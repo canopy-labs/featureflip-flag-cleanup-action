@@ -1205,7 +1205,9 @@ def _dart_import_candidates(
     in the checkout (see :mod:`flag_cleanup.dart_namespace`), or when it is a
     Featureflip Dart SDK library whose release the package's lock pins to
     one that was audited; one it cannot read — a ``dart:`` library, any other
-    package's — is never offered. Even
+    package's — is never offered, except ``import 'dart:x' show A;`` of a
+    library whose extensions are known (``dart_namespace.SDK_EXTENSIONS``):
+    every use of a shown name but an extension spells it. Even
     a prefix needs it: an extension the library declares applies through
     ``as legacy`` too, and a call to its member spells neither the prefix nor
     any shown name, so every candidate's ``names`` carries the library's
@@ -1244,8 +1246,15 @@ def _dart_import_candidates(
             continue
         uri = dart_namespace.uri_of(node)
         namespace = None if uri is None or resolve is None else resolve(uri)
-        if namespace is None:
+        extensions = dart_namespace.SDK_EXTENSIONS.get(uri or "") if namespace is None else frozenset()
+        if extensions is None:
             continue
+        if namespace is None:
+            if not any(c.type == "combinator" and c.children[0].type == "show" for c in node.children) or any(
+                c.type == "as" for c in node.children
+            ):
+                continue
+            namespace = dart_namespace.Namespace(frozenset(), frozenset())
         members = tuple(sorted(namespace.members))
         children = node.children
         prefix = next(
@@ -1280,6 +1289,8 @@ def _dart_import_candidates(
         shown = [c for c in combinators[0].children if c.type == "identifier"]
         for name_node in shown:
             name = name_node.text.decode("utf-8", "replace")
+            if name in extensions:
+                continue
             candidate = _candidate(
                 name,
                 directive if len(shown) == 1 else name_node,
@@ -2072,6 +2083,9 @@ def _subtree_is_inert(node: Node, language: str = "") -> bool:
             )
         if node.type in _KOTLIN_EFFECTFUL_NODES:
             return False
+    if language == "csharp" and node.type == "default_expression":
+        # `default` or `default(T)`: a zero value, whatever T is spelled as.
+        return True
     dart = language == "dart"
     if node.type in _INERT_WRAPPERS or (dart and node.type in _DART_INERT_WRAPPERS):
         return all(
@@ -3481,7 +3495,13 @@ def _apply(source: str, candidate: Candidate, language: str) -> str | None:
     if deletable and not _fills_a_parent_slot(source, candidate, language):
         start, end = candidate.start, candidate.end
         if _sits_in_comma_separated_list(source, candidate, language):
-            start, end = _expand_over_separator(data, start, end)
+            if language == "dart" and candidate.kind == "import":
+                spread = _expand_over_dart_separator(source, start, end)
+                if spread is None:
+                    return None
+                start, end = spread
+            else:
+                start, end = _expand_over_separator(data, start, end)
         if language == "go" and candidate.kind == "import":
             start, end = _go_import_comments(data, start, end)
         elif language == "go" or (language == "dart" and candidate.kind == "variable"):
@@ -4361,6 +4381,28 @@ def _expand_over_separator(data: bytes, start: int, end: int) -> tuple[int, int]
     if data[before - 1 : before] == b",":
         return before - 1, end
     return start, end
+
+
+def _expand_over_dart_separator(source: str, start: int, end: int) -> tuple[int, int] | None:
+    """:func:`_expand_over_separator` for a name of a Dart ``show`` list,
+    which `dart format` writes one name to a line once it is long and whose
+    last name takes no comma: the comma before it may be on a line above.
+    ``None``, which keeps the name, when a ``//`` comment is between the name
+    and the comma: it cannot go with either."""
+    node = _node_at(source, "dart", start, end)
+    data = source.encode("utf-8")
+    if node is None or data[end:].lstrip().startswith(b"//"):
+        return None
+    after, before = node.next_sibling, node.prev_sibling
+    while after is not None and after.text.startswith(b"/*"):
+        after = after.next_sibling
+    if after is not None and after.type == ",":
+        return _expand_over_separator(data, start, after.start_byte)
+    while before is not None and before.text.startswith(b"/*"):
+        before = before.prev_sibling
+    if before is None or before.type != "," or (after is not None and after.text.startswith(b"//")):
+        return None
+    return before.start_byte, end
 
 
 def _skip_blanks_and_comments(data: bytes, position: int) -> int:
@@ -6024,6 +6066,47 @@ def _walk_nodes(root: Node, kind: str):
         stack.extend(reversed(node.children))
 
 
+def _csharp_locals(source: str, span: tuple[int, int], name: str) -> list[Node]:
+    """The value of each C# local ``name`` declared in ``span``, in order."""
+    found = []
+    for node in _walk(_parse(source, "csharp")):
+        if node.type == "variable_declarator" and span[0] <= node.start_byte and node.end_byte <= span[1] and len(node.named_children) > 1:
+            named = node.child_by_field_name("name")
+            if named is not None and named.text.decode("utf-8", "replace") == name:
+                found.append(node.named_children[-1])
+    return sorted(found, key=lambda value: value.start_byte)
+
+
+def _without_written_casts(
+    before: str, before_span: tuple[int, int], current: str, current_span: tuple[int, int], candidate: Candidate, path: str
+) -> tuple[str, Candidate]:
+    """``current`` and the C# local ``candidate`` without the casts this run
+    wrote in its value; one the customer wrote there is theirs."""
+    from flag_cleanup import cs_typeless_arms  # it imports this module
+
+    data = current.encode("utf-8")
+    start, end = candidate.initializer
+    written = data[start:end]
+    bare = cs_typeless_arms.without_casts(path, written.decode("utf-8"))
+    if bare is None:
+        return current, candidate
+    # The customer's local of the name at the same place in the member; every
+    # one of them where the run took one away and places no longer pair.
+    theirs = _csharp_locals(before, before_span, candidate.name)
+    ours = _csharp_locals(current, current_span, candidate.name)
+    place = next((i for i, value in enumerate(ours) if value.start_byte == start), None)
+    if len(theirs) == len(ours) and place is not None:
+        theirs = [theirs[place]]
+    if any(value.text == written for value in theirs):
+        return current, candidate
+    data = data[:start] + bare.encode("utf-8") + data[end:]
+    shift = len(bare.encode("utf-8")) - len(written)
+    return data.decode("utf-8"), replace(
+        candidate, end=candidate.end + shift, initializer=(start, end + shift),
+        text=data[candidate.start:candidate.end + shift].decode("utf-8", "replace"),
+    )
+
+
 def remove_stranded_bindings(
     before: str,
     after: str,
@@ -6286,13 +6369,16 @@ def remove_stranded_bindings(
                 and _deletes_last_module_marker(current, candidate, language)
             ):
                 candidate = replace(candidate, replacement=MODULE_MARKER)
-            updated = _apply(current, candidate, language)
+            source = current
+            if language == "csharp" and candidate.kind == "variable" and candidate.initializer is not None and path is not None:
+                source, candidate = _without_written_casts(before, before_span, current, current_span, candidate, path)
+            updated = _apply(source, candidate, language)
             if updated is None and language == "python" and candidate.kind == "variable":
                 marked = _python_marked_local(current, candidate)
                 if marked is not None:
                     candidate = marked
                     updated = _apply(current, candidate, language)
-            if updated is None or updated == current:
+            if updated is None or updated == source:
                 continue
             kept = _kept_require(current, candidate, language)
             current = updated

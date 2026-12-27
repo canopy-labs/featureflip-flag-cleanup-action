@@ -57,6 +57,27 @@ class Held:
     names: tuple[str, ...]
 
 
+#: Nodes no name is in: constants, operators, `Load`/`Store`/`Del`.
+_LEAVES = (ast.Constant, ast.expr_context, ast.operator, ast.unaryop, ast.cmpop, ast.boolop)
+_LEAF: dict[type, bool] = {}
+
+
+def children(node: ast.AST) -> list[ast.AST]:
+    """``ast.iter_child_nodes`` without :data:`_LEAVES`, most of a tree's nodes: the walks
+    over whole files spent most of their time on those."""
+    found: list[ast.AST] = []
+    for field in node._fields:
+        value = getattr(node, field, None)
+        for item in value if type(value) is list else (value,):  # identity: a type
+            kind = type(item)
+            leaf = _LEAF.get(kind)
+            if leaf is None:
+                leaf = _LEAF[kind] = not isinstance(item, ast.AST) or isinstance(item, _LEAVES)
+            if not leaf:
+                found.append(item)
+    return found
+
+
 class Locals:
     """The local names of one module, as Python scopes them."""
 
@@ -70,6 +91,8 @@ class Locals:
         module = self._scope("module", None)
         for statement in self._tree.body:
             self._visit(statement, module)
+        #: names bound in a form the walk does not place, wherever that is
+        self._unplaced = frozenset(self._unjudged)
         for scope in self._scopes:
             if scope.kind != "function":
                 self._unjudged.update(scope.bindings)
@@ -133,6 +156,40 @@ class Locals:
             if value is not None:
                 spells = _value_names(value, key, names, expand) or spells
         return spells
+
+    # What :mod:`flag_cleanup.python_key_reach` asks.
+
+    @property
+    def tree(self) -> ast.Module:
+        return self._tree
+
+    def values_of(self, node: ast.Name) -> list[ast.expr] | None:
+        """The values the name read at ``node`` is bound to in the function it is local to,
+        or None when it is no such local, or one bound in a form the walk does not place.
+        A module- or class-level binding of the name, or a ``*`` import, is hidden there."""
+        read = self._reads.get((node.lineno, node.col_offset))
+        if read is None or read[0] != node.id or node.id in self._unplaced:
+            return None
+        if read[1].kind != "function" and node.id in read[1].bindings:
+            return None  # read in the class body, or the module, that binds it
+        scope: _Scope | None = read[1]
+        while scope is not None and not (scope.kind == "function" and node.id in scope.bindings):
+            scope = scope.parent
+        return None if scope is None else [v for v in scope.bindings[node.id] if v is not None]
+
+    def shared_bindings(self) -> dict[str, list[ast.expr]]:
+        """Name -> the values bound to it at module or class level, or, for a name scoping
+        cannot judge, anywhere."""
+        found: dict[str, list[ast.expr]] = {}
+        for scope in self._scopes:
+            for name, values in scope.bindings.items():
+                if scope.kind != "function" or name in self._unplaced:
+                    found.setdefault(name, []).extend(v for v in values if v is not None)
+        return found
+
+    def every_binding(self) -> list[tuple[str, ast.expr]]:
+        """Each binding of a name to a value, in any scope."""
+        return [(n, v) for scope in self._scopes for n, vs in scope.bindings.items() for v in vs if v is not None]
 
     # The walk.
 
@@ -268,7 +325,7 @@ class Locals:
                 self._unjudged.add(node.rest)
             if isinstance(node, ast.TypeAlias):
                 self._type_parameters(node)
-            for child in ast.iter_child_nodes(node):
+            for child in children(node):
                 self._visit(child, scope)
 
 
@@ -320,8 +377,9 @@ class Lazy:
         return self._locals.held(line, column, key, name) if self._locals is not None else None
 
 
-def locals_of(path: str, text: str) -> Locals | None:
-    """The module's :class:`Locals`, kept for the run per file content; None when the
+def locals_of(path: str, text: str, keep: bool = True) -> Locals | None:
+    """The module's :class:`Locals`, kept for the run per file content (unless ``keep`` is
+    off); None when the
     standard library's parser rejects it (the old question then stands), or when the text
     holds a carriage return no line feed follows: ``ast`` ends a line there and the
     tree-sitter grammar the calls are found with does not, so their line numbers differ."""
@@ -338,6 +396,6 @@ def locals_of(path: str, text: str) -> Locals | None:
         found: Locals | None = Locals(text)
     except (SyntaxError, ValueError, RecursionError):
         found = None
-    if memo is not None:
+    if memo is not None and keep:
         memo[path] = (text, found)
     return found

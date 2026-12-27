@@ -127,12 +127,17 @@ commands:
         type: string
         default: ""
         description: >-
-          Python only, for now. Comma-separated qualified names of accessors
-          you declare return the flag's value for the key they are handed
-          (`myapp.features.has`). Each must end in a name listed in
-          `accessors`. A call that resolves through the file's imports to
-          exactly one of these names is folded without judging the accessor's
-          body; every other check still runs. On your word, not a proof: if
+          Python, TypeScript and JavaScript. Comma-separated names of
+          accessors you declare return the flag's value for the key they are
+          handed. Each must end in a name listed in `accessors`. Python: the
+          qualified name (`myapp.features.has`); a call that resolves through
+          the file's imports to exactly one of these names is folded without
+          judging the accessor's body. TypeScript and JavaScript: the
+          module's path from the repository root, `#` and the export
+          (`src/lib/features#isOn`), or a private field of a class
+          (`src/mailer#Mailer.#flags.isOn`); a read that resolves to it is not
+          refused because another declaration of the name is async or may
+          replace it. Every other check still runs. On your word, not a proof: if
           the accessor can return anything but the flag's value, the removal
           is wrong. Empty (the default) changes nothing.
       trusted-loggers:

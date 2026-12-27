@@ -431,6 +431,86 @@ def _member_only_read(access: Node) -> bool:
     return not (holder.type == "call_expression" and holder.child_by_field_name("function") == access)
 
 
+def _returns_primitives(function: Node) -> bool:
+    """Whether a function a name holds returns no Promise by itself: not
+    ``async`` or a generator, and either declared to return a primitive or
+    returning only what is certainly one."""
+    if _has_async_token(function) or any(c.type == "*" for c in function.children):
+        return False
+    declared = function.child_by_field_name("return_type")
+    if declared is not None:
+        return _proven_primitive(declared)
+    returns = _returned_expressions(function)
+    return bool(returns) and all(r is not None and _certainly_boolean(r) for r in returns)
+
+
+def _visible_declarator(use: Node) -> Node | None:
+    """The declarator of the name ``use`` in the nearest block around it that
+    declares it directly; ``None`` when a function on the way takes the name as
+    a parameter, or none declares it."""
+    name = _text(use)
+    scope = use.parent
+    while scope is not None:
+        if scope.type in ("statement_block", "program"):
+            for statement in scope.named_children:
+                if statement.type == "export_statement":
+                    statement = statement.child_by_field_name("declaration") or statement
+                if statement.type not in ("lexical_declaration", "variable_declaration"):
+                    continue
+                for declarator in statement.named_children:
+                    bound = declarator.child_by_field_name("name")
+                    if bound is not None and bound.type == "identifier" and _text(bound) == name:
+                        return declarator
+        elif scope.type in _FUNCTION_NODES:
+            parameters = scope.child_by_field_name("parameters") or scope.child_by_field_name("parameter")
+            if _binds(parameters, name):
+                return None
+        scope = scope.parent
+    return None
+
+
+def _only_member_reads(declarator: Node, accessor: str) -> bool:
+    """Whether every mention of the name ``declarator`` binds, in the block
+    (for a ``var``, the function) it is declared in, only reads a member of it
+    (:func:`_member_only_read`), calls ``accessor`` on it, or names it in a
+    type. An exported declaration refuses."""
+    name_node = declarator.child_by_field_name("name")
+    declaration = declarator.parent
+    if name_node is None or name_node.type != "identifier" or declaration is None:
+        return False
+    if declaration.parent is None or declaration.parent.type == "export_statement":
+        return False
+    scope = declaration.parent
+    while scope.parent is not None and (
+        scope.type not in ("statement_block", "program")
+        if declaration.type == "lexical_declaration"
+        else scope.type not in _FUNCTION_NODES
+    ):
+        scope = scope.parent
+    name = _text(name_node)
+    for node in ts_syntax._walk(scope):
+        if node.type not in _MENTION_NODES or _text(node) != name or node == name_node:
+            continue
+        holder = node.parent
+        if holder is not None and holder.type in ("member_expression", "subscript_expression") and (
+            holder.child_by_field_name("object") == node
+        ):
+            if _member_only_read(holder):
+                continue
+            prop = holder.child_by_field_name("property")
+            call = holder.parent
+            if (
+                prop is not None and _text(prop) == accessor and call is not None
+                and call.type == "call_expression" and call.child_by_field_name("function") == holder
+            ):
+                continue
+            return False
+        if node.type == "identifier" and _in_type(node):
+            continue
+        return False
+    return True
+
+
 def _returned_by(node: Node, function: Node) -> bool:
     """Whether ``node`` is a value ``function`` itself returns: through
     parentheses, ``!``, a ternary's arms and either side of ``&&``, ``||``
@@ -6310,6 +6390,7 @@ def _possibly_async(
     imported_double: Callable[[Node], bool] | None = None,
     not_callable: Callable[[Node], bool] | None = None,
     boolean_leaf: Callable[[Node], str | None] | None = None,
+    checked_value: Callable[[Node], bool] | None = None,
 ) -> bool | None:
     """Whether a declaration of the name is, or could be, async. None: says nothing.
 
@@ -6355,7 +6436,11 @@ def _possibly_async(
                 if _function_type(annotation) is not None:
                     return True  # a union, an object or a generic of function types proves nothing
         else:
-            if _sync_function_annotation(annotation) and not (_unchecked(node, value) or _asserts_type(value)):
+            if _sync_function_annotation(annotation) and not (_unchecked(node, value) or _asserts_type(value)) and (
+                # An `any` passes every annotation: the value's roots must be
+                # ones the compiler checked (:meth:`_Repo.checked_value`).
+                value is None or (checked_value is not None and checked_value(value))
+            ):
                 return _jsdoc_promise(node)
             if _function_type(annotation) is not None:
                 return True  # a function type inside a union, an object, a generic or an alias
@@ -6873,6 +6958,7 @@ class _Repo:
                         lambda callee, tree=tree, path=path: _imported_test_double(callee, tree, str(path), repo_dir),
                         lambda value, tree=tree: _not_callable(value, tree),
                         lambda expr, tree=tree, path=path: _builtin_result(self, str(path), tree, expr),
+                        lambda value, path=path: self.checked_value(str(path), value),
                     ):
                         note(name, node, False)
                 if node.type in _CALLABLE_KINDS or node.type in _VALUE_KINDS:
@@ -6884,6 +6970,7 @@ class _Repo:
                             lambda callee, tree=tree, path=path: _imported_test_double(callee, tree, str(path), repo_dir),
                             lambda value, tree=tree: _not_callable(value, tree),
                             lambda expr, tree=tree, path=path: _builtin_result(self, str(path), tree, expr),
+                            lambda value, path=path: self.checked_value(str(path), value),
                         )
                         if verdict and support and _a_fake(node, tree):
                             verdict = None  # a fake in test support code that only reads
@@ -7022,6 +7109,7 @@ class _Repo:
             lambda callee: _imported_test_double(callee, tree, path, str(self.root)),
             lambda value: _not_callable(value, tree),
             lambda expr: _builtin_result(self, path, tree, expr),
+            lambda value: self.checked_value(path, value),
         )
         if verdict and self.root.is_dir():
             try:
@@ -7445,6 +7533,167 @@ class _Repo:
                 continue
             stack.extend(node.named_children)
         return True
+
+    def checked_value(self, path: str, value: Node) -> bool:
+        """Whether the compiler checked ``value``, in ``path``, against the
+        sync function type it is declared with: a value typed ``any`` passes
+        every annotation. A WHITELIST of roots, each followed through
+        parentheses, ``!``, ``satisfies``, ``as const``, a ternary's arms and
+        both sides of ``&&``, ``||`` and ``??``: a function literal, a
+        literal, a comparison, or a name :meth:`_checked_name` accepts.
+        Anything else refuses: a call, a member read, ``new``, and anything
+        holding a type assertion."""
+        file = self.scope_files().file(path)
+        return file is not None and not _asserts_type(value) and self._checked_root(file, value, [64])
+
+    def _checked_root(self, file, expr: Node | None, budget: list[int]) -> bool:
+        budget[0] -= 1
+        if expr is None or budget[0] < 0 or (expr.type == "as_expression" and _asserts_type(expr)):
+            return False  # a returned `box as any` reaches here unscreened
+        while expr.type in ("parenthesized_expression", "non_null_expression", "satisfies_expression", "as_expression"):
+            if not expr.named_children:
+                return False
+            expr = expr.named_children[0]
+        kind = expr.type
+        if kind in _FUNCTION_VALUES or kind in _PRIMITIVE_NODES or kind in ("undefined", "unary_expression"):
+            return True
+        if kind == "ternary_expression":
+            return all(self._checked_root(file, expr.child_by_field_name(f), budget) for f in ("consequence", "alternative"))
+        if kind == "binary_expression":
+            operator = expr.child_by_field_name("operator")
+            if operator is None:
+                return False
+            return _text(operator) not in _LOGICAL or all(
+                self._checked_root(file, expr.child_by_field_name(f), budget) for f in ("left", "right")
+            )
+        if kind == "call_expression":
+            return self._checked_call(file, expr, budget)
+        return kind == "identifier" and self._checked_name(file, expr, budget)
+
+    def _checked_call(self, file, call: Node, budget: list[int]) -> bool:
+        """A call root: a call of a top-level function of the checkout (its
+        own file's, or a named import's) whose declared return type is a sync
+        function type, or which declares none and returns only checked roots.
+        A body's returns are checked too: ``any`` passes a declared return
+        type as well."""
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "identifier":
+            return False
+        found = self._checked_binding(file, callee)
+        if found is None:
+            return False
+        file, bound = found
+        function = bound.parent
+        if function is None or function.child_by_field_name("name") != bound or _unchecked(function, function):
+            return False
+        holder = None
+        if function.type == "variable_declarator":
+            holder, function = function, function.child_by_field_name("value")
+            if not _const_declarator(holder) or holder.child_by_field_name("type") is not None:
+                return False
+            if function is None or function.type not in _FUNCTION_VALUES:
+                return False
+        elif function.type not in ("function_declaration", "function_signature"):
+            return False
+        if _has_async_token(function) or any(c.type == "*" for c in function.children):
+            return False
+        declared = function.child_by_field_name("return_type")
+        if declared is not None and not _sync_function_annotation(declared):
+            return False
+        if function.type == "function_signature":
+            return declared is not None
+        returns = _returned_expressions(function)
+        return bool(returns) and all(self._checked_root(file, r, budget) for r in returns)
+
+    def _checked_binding(self, file, use: Node):
+        """``(file, binding)`` for the binding the name ``use`` means: in its
+        own file, or the top-level one a named import reaches in a TypeScript
+        module of the checkout that exports it directly."""
+        from flag_cleanup import ts_scope
+
+        bound = file.binding_of(use)
+        if bound is None:
+            return None
+        if not ts_scope._in_import(bound):
+            return file, bound
+        imported = file.import_of(_text(use))
+        if imported is None or imported.module is None or imported.type_only or imported.imported in (None, "default", "="):
+            return None
+        module = self.scope_files().file(imported.module)
+        if (
+            module is None
+            or not _typed_source(module.path)
+            or not ts_scope._exports_directly(module.root, imported.imported)
+            or not _exports_fixed(self, module.path)
+        ):
+            return None
+        bound = module.binding(imported.imported)
+        return None if bound is None or ts_scope._in_import(bound) else (module, bound)
+
+    def _checked_name(self, file, use: Node, budget: list[int]) -> bool:
+        """A name root: a ``const`` naming no ``any`` or ``unknown`` whose
+        value is a checked root (a function literal under no sync function
+        annotation of its own must return primitives by itself), a top-level
+        function that returns primitives, or a named import of either from a
+        TypeScript module of the checkout. A ``let``, a ``var``, a parameter,
+        a pattern, a global and any other binding refuses."""
+        from flag_cleanup import ts_scope
+
+        found = self._checked_binding(file, use)
+        if found is None:
+            return False
+        file, bound = found
+        parent = bound.parent
+        if parent is None or parent.child_by_field_name("name") != bound or _unchecked(parent, parent):
+            return False
+        if parent.type == "function_declaration":
+            name = _text(bound)
+            return (
+                ts_scope.top_level(parent)
+                and not ts_scope.top_declarations(file.root, ("function_signature",), name)
+                and _returns_primitives(parent)
+            )
+        if parent.type != "variable_declarator" or not _const_declarator(parent):
+            return False
+        annotation = parent.child_by_field_name("type")
+        if annotation is not None and _NAMES_ANY.search(_text(annotation)):
+            return False
+        value = parent.child_by_field_name("value")
+        if value is None or _asserts_type(value):
+            return False
+        if value.type in _FUNCTION_VALUES and not _sync_function_annotation(annotation):
+            return _returns_primitives(value)
+        return self._checked_root(file, value, budget)
+
+    def _replaced_hook_result(self, path: str, callee: Node, accessor: str) -> str | None:
+        """Why the read's receiver, a proven typed hook's result, may no longer
+        hold the member the hook put there, or ``None``. The proof
+        (:meth:`_proven_hook`) speaks for what the hook returns; the reader can
+        replace the member afterwards (``Object.assign(infos, loaded)``), so
+        every mention of the name in its scope must be a plain member read,
+        the read accessor's own call, or a type."""
+        receiver = callee.child_by_field_name("object") if callee.type == "member_expression" else None
+        declarator = None
+        for _hop in range(_TYPED_ROOT_DEPTH):
+            while receiver is not None and receiver.type in ("parenthesized_expression", "non_null_expression"):
+                receiver = receiver.named_children[0] if receiver.named_children else None
+            if receiver is None or receiver.type != "identifier":
+                break
+            found = _visible_declarator(receiver)
+            if found is None:
+                return None
+            declarator, receiver = found, found.child_by_field_name("value")
+        if declarator is None or receiver is None or receiver.type != "call_expression":
+            return None
+        hook = receiver.child_by_field_name("function")
+        if hook is None or hook.type != "identifier" or not self._proven_hook(path, _text(hook), accessor):
+            return None
+        if _only_member_reads(declarator, accessor):
+            return None
+        return (
+            f"the hook's result held in `{_text(declarator.child_by_field_name('name'))}` is used other than "
+            f"by reading its members, so {accessor} may have been replaced on it"
+        )
 
     def _hook_function(self, path: str, name: str) -> tuple[str, Node, Node | None] | None:
         """``(file, function, declarator or None)`` for the one function a bare
@@ -8953,7 +9202,7 @@ def _sync_evidence(repo: _Repo, path: str, call: Node, callee: Node, accessor: s
     name = callee.child_by_field_name("property") if callee.type == "member_expression" else callee
     if name is not None and _HOOK_NAME.match(_text(name)):
         return True
-    if repo.receiver_kind(path, call, callee, accessor) == "sync":
+    if repo.receiver_kind(path, call, callee, accessor) == "sync" or _trusted(repo, path, callee, accessor)[0]:
         return True
     top, _cast = _unwrap(call)
     function, _composite = _returned(top)
@@ -9302,7 +9551,37 @@ def _relay_unproven(repo: _Repo, accessor: str) -> tuple[str, int] | None:
     return None
 
 
+def _trusted(repo: _Repo, path: str, callee: Node, accessor: str) -> tuple[bool, str]:
+    """``(trusted, why not)``: whether the read resolves to an accessor the
+    customer declares trusted (:mod:`flag_cleanup.ts_trusted_reads`)."""
+    from flag_cleanup import ts_trusted_reads
+
+    entries = ts_trusted_reads.declared()
+    if not entries:
+        return False, ""
+    resolver = repo.__dict__.get("_trusted_reads")
+    if resolver is None:
+        files = repo.scope_files()
+        resolver = repo.__dict__["_trusted_reads"] = ts_trusted_reads.Resolver(files.repo_dir, files, entries)
+    kept = repo.__dict__.setdefault("_trusted_answers", {})
+    key = (str(Path(path).resolve()), callee.start_byte, callee.end_byte)
+    if key not in kept:
+        kept[key] = resolver.trusted(path, callee, accessor)
+    return kept[key]
+
+
 def _async_why(repo: _Repo, path: str, callee: Node, accessor: str) -> str | None:
+    """:func:`_unproven_sync`, unless the customer declares the accessor the
+    read resolves to trusted: whether a declaration of the name may be async,
+    and whether the export may be replaced, is what they vouch for."""
+    trusted, note = _trusted(repo, path, callee, accessor)
+    if trusted:
+        return None
+    why = _unproven_sync(repo, path, callee, accessor)
+    return f"{why}; {note}" if why is not None and note else why
+
+
+def _unproven_sync(repo: _Repo, path: str, callee: Node, accessor: str) -> str | None:
     """Why a declaration the read's callee can call is, or could be, async, or ``None``.
 
     Which declarations count: a bare call of a name its file declares reaches
@@ -16751,17 +17030,39 @@ def _nonboolean_why(repo: _Repo, path: str, callee: Node, accessor: str) -> str 
 def decide(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> tuple[str, str]:
     """``(decision, why)``; ``why`` says what stopped a LEAVE. A read the
     rules below would fold whose callee may be declared to return something
-    other than a boolean (:func:`_nonboolean_why`) is left; a read they leave
-    keeps their reason."""
+    other than a boolean (:func:`_nonboolean_why`) is left, and so is one whose
+    file writes to the object it goes through (:func:`_written_holder`); a read
+    they leave keeps their reason."""
     decision, why = _decide(repo, path, call, callee, accessor)
     if decision != LEAVE:
+        replaced = _written_holder(repo, path, callee, accessor)
+        if replaced is not None:
+            return LEAVE, replaced
         nonboolean = _nonboolean_why(repo, path, callee, accessor)
         if nonboolean is not None:
             return LEAVE, nonboolean
     return decision, why
 
 
+def _written_holder(repo: _Repo, path: str, callee: Node, accessor: str) -> str | None:
+    """Why the object a member read goes through may no longer hold the member
+    the repository declares: the reading file writes to it
+    (:mod:`flag_cleanup.ts_held_writes`). That an imported module's member is
+    not replaced is what a trusted accessor's declaration vouches for."""
+    from flag_cleanup import ts_held_writes
+
+    trusted = _trusted(repo, path, callee, accessor)[0]
+    found = ts_held_writes.written(callee, repo.__dict__.setdefault("_held_writes", {}), imports=not trusted)
+    if found is None:
+        return None
+    line, receiver, how = found
+    return f"this file changes `{receiver}` (line {line}: {how}), so {accessor} may have been replaced on it"
+
+
 def _decide(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> tuple[str, str]:
+    replaced = repo._replaced_hook_result(path, callee, accessor)
+    if replaced is not None:
+        return LEAVE, replaced
     top, promise_cast = _unwrap(call)
     if _boolean_consumed(top):
         # A Promise in a condition is always truthy: folding the read to the
@@ -16843,6 +17144,7 @@ def _decide(repo: _Repo, path: str, call: Node, callee: Node, accessor: str) -> 
         or _audited_sync_read(repo, path, call, callee)
         or _declared_sync(owner)
         or _exact_sync(repo, path, callee)
+        or _trusted(repo, path, callee, accessor)[0]
     ):
         return LITERAL, ""
     why = _private_only_tested(repo, path, owner)
@@ -17062,7 +17364,9 @@ def _index_read_hazard(repo: "_Repo", path: str, call: Node, callee: Node, acces
     # proved (:func:`_direct_reach`): another declaration of the name is not it.
     exact = not yielded and _direct_reach(repo, path, callee)[0]
     at = (repo.declared_promise_nonlocal if exact else repo.declared_promise).get(accessor)
-    if at is not None:
+    # An accessor the customer vouches for is neither async nor replaced.
+    trusted = _trusted(repo, path, callee, accessor)[0]
+    if at is not None and not trusted:
         return f"a declaration of {accessor} in the repository is async or returns a Promise ({at[0]}:{at[1]}), and only an awaited read may fold"
     # A callee reached DIRECTLY (a declaration of this file, an import from a
     # module of the checkout, a member of a namespace import of one) must be
@@ -17075,15 +17379,17 @@ def _index_read_hazard(repo: "_Repo", path: str, call: Node, callee: Node, acces
     # driver, not to this code, and a saga middleware resolves a yielded
     # Promise to its value, which the literal gives it directly (the saga
     # pass, `ts_saga_yield`, decides that position).
-    unproven = None if yielded else _direct_declaration_unproven(repo, path, callee)
+    unproven = None if yielded or trusted else _direct_declaration_unproven(repo, path, callee)
     if unproven is not None:
         return f"{unproven}, so its un-awaited result could be a Promise, and only an awaited read may fold"
     if _boolean_consumed(top):
         evidence = _promise_evidence(repo, path, call, callee, accessor)
-        return f"a Promise in a condition is always truthy, and {evidence}" if evidence is not None else None
+        if evidence is not None:
+            return f"a Promise in a condition is always truthy, and {evidence}"
+        return _written_holder(repo, path, callee, accessor)
     if _use_site_kind(top) == PROMISE_USE:
         return "its result is used as a Promise"
-    return None
+    return _written_holder(repo, path, callee, accessor)
 
 
 #: Depth of re-exports (`export … from`, `export *`) followed to a declaration.

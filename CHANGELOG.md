@@ -8,6 +8,192 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.31.0
+
+### Added
+
+- Ruby and Swift: four more kinds of test assertion that a removal can turn into one that only fails are recognised, where the run used to leave the failing test without saying so: an RSpec expectation with a failure message, an RSpec `is_expected`, `should` or `expect(name)` whose `subject` or `let` is the flag's read, Swift Testing's `try #require(…)`, and a `withKnownIssue` whose failing expectation was the flag's. When the file itself shows that the test now always fails, the test is deleted and listed. Otherwise it is left as it is and the pull request lists it, with its line, as one to run before merging. None of these refuses a flag.
+- Dart: a test's Riverpod override that gives the removed flag the value you keep (`isFeatureEnabledProvider(FeatureFlag.x).overrideWithValue(true)`) is now dropped, once nothing reads the flag through that provider. The pull request names each one dropped. The list must go straight to a `ProviderScope` or `ProviderContainer`, or through a function of the same test file that only passes it on. A test file loses all its overrides of the flag or none. Every other override, one of the removed value included, stays and is listed in the pull request, as before.
+- Dart: a flag removed as off is now folded when its accessor also has a second check (`isAvailable(flag) && _state.isEnabled(flag)`), if that check is a `switch` on the flag in the same class that answers a plain `final bool` field of a plain `final` field for it (`FeatureFlag.songs => _config.songs`). The README lists the exact shape. Any other second check, and any such flag removed as on, is still left alone.
+- Dart: a doc comment linking to an enum entry (`/// ... [FeatureFlag.newCheckout]`) no longer keeps the file's flag reads from being folded. The entry stays declared, so the link still resolves; the comment is left as it is and listed in the pull request with its line, and the import it needs is kept.
+- Ruby: the pull request names the `before` pins of the removed value in groups it did not clean up, with the tests under them, and, when `true` is the kept value, warns that specs relying on Flipper's unset `false` may fail and lists the tests titled as running with the flag off. These are reported, not changed.
+- Ruby and ERB: the pull request lists conditions that are now constant but were left in place because the other side calls a method.
+- TypeScript and JavaScript: `trusted-accessors` now takes accessors of these
+  languages, named by the module that exports them: `src/lib/features#isOn`,
+  `src/lib/client#FlagClient.isOn`, `src/hooks#useFlags().isOn`. A read that
+  resolves to one is no longer refused because another declaration of the name
+  in your repository is async, or because something may replace the accessor.
+  The accessor has to be one synchronous function that can be followed to its
+  declaration. A read used as a Promise and every other check are unchanged.
+- An entry of `trusted-accessors` that trusts nothing (no such function, a
+  spelling for a language the run does not read, no read that resolves to it)
+  is named in the run's log and in the pull request.
+- TypeScript and JavaScript: `trusted-accessors` can name a member of what a
+  class's private field holds, `src/mailer#Mailer.#flags.isOn`, for a class that
+  is handed its flag client. It covers `this.#flags.isOn(...)` inside that class,
+  and is not used when anything but the constructor writes the field.
+
+### Changed
+
+- Java, Kotlin and C#: a redundant assignment to a field that is not private now
+  stays, since code in another file may write the field. One to a private field
+  that starts with the same value and that nothing else changes is still removed.
+- Removing a Python flag whose read is bound to a local variable analyses large files faster. The result is the same.
+- Dart: the pull request names each test that overrides the flag's Riverpod provider, with the value it sets. The tests are left as they are.
+- Ruby and ERB: `run.nil? && false` and `@run.present? || true` now fold, and the
+  dead branch goes with them. This covers `nil?` and `present?`, without
+  arguments, on a local or an instance variable. Beside any other call
+  (`items.any?`, `file&.attached?`, `run.user`) the condition still stays as
+  written so the call runs, and the pull request lists it.
+- TypeScript and JavaScript: a test asserting that something was called with
+  the flag's key (`expect(knex).toHaveBeenCalledWith("orders")`) no longer
+  keeps the flag refused when the key is only the same word: every call that
+  can reach the mock is found, and the one asserted is a literal call the
+  removal leaves in place. Anything it cannot follow still refuses, and the
+  pull request names each assertion kept, to be run.
+
+### Fixed
+
+- Java, Kotlin and C#: an assignment from the flag's read to a field, a property
+  or a parameter (`h = client.boolVariation("my-flag", ctx, false)`) is no longer
+  deleted when it still matters. The run took it for redundant although the
+  variable could hold the other value: a field with no initial value, one that is
+  also written as `this.h` or from another file, an inherited field or one of an
+  outer class, a field of another object (`o.h = …`), an array element, a
+  constructor property, a method or lambda parameter. The code still compiled, but
+  kept the wrong branch.
+- Java, Kotlin and C#: a redundant assignment that is the whole unbraced body of an
+  `if`, an `else` or a loop (`if (q) h = <read>;`) no longer disappears from under
+  it, which made the next statement the body. Not covered yet: in Kotlin, a `for`
+  or `while` without braces whose body stands on the next line. There the
+  assignment still disappears, and the next statement becomes the body.
+- Java and Kotlin: the same for a write that repeats the value of a variable declared
+  with the flag's read (`boolean v = <read>; if (q) v = false;`).
+
+Check removals already merged in Java, Kotlin and C#: look for an assignment from
+a flag read to a field, property or parameter that disappeared in the pull
+request. If that variable could hold another value, put the assignment back with
+the value the flag served. Look too for an unbraced `if`, `else` or loop whose body
+was such an assignment: the statement after it must not have become its body.
+In Kotlin, keep checking new removals for a `for` or `while` without braces whose
+body, on the next line, was such an assignment.
+- C#: a conditional on the flag whose two branches have different types keeps its own type when the kept branch has another one. `var x = <read> ? 2.5 : 1` used to become `var x = 1`, an `int`, so a later `x / 2` gave `0` instead of `0.5`; it now becomes `var x = 1.0`. The same goes for a nullable number beside a plain one, a class beside its base class or interface, and an argument that another overload would have taken. The type is not written where the place gives the same result without it, or where either type can't be read from your source.
+- C#: fewer flags are refused for a `null` in a nested conditional beside another one on the flag, and for two lambdas given to `new(…)` or `: base(…)` of a type from a package.
+
+Check removals already merged: look for a conditional on a removed flag whose
+branches had different number types, one of them nullable, or a class and its
+base, and whose value went into a `var`, a calculation, `object`, or an argument
+of a method with several overloads.
+- C#: a controller gated as a whole by an attribute that spells the key as a literal (`[RequireFeature("old-checkout")]`) is deleted when the flag is removed as off, as it already was with the key behind a constant. The run used to stop with an engine error that blamed the rewrite, and the flag couldn't be removed.
+- C#: a removal that is refused or fails after it deleted a gated controller's file puts that file back byte for byte, with its mode. The same goes for the test files deleted with it: when the run was refused halfway through that deletion, because a test reflects on the attribute, they stayed deleted. A run of the Action was not affected, since it puts the whole checkout back.
+- C#: a method, local function or accessor whose only `yield` stood in the removed branch stays an iterator: `yield break;` is added at the end of its body. It used to be left without one, so it didn't compile (CS0161). Where a `throw` or an endless loop stayed at the end, the method did compile, and threw or looped when it was called, not when the first element was asked for. No `yield break;` can be added there without a warning, so such a flag is now refused, naming the method.
+
+Check removals already merged: look for a C# method that returns `IEnumerable`,
+`IEnumerator` or `IAsyncEnumerable` and lost its last `yield`. One that no longer
+compiles shows in your build. One that ends in a `throw` or an endless loop
+builds without a warning: check that nothing relied on the exception coming
+while the result is looped over.
+- C#: a variable that the removed condition declares is declared again when the code that stays gives it a new value. `if (<read> && ids.TryGetValue("a", out var id)) { … }` followed by `ids.TryGetValue("b", out id)` now becomes `ids.TryGetValue("b", out var id)`; `id = 7;` becomes `int id = 7;`; and where no single place can declare it, `int id;` goes on the line before. The flag is refused, naming the line, when the type can't be read from your source, a part of it is under `#if`, or a field of the same name is used where the variable would have to be declared. Before, the result did not compile, or, where the class has a field or property of the same name, it compiled and changed that one instead.
+- C#: a kept branch keeps the type of its conditional when that type depends on a variable of an `out` argument or a pattern. `var n = <read> ? (int.TryParse(s, out var x) ? x : 0) : 2.5;` becomes `var n = (double)(int.TryParse(s, out var x) ? x : 0);`, and `<read> ? 2.5 : id` becomes `(double)id` when `id` gets another value after its `out var id`. The type of such a variable was not always read before, so `n` became an `int`.
+
+Check removals already merged: look for a removed condition with an `out var x`
+or an `is T x` in it, and an assignment to `x` (`x = …` or `out x`) later in the
+same method. Without the declaration that code does not compile. If the class, or
+a base class of it, has a field or a property called `x`, it does compile, and
+writes to that member: declare a variable `x` there again.
+
+Look also for a `var` whose removed conditional had one branch of another number
+type, and whose kept branch uses an `out` or pattern variable. `var n = id;` left
+from `<read> ? 2.5 : id` is an `int`, so `n / 2` rounds where it did not: write
+the type (`double n = id;`).
+- C#: a Moq setup of the flag's accessor for any key (`It.IsAny<string>()`) is no longer left behind when the xUnit fixture that has the mock calls `VerifyAll()` on it in its own `Dispose` or `DisposeAsync`, or when the fixture comes from a package, so what it verifies cannot be read. Removing the last call made that verification fail. The flag is now refused and the setup named. Apart from a base class's, a `VerifyAll()` anywhere else in another file is still not seen.
+- C#: a conditional on the flag whose kept branch has no type of its own (`null`, `default`, `new(…)`, `[…]`, a lambda or a method's name) keeps the type the deleted branch gave it. `var name = <read> ? user.Name() : null` used to become `var name = null`, which does not compile, and `int? n = <read> ? Count() : default` became `int? n = default`, which is `null` where it was `0`. The run now writes `default(string)`, `default(int)`, `new Box(…)` or `(List<string>)[…]` where the place gives no type or another one, and leaves the branch as you wrote it where it means the same. A `null` that a conversion operator of yours would have turned into another value keeps its type too. Where the type cannot be read from your source and the place does not settle it, the flag is refused and the line is named. A local set to `default` or `default(T)` that the removal leaves unused is now deleted, as one set to `null` already was.
+
+Check removals already merged: most of these no longer compiled, but some did
+and changed a value without a warning. Look for a conditional on a removed
+flag whose kept branch was `default`, `null`, `new(…)`, `[…]`, a lambda or a
+method's name, and whose value goes where its type is not the deleted
+branch's: a nullable type (`int? n = default` is `null`, not `0`), a type
+that converts the value, a base type, an interface, `object` or `Delegate`,
+or an argument of a method with several overloads.
+- C#: for a kept `null`, `default`, `[…]` or tuple that took its type from the deleted branch, that type is read from more places: a call of a `Func<…, T>` parameter, a variable of `is T value`, the `out var` of a dictionary's `TryGetValue`, `Array.Empty<T>()`, `JsonSerializer.Serialize` and `Deserialize<T>`, and members of a generic type of your repository (`IRows<Row>.FindAsync`). The branch stays as you wrote it as an argument of overloads or of an extension method of yours that agree on the type, where the deleted branch had no type either, in `new ValueTuple<A, B>(…)` and `with { A = … }`, inside a conditional that has the type by another value, as a tuple of exactly the written types, and as an empty `[]` for `IEnumerable<T>`, `IReadOnlyList<T>` or `IReadOnlyCollection<T>`. The README says what to look for in the pull request where the run can't see a type.
+- Dart: an import of an SDK library that spells its names (`import 'dart:ui' show PlatformDispatcher;`) is now removed when the fold deletes their last use. It stayed behind as an `unused_import` warning, which fails `flutter analyze`.
+- Dart: a flag is no longer refused when the fold strands the last name of a `show` list written over several lines, in an import of your own code (`package:` or relative). The name is removed. If a `//` comment stands between it and its comma, the name stays and the flag is still removed.
+- Dart: a flag read in a `part` file is now folded when no other file of its library mentions the flag's name, and an import the fold leaves unused is removed from the library file (not when git ignores the library file: the read is then left). Tests that override the flag or its provider are left as they are and may fail.
+- Dart: one file that does not parse no longer keeps every class-held key constant whose name is repeated elsewhere. It now counts only if it spells `typedef` and the qualifying name.
+- Dart: an accessor whose `switch` has an arm that may name the flag's enum entry under another name (a `static const` alias) is no longer folded.
+
+Check removals already merged: look for an accessor of your own that switches on
+the enum entry and answers one entry under a `static const` alias. If the alias
+names the removed flag, the read may have had the other value.
+- Dart: a key constant used as `$name` in a string is no longer deleted, which left code that did not compile. The declaration is kept.
+- Dart: a flag read is no longer folded when its accessor also calls a method that always answers the same value on a `late` field (`_checker.can(flag) && _flags[flag]`), or on a field a subclass overrides. The fold dropped that call, and with it the field's initializer or the error of reading it too early.
+
+Check removals already merged: a dropped call of this kind could have left out an
+initializer your code relied on.
+- Dart: a flag read through a map keyed by the enum entry (`_overrides[flag] ?? ...`) is no longer folded when your own code writes the opposite value for that entry, such as `{FeatureFlag.newCheckout: false}` or `overrides[FeatureFlag.newCheckout] = false` while the flag is being removed as on. The fold changed what the program does. Each place is listed in the pull request with its file and line, under the new reason `entry-written`.
+
+Check removals already merged: look for a Dart flag that your own code also
+sets in a map to the value the removal took away, such as
+`overrides[FeatureFlag.newCheckout] = false` for a flag removed as on. Where
+that write could run, the merged code no longer takes the branch it chose.
+- Go: when a folded `if` declares several constants on one line (`const a, b = 1,
+  2`) and the function uses an outer `b` after it, the block now stays. Its
+  statements used to move up into the function, because only the first name was
+  checked, and the later `use(b)` then read the constant.
+
+Check removals already merged in Go: look for a `const` line with two or more
+names that a pull request moved out of an `if`. If the function uses one of the
+later names below that line, put the block's braces back.
+- Python and PHP: a generator whose only `yield` stood in the removed branch
+  stays a generator. It became a plain function, so calling it ran its body and
+  returned `None` or `null`, and looping over the result failed. A `yield` that
+  yields nothing is now added at the end of the function. A lambda or an arrow
+  function has no place for one, so such a flag is refused.
+- Python: a `global` or `nonlocal` statement in the removed branch moves to the
+  top of the function when the function still assigns the name. It was deleted,
+  so the assignment wrote a new local instead, or was deleted as unused.
+- Python: a bare string no longer becomes a function's docstring because the
+  statements before it were removed.
+
+Check removals already merged: look for a generator that lost its last `yield`,
+and for an assignment that lost its `global` or `nonlocal`.
+- Python: a flag is refused, naming the line, when its key may reach a wrapper that cannot be proven to read it inside another value: a dictionary or list entry, a `*`/`**` splat, `functools.partial`, `map`, `getattr`, a `pytest.mark.parametrize` list, a `match` capture, a `:=`, `exec` or `locals()`. These calls were not seen, so the flag's other reads were folded while that one stayed.
+
+Check removals already merged: search the repository for the key of a removed
+flag. A place that still hands it to a wrapper inside a dictionary, a list, a
+splat or `functools.partial` still asks for the flag, while the code around it
+already runs as if the flag were decided.
+- Ruby: removing a flag pin from a one-line `before` hook no longer leaves a stray `;`, and overlapping spec deletions can no longer corrupt a file.
+- TypeScript and JavaScript: a read such as `infos.isOn('k')` is no longer
+  folded when its own file visibly changes the object it goes through, whatever
+  that object is: `Object.assign(infos, remote.client())` and the other
+  `Object` and `Reflect` writers, `infos[k] = …`, `delete`, a second
+  assignment of the name, `{ ...a, ...b }`, or `eval` in its scope. The change
+  could put an `async` function there, whose Promise is always truthy.
+  Handing the object on, calling its other methods and writing another named
+  member still fold.
+
+Check removals already merged: such a fold could have changed which branch your
+code takes.
+- **TypeScript and JavaScript: more statements that a removal ran together stay apart.** After a kept `return`, the next statement could become its value whatever it starts with: `if (<flag read>) return`, `else use(2)` and a next line `;'x'.at(use(3))` became `return'x'.at(use(3))`, and `else use(2); use(3)` on one line became `return use(3)`. After a kept `p.a = 1`, a next line `;5..at(0)` became `p.a = 15..at(0)`. An empty statement after the flag's own statement, as in `<flag read> || use(1); ;use(2);`, could end up in a `//` comment on the line above, together with the rest of its line.
+
+Check removals already merged: the result could still compile, without a warning. Look where a removed flag had a `return` in an `if` with an `else`, and a statement on the same line as the `else` or a next line that starts with `;`: that statement may now be the value of the `return`. Look for a `//` comment that ends in code, too.
+- **TypeScript and JavaScript: a removal no longer runs two statements together where the code has no semicolon between them.** With `if (<flag read>) use(1)`, `else use(2)` and a next line `;[1, 2].forEach(run)`, deleting the `else` also deleted that `;`, and the result was `use(1)[1, 2].forEach(run)`. In a longer `else if` chain the next line could be deleted with it. Statements now stay apart while the code is edited, also on one line (`if (<flag read>) { return } use(3)` became `return use(3)`), and a `;` is written only where one is needed. Some removals that were refused for this reason now go through.
+
+Check removals already merged: the result could still compile, without a warning. In files written without semicolons, look where a removed flag had an `else` without braces and the next line starts with `;`, `(`, `[`, a backtick, `/`, `+` or `-`: that line may now be read as part of the line above it, or be missing. On one line, look for a statement that followed the closing brace of the flag's `if`.
+- TypeScript: a function type annotation no longer vouches for a name, call or
+  member the compiler did not check. `export const isOn: (k: string) => boolean
+  = viaAny`, with `viaAny` typed `any`, folded even when it held an `async`
+  function. Such a flag is now refused.
+- TypeScript and JavaScript: when a typed hook's result is kept (`const infos =
+  useInfos()`) and then assigned onto, passed on or otherwise used beyond
+  reading its members, a read such as `infos.isOn('k')` is no longer folded,
+  since the member may have been replaced.
+
+Check removals already merged: a fold of either shape could have changed which
+branch your code takes.
+
 ## 2.30.0
 
 ### Added

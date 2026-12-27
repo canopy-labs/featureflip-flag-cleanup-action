@@ -137,6 +137,13 @@ class Residue:
     #: handles a response the removal means the server can no longer send.
     #: See :mod:`flag_cleanup.removed_refusals`.
     refusals: tuple[tuple[str, int, str], ...] = ()
+    #: ``(path, line, assertion)`` for each TypeScript-family test that still
+    #: expects a call with the flag's key, kept because the call it matches is
+    #: some other function's. See :mod:`flag_cleanup.ts_key_calls`.
+    kept_assertions: tuple[tuple[str, int, str], ...] = ()
+    #: ``(entry, why)`` for each ``trusted-accessors`` entry that trusted
+    #: nothing. See :func:`flag_cleanup.ts_trusted_reads.notes`.
+    unused_trust: tuple[tuple[str, str], ...] = ()
 
 
 def _mention(flag_key: str) -> re.Pattern[str]:

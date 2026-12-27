@@ -41,7 +41,9 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from flag_cleanup.failing_assertions import FLAG_VALUE_ASSERTION
+from flag_cleanup.indirect_assertions import TEST_TO_RUN
 from flag_cleanup import (
+    ruby_reports,
     constant_wrappers,
     cross_file_keys,
     constant_args_csharp,
@@ -62,6 +64,7 @@ from flag_cleanup import (
     ts_workspace,
     trusted_loggers,
     trusted_sources,
+    ts_trusted_reads,
     call_site_comments,
     comment_sentences,
     stale_comments,
@@ -628,7 +631,7 @@ def _regenerate(
             config.code_keys()
         ), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), ts_workspace.declaring_built(config.built_workspace_packages), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_key_mocks.isolating(
+        ), ts_workspace.declaring_built(config.built_workspace_packages), trusted_loggers.declaring(config.trusted_loggers), trusted_sources.declaring(config.trusted_sources), ts_trusted_reads.declaring(config.trusted_accessors), ts_key_mocks.isolating(
             config.isolated_test_mocks
         ), ts_isolation.declaring(config.isolated_test_files), ts_isolation.declaring_independent(
             config.independent_test_files
@@ -950,6 +953,11 @@ def _dry_run_caveats(
     unread_locals = sum(1 for _, kind, _ in bindings if kind == "unread local")
     kept_locals = sum(1 for _, kind, _ in bindings if kind == "kept argument local")
     failing = sum(1 for _, kind, _ in bindings if kind == "failing assertion")
+    constant_conditions = sum(1 for _, kind, _ in bindings if kind == ruby_reports.CONSTANT_CONDITION)
+    unset_specs = sum(1 for _, kind, _ in bindings if kind == ruby_reports.UNSET_DEFAULT)
+    titled_off = sum(1 for _, kind, _ in bindings if kind == ruby_reports.TITLED_OFF_TEST)
+    to_run = sum(1 for _, kind, _ in bindings if kind == TEST_TO_RUN)
+    left_pins = sum(1 for _, kind, _ in bindings if kind in (ruby_reports.LEFT_PIN, ruby_reports.RED_TEST))
     removed_state = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_TEST)
     removed_state_mixed = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_MIXED_TEST)
     declared_loads = sum(1 for _, kind, _ in bindings if kind == DECLARED_LOAD)
@@ -984,6 +992,11 @@ def _dry_run_caveats(
         - removed_ctor - removed_members - changed_ctor - kept_locals - unread_locals - removed_comments - reworded_comments
         - deleted_branch_comments
         - failing
+        - constant_conditions
+        - unset_specs
+        - titled_off
+        - left_pins
+        - to_run
         - removed_state
         - removed_state_mixed
         - state_comments
@@ -1229,6 +1242,15 @@ def _dry_run_caveats(
         notes.append(f"{folded} cut-down test(s) would be folded into a sibling that arranges and acts the same way")
     if duplicates:
         notes.append(f"{duplicates} kept test(s) cut down to what a sibling test also does (reported, not deleted)")
+    if constant_conditions:
+        notes.append(f"{constant_conditions} constant condition(s) would be left in place (reported, not changed)")
+    if unset_specs:
+        notes.append("specs that never enable the flag may fail: Flipper's unset `false` was the removed value")
+    left = sum(1 for _, kind, _ in bindings if kind in (ruby_reports.LEFT_PIN, ruby_reports.RED_TEST))
+    if left:
+        notes.append(f"{left} `before` pin(s) of the removed value and test(s) under them would need attention (reported)")
+    if to_run:
+        notes.append(f"{to_run} test(s) may fail after the removal and should be run before merging (reported)")
     if removed_tests:
         notes.append(
             f"{removed_tests} test(s) whose mock returns the removed value "
@@ -1267,6 +1289,10 @@ def _dry_run_caveats(
             f"{len(residue.wildcard_stubbed)} test line(s) would still stub the "
             "removed read with a wildcard key"
         )
+    if residue.kept_assertions:
+        notes.append(f"{len(residue.kept_assertions)} test assertion(s) spelling this flag's key would be kept, to be run")
+    if residue.unused_trust:
+        notes.append(f"{len(residue.unused_trust)} `trusted-accessors` entry(ies) trusted nothing")
     if residue.generated_comment_only:
         notes.append(
             f"{len(residue.generated_comment_only)} generated file(s) would still name this flag in "
@@ -1324,7 +1350,16 @@ def _dry_run_caveats(
         )
     # A kept or left entry is the declaration a finding is about, not one more.
     declared = (cross_file_keys.KEPT, cross_file_keys.LEFT, cross_file_keys.LEFT_COMPETING)
-    enum_issues = [f for f in enum_findings if f[2] not in declared]
+    overrides = [f for f in enum_findings if f[2] == cross_file_keys.TEST_OVERRIDE]
+    if overrides:
+        notes.append(f"{len(overrides)} test override(s) of the flag's provider would be named")
+    dropped = [f for f in enum_findings if f[2] == cross_file_keys.TEST_OVERRIDE_DROPPED]
+    if dropped:
+        notes.append(f"{len(dropped)} test override(s) of the flag's provider would be dropped")
+    enum_issues = [
+        f for f in enum_findings
+        if f[2] not in (*declared, cross_file_keys.TEST_OVERRIDE, cross_file_keys.TEST_OVERRIDE_DROPPED)
+    ]
     if enum_issues:
         notes.append(f"{len(enum_issues)} enum-entry finding(s) would be reported")
     if not notes:

@@ -178,6 +178,15 @@ def forget(paths: Iterable[str]) -> None:
         _transform_memos.clear()
 
 
+def remember(paths: Iterable[str]) -> None:
+    """List the files at ``paths`` again: the transform put back what it had
+    deleted, and may run a second time in the same :func:`forgetting` scope."""
+    if _forgotten is not None:
+        _forgotten.difference_update(str(Path(p).resolve()) for p in paths)
+    if _transform_memos is not None:
+        _transform_memos.clear()
+
+
 #: ``(listing, forgotten, filtered)`` for each listing :func:`_present` has
 #: filtered, so a caller keying its work on the listing's identity sees one
 #: object for as long as the set of forgotten files stays the same.

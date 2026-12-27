@@ -39,7 +39,9 @@ out as the flag's value:
   THIS entry refuses it: the accessor treats it specially.
 - ``m(p)``, ``this.m(p)`` and ``f.m(p)`` forwards, where ``m`` is declared by
   the class itself, or by the repository class ``f`` is declared with. Every
-  override in a repository subtype is judged too, and all must agree.
+  override in a repository subtype is judged too, and all must agree. A
+  forward that answers a constant is dropped by the fold, so reading ``f``
+  must then do nothing else (:meth:`_Scope.reads_quietly`).
 
 Any other use of ``p``, any other expression, and any mention of the entry's
 own name inside a judged body refuse. Depth is capped, and a cycle refuses.
@@ -66,7 +68,7 @@ there, so the names the proof read mean what it took them to.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tree_sitter import Node
@@ -106,6 +108,9 @@ class Entry:
     #: Whether a ``Map<Owner, bool>`` lookup is a read: an entry named like
     #: the key and holding no key string.
     by_name: bool = False
+    #: The flag is being removed as off, and the accessor then answers false:
+    #: a check beside the lookup may go (:mod:`~flag_cleanup.dart_second_check`).
+    off: bool = False
 
 
 @dataclass
@@ -159,10 +164,20 @@ def _name_of(holder: Node) -> str | None:
     return None if name is None else _text(name)
 
 
+def _off(entry: Entry, accessor: str) -> Entry:
+    """``entry``, marked when the run removes the flag as off and ``accessor``
+    then answers false (a negated one answers true)."""
+    from flag_cleanup import cross_file_keys
+
+    off = cross_file_keys.REMOVED_AS.get() is False and accessor not in cross_file_keys.NEGATED_READS.get()
+    return replace(entry, off=off)
+
+
 def proves(repo_dir: str, accessor: str, entry: Entry, accessors: frozenset[str]) -> bool:
     """Whether every repository declaration of ``accessor`` the entry can be
     passed to reads its flag, and at least one with a body does."""
     memo = source_index.transform_memo("dart_entry_accessors")
+    entry = _off(entry, accessor)
     key = (repo_dir, accessor, entry, accessors)
     if memo is not None and key in memo:
         return memo[key]
@@ -494,7 +509,18 @@ def _judge(ctx: _Context, decl: _Decl, entry: Entry, stack: tuple) -> str | None
             return None
         expression = _named(statements[0])
     scope = _Scope(ctx, decl, _text(name_node), entry, stack + (decl.key,))
+    if entry.off and not stack:
+        from flag_cleanup import dart_second_check
+
+        rest = dart_second_check.rest_of(ctx, decl, scope.parameter, entry, expression)
+        if rest is not None and scope.evaluate(rest) == LOOKUP:
+            return LOOKUP
     return scope.evaluate(expression)
+
+
+#: What a field's declaration holds when reading the field does nothing else:
+#: no ``late``, ``external`` or ``abstract``.
+_PLAIN_FIELD = frozenset({"final_builtin", "covariant", "type_identifier", "initialized_identifier_list", *_COMMENTS})
 
 
 @dataclass
@@ -595,8 +621,8 @@ class _Scope:
                 parts = _named(inner[0])
                 if len(parts) != 2 or _text(parts[0]) != self.entry.owner or parts[1].type != "identifier":
                     return None
-                if _text(parts[1]) == self.entry.name:
-                    return None  # an arm for this very entry
+                if _text(parts[1]) not in _other_entries(self.ctx, self.entry):
+                    return None  # this very entry, or a name that may be it
             if wildcard:
                 if len(patterns) != 1:
                     return None
@@ -707,8 +733,36 @@ class _Scope:
             declared = self.field_type(_text(receiver[0]))
             if declared is None or declared[1] is not None or declared[2]:
                 return None
-            return _dispatch(self.ctx, declared[0], name, self.entry, self.stack, self.decl.path)
+            verdict = _dispatch(self.ctx, declared[0], name, self.entry, self.stack, self.decl.path)
+            if verdict in (TRUE, FALSE) and not self.reads_quietly(_text(receiver[0])):
+                return None
+            return verdict
         return None
+
+    def reads_quietly(self, name: str) -> bool:
+        """Whether reading the field ``name`` only reads it. A fold drops a call
+        that answers a constant, and with it the read of its receiver: a
+        ``late`` field runs its initializer or throws there, and a getter
+        overriding the field in a subtype runs its body. (The receiver of the
+        LOOKUP is not asked: that read is the flag's own.)"""
+        holder = self.decl.holder
+        declared = [
+            c for c in next(c for c in holder.named_children if c.type in _BODIES).named_children
+            if c.type == "declaration" and any(
+                _text(_named(item)[0]) == name
+                for listing in c.children if listing.type == "initialized_identifier_list"
+                for item in _named(listing)
+            )
+        ]
+        if len(declared) != 1 or any(c.type not in _PLAIN_FIELD for c in declared[0].children):
+            return False
+        class_name = _name_of(holder)
+        subtypes = None if class_name is None else _subtypes(self.ctx, class_name)
+        for subtype in subtypes or ():
+            applied = _mixins_of(self.ctx, subtype)
+            if applied is None or any(_members(self.ctx, held, name) != [] for held in (subtype, *applied)):
+                return False
+        return subtypes is not None
 
     def is_key_read(self, name: str, listed: list[Node], receiver: list[Node] | None) -> bool:
         """``<boolVariation or an accessor>(p.<key>, ...)``: the entry's key, read."""
@@ -764,6 +818,30 @@ class _Scope:
         if class_name is None:
             return None
         return _dispatch(self.ctx, class_name, name, self.entry, self.stack)
+
+
+def _other_entries(ctx: _Context, entry: Entry) -> set[str]:
+    """The names in the checkout's one enum ``entry.owner`` that are another
+    entry for certain: its other constants, and each ``static const`` in its
+    body set to one of these names alone (``lo = other``, ``lo = F.other``)."""
+    declared = _type_declarations(ctx, entry.owner)
+    if declared is None or len(declared) != 1 or declared[0].parent.type != "enum_declaration":
+        return set()
+    body = declared[0].parent.child_by_field_name("body")
+    others: set[str] = set()
+    aliases: dict[str, str] = {}
+    for member in () if body is None else body.named_children:
+        if member.type == "enum_constant" and (name := member.child_by_field_name("name")) is not None:
+            others.add(_text(name))
+        elif member.type == "declaration" and any(c.type == "const_builtin" for c in member.children):
+            for held in (n for n in _walk(member) if n.type == "static_final_declaration"):
+                name, *value = _named(held)
+                spelled = "".join(_text(n) for n in value).removeprefix(f"{entry.owner}.")
+                aliases[_text(name)] = spelled
+    others.discard(entry.name)
+    while more := {n for n, target in aliases.items() if target in others and n not in others}:
+        others |= more
+    return others
 
 
 def _dispatch(

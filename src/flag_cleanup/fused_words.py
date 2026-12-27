@@ -54,7 +54,9 @@ The argument's scope is what the engine and this tool's rule files write. A
 pass of this tool that computed a name of its own (an import alias such as
 ``_keys``, a renamed test, ``[Fact]``) and wrote it against a word would fall
 outside it; none does, since those passes write whole statements, and their
-names, being no join, are never refused. Words the engine's built-in rules
+names, being no join, are never refused. The C# pass that writes the type of
+a removed branch on the kept one (``default(OrderRow)``) may write a name only
+that branch had, so it hands over what it wrote (``written``). Words the engine's built-in rules
 write are not read from its rule files (PHP's ``(bool)``); today they are
 always written inside punctuation. Never asked about: ``_``, Go's blank
 identifier (and no piece, else ``_`` + ``keys``), and the literal words,
@@ -67,6 +69,7 @@ from __future__ import annotations
 import difflib
 import re
 import tomllib
+from collections import Counter
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
@@ -353,12 +356,33 @@ def _seams(
     return False
 
 
+def _copies(parts: tuple[str, str, str], leaves: list[tuple[str, bool]]) -> list[tuple[range, range]]:
+    """Where ``leaves`` (last first, as the C# walk gives them) spell the three
+    ``parts`` in a row, names and all: the run of all three, and of the middle one."""
+    size, leaves = len(leaves), leaves[::-1]
+    flat, words = re.sub(r"\s+", "", "".join(parts)), re.findall(r"[^\W\d]\w*", " ".join(parts))
+    first = len(re.sub(r"\s+", "", parts[0]))
+    last = first + len(re.sub(r"\s+", "", parts[1]))
+    found = []
+    for start in range(size):
+        end, text, middle = start, "", []
+        while end < size and len(text) < len(flat) and flat.startswith(text):
+            if first <= len(text) < last:
+                middle.append(end)
+            text += leaves[end][0]
+            end += 1
+        if text == flat and middle and [w for t, _ in leaves[start:end] for w in re.findall(r"[^\W\d]\w*", t)] == words:
+            found.append((range(size - end, size - start), range(size - middle[-1] - 1, size - middle[0])))
+    return found
+
+
 def fused_names(
     original: str,
     rewritten: str,
     grammar: str,
     run_tokens: Iterable[str] = (),
     read_markers: tuple[str, ...] = (),
+    written: Iterable[tuple[str, str, str]] = (),
 ) -> list[str]:
     """The names ``rewritten`` spells that are pieces joined end to end
     (tokens of ``original`` or of ``run_tokens``, the tokens of the run's
@@ -371,6 +395,11 @@ def fused_names(
     token of the original, so a same-spelled name elsewhere, or one only
     deleted code spelled, excuses nothing. The alignment can only narrow the
     excuse: a name it fails to line up is asked about, never let through.
+
+    ``written``: each type a pass of this tool wrote, between the code it wrote
+    it in (``("default(", "OrderRow", ")")``). In a token-for-token copy of the
+    three a name in the type is no join, and nothing else in it is excused;
+    unless more copies are new to the file than were written: then none is.
     """
     if original == rewritten:
         return []
@@ -393,6 +422,10 @@ def fused_names(
     seamed = {name for name in joins if _seams(name, original, rewritten, grammar, read_markers)}
     matcher = difflib.SequenceMatcher(None, [t for t, _ in before], [t for t, _ in after], autojunk=False)
     survived = {j for block in matcher.get_matching_blocks() for j in range(block.b, block.b + block.size)}
+    for parts, times in Counter(written).items():
+        new = [named for copy, named in _copies(parts, after) if not survived.issuperset(copy)]
+        if len(new) <= times:
+            survived.update(j for named in new for j in named)
     return sorted(
         seamed
         | {text for j, (text, is_name) in enumerate(after) if is_name and text in joins and j not in survived}

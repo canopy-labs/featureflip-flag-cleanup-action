@@ -307,14 +307,19 @@ inputs:
     default: ''
   trusted-accessors:
     description: >-
-      Python only, for now. Comma-separated qualified names of accessors you
-      declare return the flag's value for the key they are handed, such as
-      `myapp.features.has` for a `has = manager.has` this tool cannot read
-      through. Each must end in a name listed in `accessors`. A call that
-      resolves through the file's imports to exactly one of these names
-      (`from myapp import features` then `features.has("key", org)`) is
-      folded without judging the accessor's body; every other check still
-      runs. On your word, not a proof: if the accessor can return anything
+      Python, TypeScript and JavaScript. Comma-separated names of accessors
+      you declare return the flag's value for the key they are handed. Each
+      must end in a name listed in `accessors`. Python: the qualified name,
+      such as `myapp.features.has` for a `has = manager.has` this tool cannot
+      read through. A call that resolves through the file's imports to exactly
+      one of these names (`from myapp import features` then
+      `features.has("key", org)`) is folded without judging the accessor's
+      body. TypeScript and JavaScript: the module's path from the repository
+      root, `#` and the export, such as `src/lib/features#isOn`,
+      `src/lib/client#FlagClient.isOn` or `src/hooks#useFlags().isOn`, or a
+      private field of a class, `src/mailer#Mailer.#flags.isOn`. A read
+      that resolves to it is not refused because another declaration of the
+      name is async or may replace it. Every other check still runs. On your word, not a proof: if the accessor can return anything
       but the flag's value, the removal is wrong. Empty (the default)
       changes nothing.
     required: false

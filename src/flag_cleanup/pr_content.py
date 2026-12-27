@@ -38,6 +38,8 @@ from flag_cleanup.cross_file_keys import (
     LEFT,
     LEFT_COMPETING,
     NAME_NOT_UNIQUE,
+    TEST_OVERRIDE,
+    TEST_OVERRIDE_DROPPED,
 )
 from flag_cleanup import go_emptied, go_handles, go_store_defaults
 from flag_cleanup.mock_stubs import (
@@ -77,6 +79,9 @@ from flag_cleanup.python_constant_function import COLLAPSED_FUNCTION
 from flag_cleanup.ruby_guard_methods import EMPTIED_KIND as EMPTIED_METHOD
 from flag_cleanup.python_attribute_fold import REMOVED_KIND as REMOVED_ATTRIBUTE
 from flag_cleanup.ruby_ivar_fold import KEPT_KIND as KEPT_IVAR
+from flag_cleanup.indirect_assertions import TEST_TO_RUN
+from flag_cleanup.ruby_reports import CONSTANT_CONDITION, LEFT_PIN, RED_TEST, TITLED_OFF_TEST
+from flag_cleanup.ruby_reports import UNSET_DEFAULT as FLIPPER_UNSET_DEFAULT
 from flag_cleanup.cross_file_php_features import REMOVED_FEATURE_CLASS
 from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.ts_readiness_gates import EDITED_COMMENT, KEPT_GUARD, NAMED_IN_COMMENT, REMOVED_GATE, REMOVED_GUARD
@@ -232,12 +237,18 @@ REPORTED_BINDING_KINDS = frozenset(
         "changed constructor",
         "kept argument local",
         "failing assertion",
+        TEST_TO_RUN,
         REMOVED_STATE_TEST,
         REMOVED_STATE_MIXED_TEST,
         "constant guard",
         COLLAPSED_FUNCTION,
         EMPTIED_METHOD,
         KEPT_IVAR,
+        CONSTANT_CONDITION,
+        LEFT_PIN,
+        RED_TEST,
+        FLIPPER_UNSET_DEFAULT,
+        TITLED_OFF_TEST,
         REMOVED_ATTRIBUTE,
         "unread binding",
         "emptied override",
@@ -811,6 +822,25 @@ def _failing_assertion_lines(failing: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+def _test_to_run_lines(rows: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each test that may now fail, where the code does not
+    settle it (:func:`flag_cleanup.indirect_assertions.rows`), or nothing."""
+    if not rows:
+        return []
+    count = len(rows)
+    listed = [(path, *text.split("\n", 2)) for path, text in rows[:20]]
+    return [
+        f"> **⚠️ {count} test{'' if count == 1 else 's'} may now fail, so run "
+        f"{'it' if count == 1 else 'them'} before merging.** The removal may have changed what "
+        f"{'it checks' if count == 1 else 'they check'}, and that can't be settled from the code. "
+        f"{'It was' if count == 1 else 'They were'} left unchanged:",
+        ">",
+        *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}: {note}" for path, line, text, note in listed],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _removed_state_test_lines(deleted: list[tuple[str, str]]) -> list[str]:
     """The callout naming each test deleted because every assertion in it
     became one that can only fail, or nothing."""
@@ -1238,6 +1268,69 @@ def _emptied_method_lines(rows: list[tuple[str, str]]) -> list[str]:
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:20]],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _constant_condition_lines(rows: list[tuple[str, str]]) -> list[str]:
+    if not rows:
+        return []
+    count = len(rows)
+    noun = "condition is" if count == 1 else "conditions are"
+    return [
+        f"> **⚠️ {count} {noun} now constant but left in place.** The other side calls "
+        "a method, and folding would stop it running. The branch such a condition "
+        "can no longer reach is still in the file: check the call has no effect you "
+        "need, then remove both:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _left_pin_lines(candidate: Candidate, rows: tuple[tuple[str, str, str], ...]) -> list[str]:
+    """The callout naming the ``before`` pins of the removed value left in
+    Ruby specs, and the tests under one that are still here."""
+    if not rows:
+        return []
+    listed = [
+        f"> - {_md_code(path)}: {'hook pin ' if kind == LEFT_PIN else 'test '}{_md_code(text)}"
+        for path, kind, text in rows
+    ]
+    return [
+        f"> **⚠️ Specs ran with `{candidate.key}` at the removed value.** A group under one of "
+        "these `before` hooks also has a test setting the kept value, so the group was not "
+        "cleaned up. No pin of the kept value was found for the tests listed, which are "
+        "likely to fail now. Update or delete them before merging:",
+        ">",
+        *listed[:30],
+        *([f"> - ...and {len(listed) - 30} more"] if len(listed) > 30 else []),
+        "",
+    ]
+
+
+def _flipper_unset_lines(candidate: Candidate, bindings: tuple[tuple[str, str, str], ...]) -> list[str]:
+    if not any(kind == FLIPPER_UNSET_DEFAULT for _, kind, _ in bindings):
+        return []
+    titled = sorted({(path, text) for path, kind, text in bindings if kind == TITLED_OFF_TEST})
+    return [
+        f"> **⚠️ Specs that never enable `{candidate.key}` may now fail.** Flipper answers "
+        "`false` for a feature a test never enabled, and `false` was the removed value: "
+        "such a spec ran the branch this pull request deletes, and now runs the kept one. "
+        "Which specs reach a read of the flag cannot be told from the code alone. Run them "
+        "before merging.",
+        *(
+            [
+                ">",
+                "> These tests are still here, titled as running with the flag off:",
+                ">",
+                *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in titled[:20]],
+                *([f"> - ...and {len(titled) - 20} more"] if len(titled) > 20 else []),
+            ]
+            if titled
+            else []
+        ),
         "",
     ]
 
@@ -2132,6 +2225,7 @@ def _shown_residue(residue: Residue, show) -> Residue:
         plain_strings=tuple(show(path) for path in residue.plain_strings),
         plain_string_lines=_shown_rows(residue.plain_string_lines, show),
         wildcard_stubbed=_shown_rows(residue.wildcard_stubbed, show),
+        kept_assertions=_shown_rows(residue.kept_assertions, show),
     )
 
 
@@ -2424,6 +2518,23 @@ def pr_body(
                 if len(residue.wildcard_stubbed) > 20
                 else []
             ),
+            "",
+        ]
+    if residue.kept_assertions:
+        lines += [
+            f"> **⚠️ {len(residue.kept_assertions)} test assertion(s) still expect a call with this flag's key**, "
+            "and were kept: each matches a call another function makes with the same text, not a read of the "
+            "flag. Whether that call still runs was not checked, so run these tests:",
+            ">",
+            *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}" for path, line, text in residue.kept_assertions[:20]],
+            *([f"> - ...and {len(residue.kept_assertions) - 20} more"] if len(residue.kept_assertions) > 20 else []),
+            "",
+        ]
+    if residue.unused_trust:
+        lines += [
+            f"> **ℹ️ {len(residue.unused_trust)} `trusted-accessors` entry(ies) trusted nothing here:**",
+            ">",
+            *[f"> - {_md_code(entry)}: {_md_code(why)}" for entry, why in residue.unused_trust[:20]],
             "",
         ]
     unprocessed = generic
@@ -2869,6 +2980,10 @@ def pr_body(
     identical_tests = [
         (path, text) for path, kind, text in bindings if kind == IDENTICAL_TEST
     ]
+    constant_conditions = [(path, text) for path, kind, text in bindings if kind == CONSTANT_CONDITION]
+    flipper_unset = tuple(b for b in bindings if b[1] in (FLIPPER_UNSET_DEFAULT, TITLED_OFF_TEST))
+    left_pins = tuple(b for b in bindings if b[1] in (LEFT_PIN, RED_TEST))
+    tests_to_run = [(path, text) for path, kind, text in bindings if kind == TEST_TO_RUN]
     bindings = tuple(b for b in bindings if b[1] not in REPORTED_BINDING_KINDS)
     lines += _unread_parameter_lines(unread_parameters)
     lines += _unread_member_lines(
@@ -2894,6 +3009,7 @@ def pr_body(
         passthroughs[DELETED_PASSTHROUGH], passthroughs[KEPT_PASSTHROUGH], passthroughs[NAMED_PASSTHROUGH]
     )
     lines += _failing_assertion_lines(failing_assertions)
+    lines += _test_to_run_lines(tests_to_run)
     lines += _removed_state_test_lines(removed_state_tests)
     lines += _removed_state_mixed_test_lines(removed_state_mixed_tests)
     lines += _test_scaffolding_lines(vacuous_assertions, stale_titles, stale_premises, stale_helpers)
@@ -2906,6 +3022,9 @@ def pr_body(
         [(path, text) for path, kind, text in bindings if kind == EMPTIED_METHOD]
     )
     lines += _kept_ivar_lines([(path, text) for path, kind, text in bindings if kind == KEPT_IVAR])
+    lines += _constant_condition_lines(constant_conditions)
+    lines += _left_pin_lines(candidate, left_pins)
+    lines += _flipper_unset_lines(candidate, flipper_unset)
     lines += _removed_attribute_lines([(path, text) for path, kind, text in bindings if kind == REMOVED_ATTRIBUTE])
     lines += _kept_argument_local_lines(kept_argument_locals)
     lines += _unread_local_lines(unread_locals)
@@ -4430,8 +4549,12 @@ def _enum_lines(
     dynamic = [f for f in enum_findings if f[2] == ENUM_DYNAMIC]
     competing = [f for f in enum_findings if f[2] == NAME_NOT_UNIQUE]
     refused = [
-        f for f in enum_findings if f[2] not in (KEPT, ENUM_DYNAMIC, NAME_NOT_UNIQUE, *_LEFT_BECAUSE)
+        f
+        for f in enum_findings
+        if f[2] not in (KEPT, ENUM_DYNAMIC, NAME_NOT_UNIQUE, TEST_OVERRIDE, TEST_OVERRIDE_DROPPED, *_LEFT_BECAUSE)
     ]
+    overrides = list(dict.fromkeys(f for f in enum_findings if f[2] == TEST_OVERRIDE))
+    dropped = list(dict.fromkeys(f for f in enum_findings if f[2] == TEST_OVERRIDE_DROPPED))
     held = unjudged_enum_held(enum_findings, enum_held)
     lines: list[str] = []
 
@@ -4454,6 +4577,31 @@ def _enum_lines(
                 f"> - {_md_code(f'{path}:{line}')} — `{reason}`"
                 + (f" — {_md_code(text)}" if text else "")
                 for path, line, reason, text in refused
+            ),
+        ]
+    if overrides:
+        lines += [
+            f"> **⚠️ {len(overrides)} test override(s) of this flag's provider were left as "
+            "they are.** Such a test may fail, or set a value nothing reads any more. Each line "
+            "names the override and the value it sets:",
+            ">",
+            *listed(
+                f"> - {_md_code(f'{path}:{line}')} — {_md_code(call)} sets {_md_code(value)}"
+                for path, line, _reason, text in overrides
+                for call, _, value in [text.partition("\n")]
+            ),
+        ]
+    if dropped:
+        noun = "test override" if len(dropped) == 1 else "test overrides"
+        lines += [
+            f"> **ℹ️ {len(dropped)} {noun} of this flag's provider dropped.** Each set the value "
+            "this pull request keeps, and no code reads the flag through that provider any more. "
+            "Each line gives the place before this change:",
+            ">",
+            *listed(
+                f"> - {_md_code(f'{path}:{line}')} — {_md_code(call)} set {_md_code(value)}"
+                for path, line, _reason, text in dropped
+                for call, _, value in [text.partition("\n")]
             ),
         ]
     if competing:
@@ -4545,7 +4693,25 @@ def note_enum_findings(
     enum_held: tuple[tuple[str, str], ...] = (),
 ) -> None:
     """Log what the run found about enum entries, so a dry run shows it too."""
-    issues = [f for f in enum_findings if f[2] != KEPT and f[2] not in _LEFT_BECAUSE]
+    overrides = list(dict.fromkeys(f for f in enum_findings if f[2] == TEST_OVERRIDE))
+    if overrides:
+        logger.warning(
+            "%d test override%s of this flag's provider left as %s: %s",
+            len(overrides),
+            "" if len(overrides) == 1 else "s",
+            "it is" if len(overrides) == 1 else "they are",
+            "; ".join(f"{path}:{line} {_one_line(text)}" for path, line, _reason, text in overrides),
+        )
+    dropped = list(dict.fromkeys(f for f in enum_findings if f[2] == TEST_OVERRIDE_DROPPED))
+    if dropped:
+        logger.info(
+            "%d test override(s) of this flag's provider dropped: %s",
+            len(dropped),
+            "; ".join(f"{path}:{line} {_one_line(text)}" for path, line, _reason, text in dropped),
+        )
+    issues = [
+        f for f in enum_findings if f[2] not in (KEPT, TEST_OVERRIDE, TEST_OVERRIDE_DROPPED, *_LEFT_BECAUSE)
+    ]
     if issues:
         logger.warning(
             "%d finding%s about enum entries holding the flag's key: %s",

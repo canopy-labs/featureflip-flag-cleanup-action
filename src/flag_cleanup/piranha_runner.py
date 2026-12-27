@@ -89,10 +89,12 @@ from flag_cleanup import (
     blade_directives,
     py_key_survivors,
     swift_removed_members,
+    cs_typeless_arms,
     swift_empty_ternary,
     swift_ternary,
     contradicting,
     cs_kept_tests,
+    cs_last_yield,
     cs_loose_defaults,
     cs_surviving_reads,
     cs_orphan_usings,
@@ -104,6 +106,8 @@ from flag_cleanup import (
     ctor_param_removal,
     dart_field_removal,
     cross_file_dart,
+    dart_override_pins,
+    dart_provider_overrides,
     cross_file_keys,
     unused,
     csharp_gates,
@@ -113,6 +117,7 @@ from flag_cleanup import (
     discarded_calls,
     fused_words,
     failing_assertions,
+    indirect_assertions,
     go_comment_columns,
     go_defaults,
     go_emptied,
@@ -181,6 +186,7 @@ from flag_cleanup import (
     ts_default_arguments,
     ts_exported_props,
     ts_hook_deps,
+    ts_joined,
     ts_list_join,
     ts_unread_props,
     ts_fold,
@@ -199,6 +205,8 @@ from flag_cleanup import (
     wrapper_inline,
     py_removed_state_tests,
     removed_state_tests,
+    ruby_reports,
+    scope_kinds,
 )
 from flag_cleanup.kotlin_sentinel import Rewrite
 from flag_cleanup import go_load_effects
@@ -2790,13 +2798,15 @@ class _PinKeptStubs(Exception):
         self.survivor = survivor
 
 
-def _transform_flag(*args, **kwargs) -> TransformOutcome:
+def _transform_flag(repo_dir: str, *args, **kwargs) -> TransformOutcome:
     """One attempt at a flag: :func:`_transform_flag_attempt`, with Gate 1's
     record of engine runs (`syntax.start_engine_views`) started for it and
-    cleared after it, so no later reader sees a finished run's views."""
+    cleared after it, so no later reader sees a finished run's views. The C#
+    marks (:mod:`flag_cleanup.cs_typeless_arms`) last as long."""
     syntax.start_engine_views()
     try:
-        return _transform_flag_attempt(*args, **kwargs)
+        with cs_typeless_arms.scope(repo_dir):
+            return _transform_flag_attempt(repo_dir, *args, **kwargs)
     finally:
         syntax.stop_engine_views()
 
@@ -3448,8 +3458,13 @@ def _transform_flag_attempt(
         )
         doubles.append(gate_pass)
         gone = {str(Path(p).resolve()) for p in gate_plan.files}
-        paths = [p for p in paths if str(Path(p).resolve()) not in gone]
-        reader_paths = [p for p in reader_paths if str(Path(p).resolve()) not in gone]
+        # Every list a later pass or the engine opens files from. A gate that
+        # spells the key as a literal puts its file in one of the engine's
+        # own, and the engine aborts over a file that is gone.
+        paths, reader_paths, with_const, without_const, kept_declarations = (
+            [p for p in listed if str(Path(p).resolve()) not in gone]
+            for listed in (paths, reader_paths, with_const, without_const, kept_declarations)
+        )
         attribute_gates = {}
     if attribute_gates and language == "csharp":
         # Code that reflects on a gate it deletes may assert it is there: the
@@ -3693,6 +3708,17 @@ def _transform_flag_attempt(
             frozenset(w.name for w in wrappers.wrappers), treatment, listed=driven_key_mocks,
         )
 
+    # C# only, last of the passes that edit before the engine: an arm of a
+    # conditional on the flag that has no type of its own is marked, and gets
+    # the conditional's type below if the fold keeps it. See
+    # :mod:`flag_cleanup.cs_typeless_arms`.
+    typeless_arms = cs_typeless_arms.current()
+    if language == "csharp":
+        typeless_arms.mark(
+            [*with_const, *without_const, *reader_paths],
+            (flag_key, *accessors, *_seed_read_methods(rules_file, language)), wrappers.spans, doubles or (),
+        )
+
     # A COMPOSER DEPENDENCY (a `vendor/` beside a `composer.json`) is never
     # rewritten: `composer install` puts it back, and a team that commits
     # `vendor/` would get a dependency edited in its pull request. It stays a
@@ -3798,6 +3824,11 @@ def _transform_flag_attempt(
     # also covers files that only mention a key constant, and a file that is
     # neither a proven reader nor holds the key gives every rule nothing to do.
     engine_paths = with_const + without_const + kept_declarations + list(reader_paths)
+    # Python and PHP: each function a removed branch may decide something about
+    # (its only `yield`, a `global`) is marked while the engine runs, so what is
+    # left of it can be told from every other. See :mod:`flag_cleanup.scope_kinds`.
+    scoped = _mark_scopes(engine_paths, language)
+    folded = False
     try:
         try:
             run_groups(
@@ -3959,7 +3990,11 @@ def _transform_flag_attempt(
                 repo_dir=repo_dir,
                 assertions=engine_assertions,
             )
+        folded = True
     finally:
+        if not folded:
+            for path, (source, _marked) in scoped.items():
+                Path(path).write_text(source, encoding="utf-8", newline="")
         # Every engine invocation — the first pass, the quarantine retry, and
         # each round of the Python marker pass — happens inside this
         # statement, and nothing after it reads a rule file. `raise abort`
@@ -3967,12 +4002,22 @@ def _transform_flag_attempt(
         if generated_rules is not None:
             generated_rules.cleanup()
 
+    summaries, scope_reasons = _restore_scopes(summaries, scoped, language)
+
     # Swap the engine's sentinel-ified "before" for what the customer actually
     # had, and pull in any file the pre-pass marked that the engine returned no
     # summary for — that file is still sitting on disk with a sentinel in it,
     # and it has to reach the refusal path below rather than be left there.
     if prepass is not None:
         summaries = prepass.rebase(summaries)
+
+    # The C# arms marked before the engine: each kept one is given the type
+    # its conditional had, and nothing after this sees a mark.
+    if language == "csharp":
+        summaries = typeless_arms.settle(summaries, Rewrite)
+        entries, engine_stranded, engine_assertions, engine_folded_calls, engine_bindings = typeless_arms.unmarked(
+            (entries, engine_stranded, engine_assertions, engine_folded_calls, engine_bindings)
+        )
 
     # Keep the test-double edits only if the engine folded a real read, then
     # give the summaries the customer's bytes as their "before". Asked BEFORE
@@ -4197,6 +4242,15 @@ def _transform_flag_attempt(
     if language == "python":
         summaries, collapsed_functions = _collapse_python_constant_functions(summaries, repo_dir)
 
+    # The Riverpod overrides of the flag the fold left answering nobody. Before
+    # the stranded passes, which take the imports this frees.
+    dropped_overrides: tuple[tuple[str, int, int, str], ...] = ()
+    if language == "dart":
+        summaries, dropped_overrides = _settle_dart_overrides(
+            summaries, [p for p in paths if p not in unprocessable], accessors, negated_accessors,
+            resolution, repo_dir, treatment,
+        )
+
     summaries, stranded = _remove_stranded_statements(summaries, language, repo_dir)
     stranded = tuple(engine_stranded) + stranded
 
@@ -4286,7 +4340,9 @@ def _transform_flag_attempt(
             treatment,
             repo_dir,
             Rewrite,
-            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+            engine=typeless_arms.around(
+                lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir), summaries
+            ),
         )
         test_doubles = test_doubles + kept_test_rows
         # A parameter or positional record property the fold left passed one
@@ -4298,7 +4354,9 @@ def _transform_flag_attempt(
             summaries,
             repo_dir,
             Rewrite,
-            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+            engine=typeless_arms.around(
+                lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir), summaries
+            ),
         )
         bindings = bindings + constant_rows
         test_doubles = test_doubles + constant_tests
@@ -4309,7 +4367,9 @@ def _transform_flag_attempt(
             summaries,
             repo_dir,
             Rewrite,
-            engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+            engine=typeless_arms.around(
+                lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir), summaries
+            ),
         )
         bindings = bindings + constant_method_rows
         test_doubles = test_doubles + constant_method_tests
@@ -4717,6 +4777,13 @@ def _transform_flag_attempt(
     # An assertion the fold made one that can only fail (`Assert.True(false)`)
     # tested the branch this removal deletes: reported, never edited.
     bindings = bindings + _failing_assertions(summaries, language, repo_dir)
+    # One that may now fail, where the file does not settle it: listed to be run.
+    for summary in summaries:
+        if not file_deletion.deleted(summary):
+            bindings = bindings + tuple(indirect_assertions.rows(
+                os.path.relpath(summary.path, repo_dir), summary.original_content, summary.content,
+                _grammar_of(summary.path, language),
+            ))
     # A Ruby, PHP or Swift test deleted because those were all it asserted.
     bindings = bindings + removed_state_rows
 
@@ -4736,6 +4803,38 @@ def _transform_flag_attempt(
         test_doubles = test_doubles + _unset_default_rows(
             summaries, repo_dir, flag_key, code_keys, resolution, (*accessors, *_seed_read_methods(rules_file, language))
         )
+
+    # A Ruby or ERB condition the engine kept beside the literal, and the specs
+    # that relied on Flipper answering `false`: reported, never edited.
+    if language in ("ruby", "erb"):
+        bindings = bindings + tuple(
+            (os.path.relpath(s.path, repo_dir), ruby_reports.CONSTANT_CONDITION, text)
+            for s in summaries
+            if s.original_content != s.content and not file_deletion.deleted(s)
+            and _grammar_of(s.path, language) in ("ruby", "erb")
+            for text in ruby_reports.constant_conditions(
+                s.original_content, s.content, _grammar_of(s.path, language)
+            )
+        )
+        keys = (flag_key, *sorted(code_keys))
+        spellings = tuple(sorted(_key_constant_names(resolution, summaries, keys)))
+        originals = {s.path: s.original_content for s in summaries if s.original_content != s.content}
+        current = {s.path: s.content for s in summaries if s.original_content != s.content}
+        # A test-double pass edited its files before the engine saw them.
+        for stubs in doubles or ():
+            originals.update(stubs.originals)
+            for path, text in stubs.edited.items():
+                current.setdefault(path, text)
+        if language == "ruby":
+            bindings = bindings + tuple(
+                ruby_reports.left_pin_rows(
+                    originals, current, repo_dir, flag_key, treatment, accessors, spellings
+                )
+            )
+        if treatment:
+            bindings = bindings + tuple(
+                ruby_reports.unset_default_rows(originals, current, repo_dir, flag_key, spellings)
+            )
 
     # Every report row is in by now: drop those about a file the readiness
     # pass deleted (see where it runs).
@@ -4775,11 +4874,16 @@ def _transform_flag_attempt(
             ts_barrels.star_reach(repo_dir, resolver),
             ts_barrels.judged.get(),
         )
+    # A C# iterator whose last `yield` went, by whichever pass, stays one. Last
+    # of the edits, so the checks below judge the text with it.
+    yield_reasons: dict[str, str] = {}
+    if language == "csharp":
+        summaries, yield_reasons = cs_last_yield.settle(summaries, Rewrite)
     changed = [s for s in summaries if s.original_content != s.content]
     # Last of all, off the bytes that stay on disk: every pass above has run, so a
     # local one of them removed is not named.
     bindings = bindings + _unread_locals(summaries, language, repo_dir)
-    reasons: dict[str, str] = {**withheld_views, **barrel_reasons, **branch_test_reasons}
+    reasons: dict[str, str] = {**withheld_views, **barrel_reasons, **branch_test_reasons, **scope_reasons, **yield_reasons}
     run_tokens = _RunTokens(summaries, language)
     # What a read of the flag spells: its key, as the code spells it and as
     # each alias does, the key constants that hold it, its keyless wrappers,
@@ -4876,7 +4980,8 @@ def _transform_flag_attempt(
         # helper's body brings.
         if reason is None:
             fused = fused_words.fused_names(
-                s.original_content, s.content, _grammar_of(s.path, language), run_tokens, read_markers
+                s.original_content, s.content, _grammar_of(s.path, language), run_tokens, read_markers,
+                cs_typeless_arms.written(s.path),
             )
             if fused:
                 reason = (
@@ -4951,7 +5056,7 @@ def _transform_flag_attempt(
     # this removal folds away, changed by the run or not.
     if language in ("ts", "tsx", "js") and changed:
         for path, reason in _called_with_key_refusals(
-            repo_dir, language, flag_key, resolution, changed, [*sibling_readers, *paths]
+            repo_dir, language, flag_key, resolution, changed, [*sibling_readers, *paths], accessors
         ).items():
             if path not in reasons and path not in unprocessable:
                 reasons[path] = reason
@@ -4970,6 +5075,18 @@ def _transform_flag_attempt(
     # became `(nil)?.x`), asked of the bytes the run produced.
     if language == "swift" and changed:
         for path, reason in swift_ternary.refusals(changed, read_markers, file_deletion.deleted, typed_ternaries).items():
+            reasons.setdefault(path, reason)
+    # The same in C#: an arm whose type cannot be written, and any value the
+    # run left where nothing gives it a type.
+    if language == "csharp" and changed:
+        for path, reason in {
+            **cs_typeless_arms.refusals(changed, file_deletion.deleted),
+            **typeless_arms.refused,
+        }.items():
+            reasons.setdefault(path, reason)
+    # Whatever the run changed, or if it changed nothing: no mark stays.
+    if language == "csharp":
+        for path, reason in cs_typeless_arms.left_marked(repo_dir, changed).items():
             reasons.setdefault(path, reason)
     if language == "python" and changed:
         for path, reason in py_key_survivors.refusals(
@@ -5200,7 +5317,16 @@ def _transform_flag_attempt(
         ),
         tuple(
             (os.path.relpath(r.path, repo_dir), r.line, r.reason, r.text)
-            for r in cross_file_keys.enum_findings(resolution)
+            for r in cross_file_keys.enum_findings(_without_dropped(resolution, dropped_overrides))
+        )
+        + tuple(
+            (os.path.relpath(path, repo_dir), line, cross_file_keys.TEST_OVERRIDE_DROPPED, text)
+            for path, line, _named, text in dropped_overrides
+        )
+        + (
+            dart_provider_overrides.findings(repo_dir, tuple(accessors), flag_key, resolution)
+            if language == "dart" and changed
+            else ()
         ),
         tuple(
             (os.path.relpath(f.path, repo_dir), f.line, f.reason, f.text, f.wrapper)
@@ -6642,13 +6768,14 @@ def _called_with_key_refusals(
     resolution: cross_file_keys.Resolution,
     changed,
     paths: list[str],
+    accessors: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """``{path: reason}`` for each TS-family file of the checkout (any of its
     extensions, not only this run's: a ``.tsx`` test of a ``.ts`` hook) that
     still asserts a call with the flag key once the run is done (see
     :func:`ts_expectations.called_with_key`). The key may be spelled as the
     literal or as a constant the cross-file resolution proved holds it."""
-    from flag_cleanup import ts_scope
+    from flag_cleanup import ts_key_calls, ts_scope
 
     names = frozenset(
         text for d in resolution.declarations for text in (d.name, f"{d.owner}.{d.name}" if d.owner else "") if text
@@ -6669,6 +6796,7 @@ def _called_with_key_refusals(
         if any(t in data for t in terms):
             candidates[source.resolved] = str(source.path)
     reasons: dict[str, str] = {}
+    judge = ts_key_calls.Judge(repo_dir, {str(Path(s.path).resolve()): s.original_content or "" for s in changed}, accessors)
     for resolved, path in sorted(candidates.items()):
         if resolved in gone:
             continue
@@ -6676,13 +6804,16 @@ def _called_with_key_refusals(
             text = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        found = ts_expectations.called_with_key(text, ts_scope.grammar(path), flag_key, names)
+        found = ts_expectations.called_with_key(
+            text, ts_scope.grammar(path), flag_key, names, lambda node, path=path: judge.unrelated(path, node)
+        )
         if found:
             reasons[path] = (
                 f"{found[0]!r} asserts a call with the flag key, which the removal folds away, "
                 "so delete or rewrite that test first"
                 + (f" ({len(found)} such assertions)" if len(found) > 1 else "")
             )
+    ts_key_calls.report(flag_key, judge.kept)
     return reasons
 
 
@@ -7488,19 +7619,24 @@ def _delete_removed_state_tests(
             outcome = py_removed_state_tests.resolve(summary.original_content, summary.content, flag_key or "")
         else:
             outcome = removed_state_tests.resolve(summary.original_content, summary.content, grammar, flag_key)
-        if outcome is not None and outcome.names and words is None:
-            words = _checkout_words(repo_dir, python=True) if grammar == "python" else _checkout_words(repo_dir)
-        if outcome is None or (outcome.names and _named_in_checkout(words or {}, summary.path, outcome.names)):
-            result.append(summary)
-            continue
-        Path(summary.path).write_text(outcome.content, encoding="utf-8")
-        relative = os.path.relpath(summary.path, repo_dir)
-        deleted.extend((relative, removed_state_tests.REMOVED_STATE_TEST, title) for title in outcome.titles)
-        deleted.extend(
-            (relative, removed_state_tests.REMOVED_STATE_MIXED_TEST, f"{title}\n{'; '.join(quoted)}")
-            for title, quoted in outcome.mixed
-        )
-        result.append(Rewrite(summary.path, summary.original_content, outcome.content))
+        # The second pass deletes a test of an assertion the first does not
+        # read; one it cannot delete is listed, and never refuses the flag.
+        for further in (False, True):
+            if further:
+                outcome = indirect_assertions.remove(summary.original_content, summary.content, grammar, flag_key)
+            if outcome is not None and outcome.names and words is None:
+                words = _checkout_words(repo_dir, python=True) if grammar == "python" else _checkout_words(repo_dir)
+            if outcome is None or (outcome.names and _named_in_checkout(words or {}, summary.path, outcome.names)):
+                continue
+            Path(summary.path).write_text(outcome.content, encoding="utf-8")
+            relative = os.path.relpath(summary.path, repo_dir)
+            deleted.extend((relative, removed_state_tests.REMOVED_STATE_TEST, title) for title in outcome.titles)
+            deleted.extend(
+                (relative, removed_state_tests.REMOVED_STATE_MIXED_TEST, f"{title}\n{'; '.join(quoted)}")
+                for title, quoted in outcome.mixed
+            )
+            summary = Rewrite(summary.path, summary.original_content, outcome.content)
+        result.append(summary)
     tests = [(path, text) for path, kind, text in deleted if kind == removed_state_tests.REMOVED_STATE_TEST]
     mixed = [(path, text) for path, kind, text in deleted if kind == removed_state_tests.REMOVED_STATE_MIXED_TEST]
     if tests:
@@ -8021,27 +8157,95 @@ def _rewrite_python_key_imports(
     return result
 
 
+def _without_dropped(
+    resolution: cross_file_keys.Resolution, dropped: tuple[tuple[str, int, int, str], ...]
+) -> cross_file_keys.Resolution:
+    """``resolution`` for the report, without the one mention of the entry
+    each dropped override held: its line may hold others, which stay."""
+    if not dropped:
+        return resolution
+    gone = Counter((Path(path).resolve(), named) for path, _line, named, _text in dropped)
+    paths = {path for path, _named in gone}
+    left = []
+    for refusal in resolution.refusals:
+        place = (Path(refusal.path).resolve(), refusal.line)
+        if refusal.entry and refusal.reason == cross_file_keys.NOT_A_READ and place[0] in paths and gone[place]:
+            gone[place] -= 1
+        else:
+            left.append(refusal)
+    return replace(resolution, refusals=tuple(left))
+
+
+def _settle_dart_overrides(
+    summaries,
+    paths: list[str],
+    accessors: tuple[str, ...],
+    negated: tuple[str, ...],
+    resolution: cross_file_keys.Resolution,
+    repo_dir: str,
+    treatment: bool,
+) -> tuple[list, tuple[tuple[str, int, int, str], ...]]:
+    """Apply :func:`dart_override_pins.settle`. With each override dropped:
+    ``(path, line, line naming the entry, "call\\nvalue")``, by the lines of
+    the file before the run, as the findings about it give them."""
+    if not any(s.original_content != s.content for s in summaries):
+        return summaries, ()
+    dropped: list[tuple[str, int, int, str]] = []
+    result = list(summaries)
+    held = {str(Path(s.path).resolve()): i for i, s in enumerate(result)}
+    opposite = frozenset(rule_synthesis.plain_name(n) for n in negated)
+    names = tuple(dict.fromkeys([*(rule_synthesis.plain_name(a) for a in accessors), *opposite]))
+    for edit in dart_override_pins.settle(repo_dir, paths, names, opposite, resolution, treatment):
+        git_ops.before_writing([edit.path])
+        Path(edit.path).write_bytes(edit.after.encode("utf-8"))
+        index = held.get(str(Path(edit.path).resolve()))
+        if index is None:
+            result.append(Rewrite(edit.path, edit.before, edit.after))
+        else:
+            result[index] = Rewrite(result[index].path, result[index].original_content, edit.after)
+        original = edit.before if index is None else result[index].original_content
+        dropped.extend((edit.path, *row) for row in dart_override_pins.overrides(original, names, resolution))
+    return result, tuple(dropped)
+
+
 def _rewrite_dart_key_imports(
     summaries, resolution: cross_file_keys.Resolution, repo_dir: str
 ) -> list:
-    """Trim or delete each Dart reader's import of a key constant its folds stranded."""
+    """Trim or delete each Dart reader's import of a key constant its folds
+    stranded. A part's imports are its library's, so that file is edited."""
     if not resolution.readers:
         return summaries
-    result = []
+    result = list(summaries)
+    held = {str(Path(s.path).resolve()): i for i, s in enumerate(result)}
     for summary in summaries:
         resolved = str(Path(summary.path).resolve())
         if summary.original_content == summary.content or resolved not in resolution.readers:
-            result.append(summary)
             continue
-        visible = tuple(d for d in resolution.declarations if d.path != resolved)
+        library = cross_file_dart.part_library(resolved, summary.content, repo_dir)
+        target = resolved if library is None else str(library)
+        index = held.get(target)
+        if index is None:
+            with open(target, encoding="utf-8", newline="") as handle:
+                before = current = handle.read()
+            path = target
+        else:
+            before, current, path = result[index].original_content, result[index].content, result[index].path
+        visible = tuple(d for d in resolution.declarations if d.path != target)
         cleaned = cross_file_dart.rewrite_stranded_imports(
-            resolved, summary.content, visible, resolution.readers[resolved], repo_dir
+            target, current, visible, resolution.readers[resolved], repo_dir
         )
-        if cleaned == summary.content:
-            result.append(summary)
+        if cleaned == current:
             continue
-        Path(summary.path).write_text(cleaned, encoding="utf-8")
-        result.append(Rewrite(summary.path, summary.original_content, cleaned))
+        # A part's library may be no candidate of the run, so it is brought
+        # under the flag's undo here. ``newline=""``: CRLF stays CRLF.
+        git_ops.before_writing([path])
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(cleaned)
+        if index is None:
+            held[target] = len(result)
+            result.append(Rewrite(path, before, cleaned))
+        else:
+            result[index] = Rewrite(path, before, cleaned)
     return result
 
 
@@ -9924,6 +10128,7 @@ def _inline_constant_members(
                 data = data[: span.start] + (sentinel + span.suffix).encode("utf-8") + data[span.end :]
             originals[path] = source
             mock_stubs._write_exact(path, data.decode("utf-8"))
+        cs_typeless_arms.current().mark_every(originals, summaries)
     except kotlin_sentinel.SentinelCollisionError as exc:
         if isinstance(exc, kotlin_sentinel.StaleSpanError):
             logger.warning(
@@ -10020,6 +10225,55 @@ def _inline_python_literals(summaries) -> list:
         Path(summary.path).write_text(result, encoding="utf-8")
         folded.append(Rewrite(summary.path, summary.original_content, result))
     return folded
+
+
+def _mark_scopes(paths: Iterable[str], language: str) -> dict[str, tuple[str, str]]:
+    """Write :func:`scope_kinds.mark` of each file; per file it changed, the
+    text as it was and as it is now."""
+    scoped: dict[str, tuple[str, str]] = {}
+    if language not in scope_kinds.LANGUAGES:
+        return scoped
+    for path in dict.fromkeys(paths):
+        try:
+            source = Path(path).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        text = scope_kinds.mark(source, language)
+        if text != source:
+            Path(path).write_text(text, encoding="utf-8", newline="")
+            scoped[path] = (source, text)
+    return scoped
+
+
+def _restore_scopes(summaries, scoped: dict[str, tuple[str, str]], language: str) -> tuple[list, dict[str, str]]:
+    """Take the marks of :func:`_mark_scopes` out again and write back what a
+    function lost with its removed branch, with a reason per file where that
+    cannot be done."""
+    kept = []
+    reasons: dict[str, str] = {}
+    left = dict(scoped)
+    for summary in summaries:
+        left.pop(summary.path, None)
+        if summary.path not in scoped:
+            kept.append(summary)
+            continue
+        source, marked = scoped[summary.path]
+        folded = summary.content
+        if folded == marked:
+            result, reason = source, None
+        else:
+            if language == "php":
+                # The conditions the engine leaves standing: they may hold a `yield` too.
+                folded = fold_php_literal_conditions(marked, folded)
+            result, reason = scope_kinds.restore(source, folded, language)
+        if reason is not None:
+            reasons[summary.path] = reason
+        Path(summary.path).write_text(result, encoding="utf-8", newline="")
+        kept.append(Rewrite(summary.path, source, result))
+    # The files the engine had nothing to say about.
+    for path, (source, _marked) in left.items():
+        Path(path).write_text(source, encoding="utf-8", newline="")
+    return kept, reasons
 
 
 def _remove_stranded_statements(
@@ -11070,7 +11324,8 @@ def _execute(
             **argument_flags,
         )
         try:
-            summaries = execute_piranha(args)
+            opened_by = _opened_by(rules, substitutions) if piranha_language in _SEPARATED_LANGUAGES else None
+            summaries = _execute_separated(args, paths, piranha_language, flag_key, opened_by)
         except BaseException as exc:  # noqa: BLE001 - see below
             # pyo3 surfaces a Rust panic as pyo3_runtime.PanicException, which
             # derives from BaseException rather than Exception, so it can only
@@ -11082,14 +11337,99 @@ def _execute(
                 "PanicException",
             ):
                 raise
+            message = str(exc)
+            if ts_joined.holds_mark(message):
+                # The panic quotes the file as the engine had it, marks and all.
+                raise PiranhaTransformError(
+                    f"Piranha aborted while removing {flag_key!r} from {repo_dir}: "
+                    f"{ts_joined.without_marks(message)}"
+                ) from None
             raise PiranhaTransformError(
-                f"Piranha aborted while removing {flag_key!r} from {repo_dir}: {exc}"
+                f"Piranha aborted while removing {flag_key!r} from {repo_dir}: {message}"
             ) from exc
         # What each run saw and wrote: Gate 1 judges a C# test the grammar
         # misgroups by the tree the engine folded along.
         for summary in summaries:
             syntax.record_engine_view(summary.path, summary.original_content, summary.content)
         return summaries
+
+
+#: The engine's language names under which statements are kept apart.
+_SEPARATED_LANGUAGES = {
+    _LANGUAGES[name].piranha_id: name for name in ("ts", "tsx", "js")
+}
+
+
+def _opened_by(rules: str, substitutions: Mapping[str, str]) -> re.Pattern | None:
+    """What a file has to contain for the engine to open it under ``rules``, or
+    ``None`` when it opens every file: one of the values it fills the holes of
+    the rules it starts from with, ``true`` and ``false`` aside."""
+    names = {
+        name for rule in tomllib.loads(rules).get("rules", ())
+        if rule.get("is_seed_rule", True) for name in rule.get("holes", ())
+    }
+    if not names:
+        return None
+    values = [v for v in map(substitutions.get, sorted(names)) if v and v.lower() not in ("true", "false")]
+    try:
+        return re.compile("|".join(values)) if values else None
+    except re.error:
+        return None
+
+
+def _execute_separated(
+    args, paths: list[str], piranha_language: str, flag_key: str, opened_by: re.Pattern | None = None
+) -> list:
+    """The engine's run, with the statements of a TypeScript or JavaScript file
+    kept apart while it edits (:mod:`flag_cleanup.ts_joined`). Every file it
+    marked is on disk without its marks when this returns or raises. A file
+    without ``opened_by`` is one the engine won't open, and is not parsed."""
+    grammar = _SEPARATED_LANGUAGES.get(piranha_language)
+    if grammar is None:
+        return execute_piranha(args)
+    marked: dict[str, ts_joined.Separated] = {}
+    try:
+        for path in paths:
+            try:
+                source = Path(path).read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if opened_by is not None and not opened_by.search(source):
+                continue
+            try:
+                separated = ts_joined.separate(source, grammar)
+            except ts_joined.MarkLeft as problem:
+                raise PiranhaTransformError(f"{path} can't be edited for {flag_key!r}: {problem}") from problem
+            if separated is not None:
+                marked[path] = separated
+                Path(path).write_bytes(separated.marked.encode("utf-8"))
+        if not marked:
+            return execute_piranha(args)
+        by_path = {os.path.abspath(path): path for path in marked}
+        summaries = []
+        for summary in execute_piranha(args):
+            path = by_path.get(os.path.abspath(summary.path))
+            if path is None and ts_joined.holds_mark(summary.content):
+                raise PiranhaTransformError(f"removing {flag_key!r} moved a mark into {summary.path}")
+            if path is not None:
+                separated = marked[path]
+                try:
+                    content = ts_joined.rejoin(separated, summary.content, grammar)
+                except ts_joined.MarkLeft as problem:
+                    raise PiranhaTransformError(f"removing {flag_key!r} from {path}: {problem}") from problem
+                if content is None:
+                    raise PiranhaTransformError(
+                        f"removing {flag_key!r} from {path} would run two statements "
+                        "together without a semicolon"
+                    )
+                summary = ts_joined.SeparatedSummary(summary, separated, content)
+                Path(path).write_bytes(content.encode("utf-8"))
+                del marked[path]
+            summaries.append(summary)
+        return summaries
+    finally:
+        for path, separated in marked.items():
+            Path(path).write_bytes(separated.original.encode("utf-8"))
 
 
 def _print_width_facts(paths: list[str], repo_dir: str) -> dict[str, list[dict[str, str]]]:

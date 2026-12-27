@@ -176,12 +176,9 @@ holes = ["treated", "sentinel"]
 # the mutation costs the negation too — over-refusal, in the direction this
 # tool errs everywhere else, and no worse than the abort it replaces.
 #
-# Deleting the `await` statement is safe and that was MEASURED rather than
-# reasoned about, because "async method lacks await" (CS1998) would be a
-# warning some customers build with `TreatWarningsAsErrors`. It does not fire:
-# an `async Task` method whose only `await` is removed compiles with zero
-# warnings on net8.0, net9.0 AND net10.0, checked with `TreatWarningsAsErrors`
-# on and confirmed live by making an unused local error out in the same build.
+# Deleting the `await` statement leaves an `async` method without one, and
+# whether that is the CS1998 warning depends on the SDK, not on the target
+# framework: measured, the .NET 8 SDK reports it, 10 and 11 don't.
 [[rules]]
 name = "delete_discarded_boolvariation_statement"
 query = """(

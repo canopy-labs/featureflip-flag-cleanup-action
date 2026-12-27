@@ -40,7 +40,8 @@ smaller:
 * a ``dart:`` library, a package outside the checkout (or one of the
   checkout that pub is not proven to resolve there, see
   :func:`path_package`), a conditional IMPORT and anything outside the
-  checkout refuse, because the declarations are not in hand. A
+  checkout refuse, because the declarations are not in hand (a ``show`` of a
+  :data:`SDK_EXTENSIONS` library is judged by the names it spells). A
   conditional EXPORT brings the union of its alternatives' names;
   The one exception is the Featureflip Dart SDK itself (see
   :func:`audited_sdk`), whose namespace was read off every published
@@ -133,6 +134,27 @@ AUDITED_SDK_VERSIONS = frozenset({
 _PUB_DEV = frozenset({"https://pub.dev", "https://pub.dartlang.org"})
 _MENTIONS_SDK = re.compile(rf"\b{AUDITED_SDK_PACKAGE}\b")
 _LOCK_FIELD = re.compile(r"^\s+(source|version|url):\s*['\"]?([^'\"\s]*)['\"]?\s*$")
+
+
+#: The ``dart:`` libraries a ``show`` import of which can be judged, mapped to
+#: the EXTENSIONS each exports (read off the Dart 3.11 and Flutter SDK sources).
+#: Such an import spells every name it binds, and a use of one spells it too,
+#: except an extension's: a call spells only the member. ``dart:ffi``,
+#: ``dart:js_interop`` and the like are mostly extensions and are left out, as
+#: is any library not read.
+SDK_EXTENSIONS: dict[str, frozenset[str]] = {
+    "dart:async": frozenset({
+        "FutureExtensions", "FutureIterable", *(f"FutureRecord{n}" for n in range(2, 10)),
+    }),
+    "dart:collection": frozenset({"IterableExtensions", "NullableIterableExtensions"}),
+    **dict.fromkeys(
+        (
+            "dart:convert", "dart:developer", "dart:io", "dart:isolate", "dart:math",
+            "dart:typed_data", "dart:ui",
+        ),
+        frozenset(),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -954,6 +976,81 @@ def _extension_member_names(extension: Node) -> frozenset[str] | None:
     if "call" in names:
         return None
     return frozenset(names)
+
+
+#: Code in a doc comment: a fenced block, then an inline span. No link there.
+_DOC_CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
+#: ``[Name]``, ``[Name.member]`` or ``[prefix.Name.member]``, but not the text of
+#: a Markdown link (``[Name](url)``, ``[Name][ref]``) or its definition.
+_DOC_LINK = re.compile(r"(?<![\]\\])\[(?:new\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,2})\](?![(\[:])")
+
+
+_DOC_COMMENTS = ("comment", "documentation_comment")
+
+
+def doc_links(program: Node) -> frozenset[str]:
+    """Every name a doc comment of ``program`` links to, as written, except one
+    the file declares itself, or the type the comment is in or above has as a
+    member. A ``///`` line inside a block documents nothing."""
+    own = declared_names(program)
+    mine = own.names if own is not None else frozenset()
+    found: set[str] = set()
+    stack = [program]
+    while stack:
+        node = stack.pop()
+        if node.type not in _DOC_COMMENTS:
+            stack.extend(node.children)
+            continue
+        above = node.prev_sibling
+        if node.parent.type == "block" or above is not None and above.type in _DOC_COMMENTS:
+            continue
+        # Consecutive ``///`` lines are one comment, or a fence would never close.
+        lines: list[str] = []
+        after: Node | None = node
+        while after is not None and after.type in (*_DOC_COMMENTS, "annotation", "marker_annotation"):
+            text = after.text.decode("utf-8", "replace")
+            if text.startswith(("///", "/**")):
+                lines.append(text)
+            after = after.next_sibling
+        names = set(_DOC_LINK.findall(_DOC_CODE.sub(" ", "\n".join(lines))))
+        if names:
+            body = node.parent if node.parent.type.endswith("_body") else None
+            if body is None and after is not None:
+                body = next((c for c in after.named_children if c.type.endswith("_body")), None)
+            hidden = mine if body is None else mine | member_names(body)
+            found |= {name for name in names if name.split(".")[0] not in hidden}
+    return frozenset(found)
+
+
+def member_names(body: Node) -> set[str]:
+    """The names of the members a type's body declares itself."""
+    found: set[str] = set()
+    stack = [c for c in body.named_children if c.type in ("method_signature", "declaration", "enum_constant")]
+    while stack:
+        node = stack.pop()
+        if node.type in (*_MEMBER_SIGNATURES, "enum_constant"):
+            name = node.child_by_field_name("name")
+            if name is not None:
+                found.add(name.text.decode("utf-8", "replace"))
+        elif node.type in _MEMBER_FIELD_ENTRIES:
+            found |= {c.text.decode("utf-8", "replace") for c in node.named_children[:1]}
+        else:
+            stack.extend(node.named_children)
+    return found
+
+
+def linked_through(links: frozenset[str], names, prefix: str | None = None) -> bool:
+    """Whether a link in ``links`` reaches one of ``names``, which an import
+    binds bare, or behind ``prefix``."""
+    for link in links:
+        parts = link.split(".")
+        if prefix is not None:
+            if parts[0] != prefix or len(parts) == 1:
+                continue
+            del parts[0]
+        if parts[0] in names:
+            return True
+    return False
 
 
 def declared_names(program: Node) -> Namespace | None:

@@ -4563,6 +4563,13 @@ def record_engine_view(path: str, seen: str, folded: str) -> None:
         views.setdefault(os.path.realpath(path), []).append((seen, folded))
 
 
+def respell_engine_views(respell: Callable[[str], str]) -> None:
+    """Give every recorded run the text ``respell`` makes of it: a pass that
+    marked code for the engine alone takes its marks out here too."""
+    for runs in (_ENGINE_VIEWS or {}).values():
+        runs[:] = [(respell(seen), respell(folded)) for seen, folded in runs]
+
+
 def engine_views_for(path: str) -> list[tuple[str, str]] | None:
     """The engine runs over ``path`` in the transform in progress, or
     ``None`` when none is being recorded."""

@@ -39,13 +39,13 @@ from __future__ import annotations
 
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import dart_entry_accessors, dart_namespace, key_const, source_index
+from flag_cleanup import dart_entry_accessors, dart_map_writers, dart_namespace, key_const, source_index
 
 #: The types whose static members the in-file delete rules remove. An
 #: ``enum`` or ``extension`` body is not one: a constant offered there would
@@ -187,6 +187,11 @@ def _enum_entries(
             if not spellings and slots is not None and closed and _named_like_the_key(
                 constant, entry_name, flag_key, key, owner
             ):
+                written = _removed_value_written(owner, entry_name, entry)
+                if written:
+                    refused.append(xk.refusal(path, constant, xk.ENUM_UNPROVEN, source, entry))
+                    refused.extend(written)
+                    continue
                 # Holds no key string and is NAMED like the key: read only
                 # when handed whole to an accessor proven to look it up.
                 decl = xk.KeyDeclaration(
@@ -228,6 +233,31 @@ def _named_like_the_key(constant: Node, name: str, flag_key: str, key: re.Patter
         for accessor in _whole_entry_accessors(accessors)
     }
     return "proven" in verdicts and "refused" not in verdicts
+
+
+def _removed_value_written(owner: str, name: str, entry: str) -> list[xk.Refusal]:
+    """A refusal at each place production code writes, for the entry, the
+    value the flag is NOT being removed as (:mod:`~flag_cleanup.dart_map_writers`):
+    the opposite one behind a negated accessor, whose map holds the opposite.
+    Empty when the run did not say which value it keeps."""
+    kept = xk.REMOVED_AS.get()
+    context = xk.RESOLVING.get()
+    if kept is None or context is None:
+        return []
+    repo_dir, accessors = context
+    spec = dart_entry_accessors.entry_spec(owner, name, frozenset())
+    negated = xk.NEGATED_READS.get()
+    removed = {
+        str(kept == (accessor in negated)).lower()
+        for accessor in _whole_entry_accessors(accessors)
+        if dart_entry_accessors.offers(repo_dir, accessor, spec, accessors) == "proven"
+    }
+    ctx = dart_entry_accessors._context(repo_dir, accessors)
+    return [
+        xk.refusal(path, node, xk.ENTRY_WRITTEN, data.decode("utf-8", "replace"), entry)
+        for value in sorted(removed)
+        for path, data, node in dart_map_writers.sites(ctx, spec, value)
+    ]
 
 
 def _whole_entry_accessors(accessors) -> list[str]:
@@ -817,8 +847,17 @@ _OCCURRENCES = frozenset({"identifier", "identifier_dollar_escaped"})
 _DOTTED = frozenset({"qualified", "scoped_identifier"})
 
 
+_TYPEDEF_WORD = re.compile(r"(?<![\w$])typedef(?![\w$])")
+_WORD = re.compile(r"[A-Za-z_$][\w$]*")
+
+
 def _typedef_share(text: str) -> tuple[frozenset[str], bool]:
     program = dart_namespace.parse(text.encode("utf-8"))
+    if program.has_error:
+        # What it declares cannot be read off the tree. A typedef needs the
+        # word, and its own name is spelled, so this is a superset of them.
+        names = _WORD.findall(text) if _TYPEDEF_WORD.search(text) else ()
+        return frozenset(names), False
     names = {
         _text(c)
         for alias in program.named_children
@@ -826,18 +865,19 @@ def _typedef_share(text: str) -> tuple[frozenset[str], bool]:
         for c in alias.named_children
         if c.type == "type_identifier"
     }
-    return frozenset(names), not program.has_error
+    return frozenset(names), True
 
 
-def _typedef_names(shares, incomplete: bool, _unreadable: bool) -> frozenset[str] | None:
-    if incomplete:
+def _typedef_names(shares, _incomplete: bool, unreadable: bool) -> frozenset[str] | None:
+    if unreadable:
         return None
     return frozenset().union(*(share for _path, share in shares))
 
 
 #: Every name a typedef in the checkout may declare (every type name in its
 #: head, the safe direction), or None when a file could not be read: then any
-#: qualifier may be one.
+#: qualifier may be one. A file that does not parse counts only for the names
+#: it spells, and only when it spells ``typedef``.
 _TYPEDEFS = xk.CheckoutIndex("Dart", (".dart",), _typedef_share, _typedef_names)
 
 
@@ -1042,6 +1082,8 @@ class _Judgement:
         self.prefixes = {imp.prefix for imp in scope.imports if imp.prefix is not None}
         self.reads: list[xk.KeyReference] = []
         self.refused: list[xk.Refusal] = []
+        #: Doc comments linking to an enum entry: listed, and void no read.
+        self.linked: list[xk.Refusal] = []
         #: (engine owner text, member) of every read-position mention left
         #: unproven, for the clone check in :meth:`finish`.
         self.unproven: list[tuple[str | None, str, Node]] = []
@@ -1416,13 +1458,24 @@ class _Judgement:
         return self.data[argument.start_byte:chain[-2].end_byte].decode("utf-8", "replace")
 
     def doc_comments(self, decl) -> None:
+        """A doc comment linking to ``decl``. The link still resolves when the
+        run leaves the declaration, which it always does for an enum entry; any
+        other declaration may be deleted, so the comment refuses its reads."""
         if decl not in self.reachable and not self.reads:
             return
         pattern = re.compile(r"\[(?:[A-Za-z_$][\w$]*\.){0,2}%s\]" % re.escape(decl.name))
         for node in xk.walk(self.program):
             if node.type in _COMMENTS and _text(node).startswith(("///", "/**")):
-                if pattern.search(_text(node)):
+                links = [m.start() for m in pattern.finditer(_text(node))]
+                if links and decl.kind != xk.ENUM_ENTRY:
                     self.refuse(node, xk.NOT_A_READ, decl)
+                elif links:
+                    found = xk.refusal(self.path, node, xk.NOT_A_READ, self.source, decl.entry)
+                    lines = _text(node).split("\n")
+                    for row in sorted({_text(node).count("\n", 0, at) for at in links}):
+                        # The line holding the link, not the `/**` above it.
+                        text = lines[row].strip() if row else found.text
+                        self.linked.append(replace(found, line=found.line + row, text=text, harmless=True))
 
     # -- the identifiers a proven route relies on ------------------------
 
@@ -1466,8 +1519,8 @@ class _Judgement:
             if (owner, member) in proven:
                 self.refuse(node, xk.UNSUPPORTED_FORM)
         if self.refused:
-            return [], self.refused
-        return list(dict.fromkeys(self.reads)), []
+            return [], self.refused + self.linked
+        return list(dict.fromkeys(self.reads)), self.linked
 
 
 def _named_without_comments(node: Node) -> list[Node]:
@@ -1986,36 +2039,92 @@ def references(path, source, declarations, accessors, repo_dir):
     judgement = _Judgement(path, data, program, scope, targets, accessors, repo_dir)
     for decl in declarations:
         judgement.judge(decl)
+    if me == scope.library and scope.parts:
+        # `show NAME` for a read in a part: the stranded-import pass trims it.
+        judgement.shown = [
+            (decl, node)
+            for decl, node in judgement.shown
+            if not _a_part_reads(scope, root, decl, declarations, accessors, repo_dir)
+        ]
     reads, refused = judgement.finish()
-    if scope.parts and (reads or refused) and not _parts_silent(me, program, scope, root, declarations):
-        # A part's reads would need its library's import edited, and a
-        # part can declare what shadows a name: refused whole.
+    if scope.parts and (reads or refused) and not _parts_silent(me, scope, root, Path(repo_dir).resolve(), declarations):
+        # Another file of the library may read through the same imports, or
+        # hold what keeps the declaration: refused whole.
         return [], _whole_file(path, source, declarations)
     return reads, refused
 
 
-def _parts_silent(me: Path, program: Node, scope: _Scope, root: Path, declarations) -> bool:
-    """Whether ``me`` is the library itself and none of its parts spells a
-    name the declarations are read through: then every read and refusal is
-    in this file. The parts' top-level names are already in the scope's own
-    names (they shadow an import there too), and the stranded-import pass
-    counts what the parts spell, so a library with parts is judged like one
-    without. Every part must parse."""
-    if me != scope.library or scope.own is None:
+def _a_part_reads(scope: _Scope, root: Path, decl, declarations, accessors, repo_dir) -> bool:
+    """Whether a part of ``scope``'s library holds a proven read of ``decl``."""
+    library = dart_namespace.read(scope.library)
+    for part in (library is not None and _part_paths(library, scope.library, root)) or ():
+        try:
+            text = part.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        reads, _ = references(str(part), text, declarations, accessors, repo_dir)
+        if any(r.member == decl.name for r in reads):
+            return True
+    return False
+
+
+def _without_import_combinators(path: Path) -> str:
+    """The text of the library at ``path`` with each import's ``show`` and
+    ``hide`` blanked: they read nothing, and the stranded-import pass edits
+    them. Raises as ``read_bytes`` does."""
+    data = bytearray(path.read_bytes())
+    for node in xk.walk(dart_namespace.parse(bytes(data))):
+        if node.type != "combinator":
+            continue
+        held = _in_import(node)
+        if held is not None and held.type == "import_specification":
+            data[node.start_byte : node.end_byte] = b" " * (node.end_byte - node.start_byte)
+    return data.decode("utf-8")
+
+
+def _parts_silent(me: Path, scope: _Scope, root: Path, within: Path, declarations) -> bool:
+    """Whether ``me`` is the only file of its library, part or the library
+    itself, that spells a name the declarations are read through: then every
+    read and refusal is in this file. The parts' top-level names are already
+    in the scope's own names (they shadow an import there too), a part's reads
+    are judged against its library's imports, and the stranded-import pass
+    edits that library and counts what every part spells. Every other file
+    must parse. An import's ``show`` or ``hide`` in the library is no
+    spelling. A part's read is refused when git ignores its library: the
+    commit could not carry the library's edit."""
+    if scope.own is None or not scope.library.is_relative_to(within):
+        return False  # a library outside the configured directory is not edited
+    if me != scope.library and str(scope.library) in xk._ignored(str(root)):
         return False
-    parts = _part_paths(program, me, root)
+    library = dart_namespace.read(scope.library)
+    parts = None if library is None else _part_paths(library, scope.library, root)
     if parts is None:
         return False
     words = {d.name for d in declarations} | {d.owner for d in declarations if d.owner}
     token = xk.mention_pattern(words)
-    for part in parts:
+    for other in (scope.library, *parts):
+        if other == me:
+            continue
         try:
-            text = part.read_text(encoding="utf-8")
+            if other == scope.library:
+                text = _without_import_combinators(other)
+            else:
+                text = other.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return False
-        if token.search(text) or dart_namespace.read(part) is None:
+        if token.search(text) or dart_namespace.read(other) is None:
             return False
     return True
+
+
+def part_library(path: str, content: str, repo_dir: str) -> Path | None:
+    """The library ``path`` is a part of, or None when it is not a part or its
+    library cannot be confirmed."""
+    program = dart_namespace.parse(content.encode("utf-8"))
+    if program.has_error or _part_of(program) is None:
+        return None
+    scope = _scope(Path(path).resolve(), program, Path(source_index.checkout_root(repo_dir)).resolve())
+    return None if scope is None else scope.library
 
 
 def _whole_file(path: str, source: str, declarations) -> list[xk.Refusal]:
@@ -2109,13 +2218,16 @@ def constant_module_pattern(constants, repo_dir) -> re.Pattern[str]:
 
 def rewrite_stranded_imports(path, content, declarations, references, repo_dir) -> str:
     """``content`` with each import a proven read went through trimmed or cut.
+    A part has no imports of its own: its reader's library is passed instead,
+    with the part's ``references``.
 
     Run after the folds and BEFORE the stranded-binding pass, which reads the
     declaring library from disk after its declaration was deleted and so
     cannot see that the import was ever used. A ``show`` name the library no
     longer declares is dropped (``undefined_shown_name`` fails analysis), and
     the directive goes when nothing it still brings is spelled: names, the
-    prefix, or an extension member (which applies wherever it is called).
+    prefix, or an extension member (which applies wherever it is called). A
+    doc comment linking to a name it brings keeps it too.
     """
     data = content.encode("utf-8")
     program = dart_namespace.parse(data)
@@ -2165,6 +2277,7 @@ def rewrite_stranded_imports(path, content, declarations, references, repo_dir) 
         for n in names_spelled
         if (n.parent is None or n.parent.type not in _NOT_A_LOOKUP) and not _is_binding(n)
     }
+    links = frozenset().union(*(dart_namespace.doc_links(tree) for tree in programs))
     edits: list[tuple[int, int, str]] = []
     for imp in _imports(program):
         if imp.prefix not in routes or imp.deferred or len(imp.uris) != 1:
@@ -2182,6 +2295,7 @@ def rewrite_stranded_imports(path, content, declarations, references, repo_dir) 
             used = imp.prefix in spelled or bool(any_spelled & names.members)
         else:
             used = bool(spelled & brought) or bool(any_spelled & names.members)
+        used = used or dart_namespace.linked_through(links, brought, imp.prefix)
         if (shown is not None and not shown) or not used:
             edits.append(_line_span(data, imp.directive) + ("",))
             continue
