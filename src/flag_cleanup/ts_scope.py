@@ -19,7 +19,8 @@ JavaScript file's declaration file and an explicit ``baseUrl``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -80,16 +81,51 @@ def bindings(root: Node, name: str) -> list[Node]:
     :func:`ts_syntax.binding_nodes`; import aliases and the three import forms
     it does not see are added. In ``import { a as b }`` only ``b`` is bound,
     and ``export { x }`` binds nothing."""
+    if _INDEXED and _INDEXED[-1][0] == root:
+        return list(_index().get(name, ()))
     return bindings_of(root, (name,))[name]
+
+
+#: The file :func:`indexed` holds and, once asked for, the bindings of every
+#: name in it.
+_INDEXED: list[tuple[Node, dict[str, list[Node]]]] = []
+
+
+@contextmanager
+def indexed(root: Node) -> Iterator[None]:
+    """Answers every :func:`bindings` of the file ``root`` from one pass over
+    it while open: for a judgment that asks about most names of a file, which
+    in a bundle is thousands of passes otherwise."""
+    _INDEXED.append((root, {}))
+    try:
+        yield
+    finally:
+        _INDEXED.pop()
+
+
+def _index() -> dict[str, list[Node]]:
+    root, found = _INDEXED[-1]
+    if not found:
+        found.update(_collected(root, None))
+        found.setdefault("", [])  # built, though the file may bind nothing
+    return found
 
 
 def bindings_of(root: Node, names: Iterable[str]) -> dict[str, list[Node]]:
     """:func:`bindings` of each of ``names``, from one pass over the file."""
     wanted = set(names)
-    found: dict[str, list[Node]] = {n: [] for n in wanted}
+    if _INDEXED and _INDEXED[-1][0] == root:
+        return {name: list(_index().get(name, ())) for name in wanted}
+    found = _collected(root, wanted)
+    return {name: found.get(name, []) for name in wanted}
+
+
+def _collected(root: Node, wanted: set[str] | None) -> dict[str, list[Node]]:
+    """The bindings of each name of ``wanted``, or of every name."""
+    found: dict[str, list[Node]] = {}
     for node in ts_syntax.binding_nodes(root):
         name = text(node)
-        if name not in wanted:
+        if wanted is not None and name not in wanted:
             continue
         parent = node.parent
         if parent is not None and parent.type == "export_specifier":
@@ -101,20 +137,23 @@ def bindings_of(root: Node, names: Iterable[str]) -> dict[str, list[Node]]:
             and parent.child_by_field_name("name") == node
         ):
             continue
-        found[name].append(node)
+        found.setdefault(name, []).append(node)
+    seen = {node.id for nodes in found.values() for node in nodes}
     for node in cross_file_keys.walk(root):
         if node.type == "import_specifier":
             alias = node.child_by_field_name("alias")
-            if alias is not None and text(alias) in wanted:
-                found[text(alias)].append(alias)
+            if alias is not None and (wanted is None or text(alias) in wanted):
+                found.setdefault(text(alias), []).append(alias)
         elif node.type in _IMPORT_HOLDERS:
             for c in node.named_children:
-                if c.type == "identifier" and text(c) in wanted:
-                    found[text(c)].append(c)
+                if c.type == "identifier" and (wanted is None or text(c) in wanted):
+                    found.setdefault(text(c), []).append(c)
         elif node.type in ("assignment_expression", "augmented_assignment_expression"):
             target = _assigned_identifier(node.child_by_field_name("left"))
-            if target is not None and text(target) in wanted and target not in found[text(target)]:
-                found[text(target)].append(target)
+            if target is None or (wanted is not None and text(target) not in wanted):
+                continue
+            if target.id not in seen:
+                found.setdefault(text(target), []).append(target)
     return found
 
 

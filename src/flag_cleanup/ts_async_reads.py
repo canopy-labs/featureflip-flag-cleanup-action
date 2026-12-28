@@ -79,7 +79,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import kotlin_sentinel, mock_stubs, rule_synthesis, source_bytes, source_index, ts_syntax
+from flag_cleanup import kotlin_sentinel, mock_stubs, rule_synthesis, source_bytes, source_index, ts_new, ts_syntax
 
 _EXTENSIONS = {".ts": "ts", ".tsx": "tsx", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts"}
 
@@ -6124,8 +6124,10 @@ def _string_consts(tree: Node) -> frozenset[str]:
     """The names a ``const`` of the file initialises with a string or a
     template literal: the only identifiers :func:`_static_key` resolves."""
     memo = source_index.run_memo("ts_async_reads.string_consts")
-    if memo is not None and id(tree) in memo and memo[id(tree)][0] is tree:  # identity: the memo keeps the tree it was built from, so a recycled id() never matches
-        return memo[id(tree)][1]
+    # Every caller climbs to its own Python object for the same root, so the node's own id is the key
+    # and `==` the test. The memo keeps the node, and with it the tree: its id is never given to another file.
+    if memo is not None and tree.id in memo and memo[tree.id][0] == tree:
+        return memo[tree.id][1]
     names: set[str] = set()
     for node in ts_syntax._walk(tree):
         if node.type == "variable_declarator" and _const_declarator(node):
@@ -6136,7 +6138,7 @@ def _string_consts(tree: Node) -> frozenset[str]:
                 names.add(_text(name))
     found = frozenset(names)
     if memo is not None:
-        memo[id(tree)] = (tree, found)
+        memo[tree.id] = (tree, found)
     return found
 
 
@@ -11710,7 +11712,7 @@ def _prototype_defined_anywhere(repo: "_Repo", names: frozenset[str] = frozenset
         here = str(Path(path).resolve())
         node = _repo_wide_violation(repo, here, tree, closed, handed)
         if node is not None:
-            found = (_shown(repo, here), node.start_point[0] + 1, _text(node)[:80])
+            found = (_shown(repo, here), node.start_point[0] + 1, ts_new.plain(_text(node))[:80])
             break
     for key in sorted(handed) if found is None else ():
         found = _handed_key_misuse(repo, key, frozenset(handed[key]))
@@ -13774,7 +13776,7 @@ def _handed_key_misuse(repo: "_Repo", key: str, classes: frozenset[tuple[str, in
             ):
                 spelled = _decoded_string(node)
             if spelled == key and not _handed_key_use_ok(repo, path, tree, node, key, classes):
-                found = (_shown(repo, str(Path(path).resolve())), node.start_point[0] + 1, _text(node.parent or node)[:80])
+                found = (_shown(repo, str(Path(path).resolve())), node.start_point[0] + 1, ts_new.plain(_text(node.parent or node))[:80])
                 break
         if found is not None:
             break

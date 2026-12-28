@@ -50,7 +50,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import source_index, ts_barrels, ts_scope, ts_syntax
+from flag_cleanup import source_index, ts_barrels, ts_new, ts_scope, ts_syntax
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +370,7 @@ class Resolver:
         if obj is None or prop is None:
             return None, ""
         if prop.type == "private_property_identifier":
-            return None, f"`{_text(obj)[:40]}.{_text(prop)}` is a private field, and what it holds is not followed: " \
+            return None, f"`{ts_new.plain(_text(obj))[:40]}.{_text(prop)}` is a private field, and what it holds is not followed: " \
                 "trusted-accessors can name it, as path/to/file#Class.#field.member"
         found, why = self._origin(obj, file, depth + 1)
         return ((found[0], (*found[1], _text(prop))), "") if found is not None else (None, why)

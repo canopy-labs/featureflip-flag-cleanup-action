@@ -33,7 +33,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules]]
 # xconst: bare
@@ -62,7 +62,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # --- The property form: `getFlag{key}` is `await getFlag({ ..., key: KEY, ... })`.
 # `rule_synthesis.with_accessors` clones this block once per such accessor, with
@@ -120,7 +120,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 not_contains = ["""((computed_property_name) @computed)"""]
@@ -161,7 +161,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 not_contains = ["""((computed_property_name) @computed)"""]
@@ -197,7 +197,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules]]
 # xconst: flag-map-bare
@@ -219,7 +219,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # --- The flag-map form through lodash's `get`: `get(flags, KEY, false)` is
 # `flags[KEY]` with a boolean default, so it is folded wherever it stands. The
@@ -257,7 +257,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules]]
 # xconst: flag-map-bare
@@ -285,7 +285,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # --- Value positions of a flag-map read (owner ruling 2026-12-20): an operand of
 # `&&`/`||` wherever it stands, a property's value, a `return` value and an arrow
@@ -324,7 +324,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules]]
 # xconst: flag-map-bare
@@ -355,7 +355,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # --- redux-saga's `call` effect: `yield call(ACCESSOR, KEY)` resumes with the
 # accessor's result, so the effect folds like `ACCESSOR(KEY)` and leaves
@@ -385,7 +385,7 @@ groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated"]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # `yield* call(...)` delegates to the effect object rather than running it.
 [[rules.filters]]
@@ -419,7 +419,7 @@ groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated"]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # `yield* call(...)` delegates to the effect object rather than running it.
 [[rules.filters]]

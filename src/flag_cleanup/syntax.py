@@ -108,7 +108,7 @@ import tree_sitter_ruby
 import tree_sitter_swift
 from tree_sitter import Language, Node, Parser
 
-from flag_cleanup import blade_code, key_const, kotlin_when_arms, ts_dead_code, ts_switch_arms, ts_syntax
+from flag_cleanup import blade_code, key_const, kotlin_when_arms, ts_dead_code, ts_hoisted_names, ts_switch_arms, ts_syntax
 from flag_cleanup.key_const_visibility import VisibleKeyConst, visible_key_consts
 
 #: Languages :mod:`flag_cleanup.ts_syntax` owns outright. `js` is here rather
@@ -1014,6 +1014,99 @@ def _begins_a_sequence(node: Node, beyond: int) -> bool:
     )
 
 
+#: Node kinds whose bytes are data or prose, whitespace and line ends included:
+#: the literals, template text and comments of every grammar here. Named
+#: because several grammars give part of a literal's interior no token at all
+#: (a Dart multi-line string, the blank lines of a PHP heredoc, the space after
+#: a hole in a Swift raw string), so asking for the covering token alone read
+#: those bytes as layout. Numbers, lists and other non-text "literals" are not
+#: here.
+_TEXT_KINDS = frozenset(
+    {
+        "block_comment",
+        "comment",
+        "comment_directive",
+        "content",
+        "delimited_symbol",
+        "documentation_comment",
+        "encapsed_string",
+        "format_specifier",
+        "heredoc",
+        "heredoc_body",
+        "html_comment",
+        "interpolated_string_expression",
+        "interpreted_string_literal",
+        "jsx_text",
+        "line_comment",
+        "line_string_literal",
+        "multi_line_string_literal",
+        "multiline_comment",
+        "multiline_string_literal",
+        "nowdoc",
+        "raw_string_literal",
+        "regex",
+        "regex_literal",
+        "shell_command_expression",
+        "string",
+        "string_array",
+        "string_literal",
+        "subshell",
+        "symbol_array",
+        "template_literal_type",
+        "template_string",
+        "text",
+        "text_interpolation",
+        "uninterpreted",
+        "verbatim_string_literal",
+    }
+)
+
+
+def _owned_bytes(source: str, language: str) -> Callable[[int], bool]:
+    """Whether the whitespace at a byte offset of ``source`` belongs to the
+    program rather than to its layout, so that no tidy may change it.
+
+    Judged from the parse tree, and "yes" wherever the tree cannot say:
+
+    * the file does not parse, so which side of a quote a byte is on is a
+      guess;
+    * a token covers the byte, or a node of :data:`_TEXT_KINDS` does;
+    * the innermost node around it holds something other than whitespace
+      between two of its children there: text the grammar does not model;
+    * PHP after ``__halt_compiler``, which the grammar drops from the tree.
+    """
+    root = _root_node(source, language)
+    if root.has_error:
+        return lambda _offset: True
+    data = source.encode("utf-8")
+    spans = [
+        (node.start_byte, node.end_byte)
+        for node in _walk(root)
+        if node.child_count == 0 or node.type in _TEXT_KINDS
+    ]
+    if language in ("php", "blade"):
+        halted = data.lower().find(b"__halt_compiler")
+        if halted >= 0:
+            spans.append((halted, len(data)))
+
+    def owned(offset: int) -> bool:
+        if any(begin <= offset < end for begin, end in spans):
+            return True
+        node = root.descendant_for_byte_range(offset, offset + 1) or root
+        begin, end = node.start_byte, node.end_byte
+        if not begin <= offset < end:  # past what the tree covers
+            begin, end = 0, len(data)
+        for child in node.children:
+            if child.end_byte <= offset:
+                begin = max(begin, child.end_byte)
+            elif child.start_byte > offset:
+                end = min(end, child.start_byte)
+                break
+        return bool(data[begin:end].strip())
+
+    return owned
+
+
 def strip_introduced_trailing_whitespace(before: str, after: str, language: str) -> str:
     """Remove trailing whitespace THIS transform stranded, and nothing else.
 
@@ -1035,10 +1128,9 @@ def strip_introduced_trailing_whitespace(before: str, after: str, language: str)
       exactly as found. This is what keeps the pass from reformatting code the
       removal never touched — the same trap that made whole-file blank-line
       collapsing unacceptable for Python.
-    * **The whitespace must not sit inside a token.** Trailing spaces inside a
-      multi-line template literal are *data*: stripping them changes what the
-      program prints. Decided from the parse tree (see :func:`_leaf_spans`), not
-      from a list of string-ish node types.
+    * **The whitespace must be layout.** Trailing spaces inside a multi-line
+      string, a heredoc or template text are *data*: stripping them changes what
+      the program prints. Decided by :func:`_owned_bytes`.
 
     Language-general and gated on nothing: a language whose rules stand no node
     mid-line simply never produces a candidate line, so the pass is a no-op.
@@ -1046,7 +1138,7 @@ def strip_introduced_trailing_whitespace(before: str, after: str, language: str)
     if after == before or not supported(language):
         return after
     kept = {line.rstrip("\r\n") for line in before.splitlines(keepends=True)}
-    leaves: list[tuple[int, int]] | None = None
+    owned: Callable[[int], bool] | None = None
     out: list[str] = []
     offset = 0
     for raw in after.splitlines(keepends=True):
@@ -1058,11 +1150,9 @@ def strip_introduced_trailing_whitespace(before: str, after: str, language: str)
             offset += len(raw.encode("utf-8"))
             continue
         # Parsed once, and only if some line is actually a candidate.
-        if leaves is None:
-            leaves = _leaf_spans(after, language)
-        start = offset + len(stripped.encode("utf-8"))
-        inside_token = any(begin <= start < end for begin, end in leaves)
-        out.append(raw if inside_token else stripped + ending)
+        if owned is None:
+            owned = _owned_bytes(after, language)
+        out.append(raw if owned(offset + len(stripped.encode("utf-8"))) else stripped + ending)
         offset += len(raw.encode("utf-8"))
     return "".join(out)
 
@@ -1204,8 +1294,8 @@ def collapse_introduced_blank_runs(before: str, after: str, language: str) -> st
     left as found, so is any run no longer than the longest blank run the
     original had in or beside the changed lines it touches. Never lengthens,
     never touches a line the run did not change the neighbourhood of, and
-    never removes a blank line inside a token (a template literal, a block
-    comment: :func:`_leaf_spans`).
+    never removes a blank line inside a template literal or a block comment
+    (:func:`_owned_bytes`).
 
     Nor does it shorten a run below any blank run the original had between the
     lines on either side of it whose pairing is sure (the common first and last
@@ -1261,11 +1351,11 @@ def collapse_introduced_blank_runs(before: str, after: str, language: str) -> st
         drop.update(range(end - excess, end))
     if not drop:
         return after
-    leaves = _leaf_spans(after, language)
+    owned = _owned_bytes(after, language)
     out: list[str] = []
     offset = 0
     for index, line in enumerate(new):
-        if index in drop and not any(begin <= offset < finish for begin, finish in leaves):
+        if index in drop and not owned(offset):
             offset += len(line.encode("utf-8"))
             continue
         out.append(line)
@@ -1301,12 +1391,13 @@ def collapse_introduced_double_spaces(before: str, after: str, language: str) ->
 
     Same two conditions as :func:`strip_introduced_trailing_whitespace`, for
     the same reasons: a line present verbatim in ``before`` is the customer's
-    and is left alone, and a run inside a token (``'a,  b'``) is data.
+    and is left alone, and a run the program owns (``'a,  b'``,
+    :func:`_owned_bytes`) is data.
     """
     if after == before or not supported(language):
         return after
     kept = {line.rstrip("\r\n") for line in before.splitlines(keepends=True)}
-    leaves: list[tuple[int, int]] | None = None
+    owned: Callable[[int], bool] | None = None
     out: list[str] = []
     offset = 0
     for raw in after.splitlines(keepends=True):
@@ -1315,23 +1406,14 @@ def collapse_introduced_double_spaces(before: str, after: str, language: str) ->
             out.append(raw)
             offset += len(raw.encode("utf-8"))
             continue
-        if leaves is None:
-            leaves = _leaf_spans(after, language)
-        spans = leaves
+        if owned is None:
+            owned = _owned_bytes(after, language)
 
-        def _replace(match: re.Match, base: int = offset) -> str:
-            start = base + len(body[: match.start()].encode("utf-8"))
-            end = base + len(body[: match.end()].encode("utf-8"))
-            # Full containment, not mere overlap: the separator/bracket the
-            # match starts on (`,`, `;`, `{`, ...) is itself a childless leaf
-            # one byte wide, so a partial-overlap test is trivially true for
-            # every structural match and the pass would never collapse
-            # anything. A run is DATA only when one leaf's span swallows the
-            # whole match (e.g. a string_fragment covering 'a,  b') — a
-            # narrow punctuation leaf touching just the match's edge does not
-            # count.
-            inside_token = any(s <= start and end <= e for s, e in spans)
-            return match.group(0) if inside_token else _collapse_run(match)
+        def _replace(match: re.Match, base: int = offset, data: Callable[[int], bool] = owned) -> str:
+            # Every form is one separator or bracket and then the spaces; it is
+            # the spaces that must be layout.
+            space = base + len(body[: match.start() + 1].encode("utf-8"))
+            return match.group(0) if data(space) else _collapse_run(match)
 
         out.append(_INTRODUCED_RUN.sub(_replace, body) + raw[len(body) :])
         offset += len(raw.encode("utf-8"))
@@ -1364,23 +1446,21 @@ def collapse_introduced_carriage_returns(before: str, after: str, language: str)
       this pass fixes what the transform made, never what it found. A line the
       transform changed is collapsed whatever it held before, which only ever
       removes a ``\r`` outside a token.
-    * **The run must not sit inside a token.** A lone `\r` inside a multi-line
-      template literal or a raw string is *data*, and decided from the parse
-      tree rather than from a list of node types.
+    * **The run must be layout.** A lone `\r` inside a multi-line template
+      literal or a raw string is *data* (:func:`_owned_bytes`).
     """
     if after == before or not supported(language):
         return after
-    leaves: list[tuple[int, int]] | None = None
+    owned: Callable[[int], bool] | None = None
 
     def _replace(match: re.Match) -> str:
-        nonlocal leaves
+        nonlocal owned
         if match.group(0) in before:
             return match.group(0)
-        if leaves is None:
-            leaves = _leaf_spans(after, language)
+        if owned is None:
+            owned = _owned_bytes(after, language)
         start = len(after[: match.end(1)].encode("utf-8"))
-        inside_token = any(begin <= start < end for begin, end in leaves)
-        return match.group(0) if inside_token else match.group(1) + "\r\n"
+        return match.group(0) if owned(start) else match.group(1) + "\r\n"
 
     return _INTRODUCED_CR_RUN.sub(_replace, after)
 
@@ -2595,6 +2675,61 @@ def _literal_statements(source: str, language: str) -> int:
         if node.type in _LITERAL_HOLDING_STATEMENTS
         and node.named_child_count == 1
         and node.named_children[0].type in _BOOLEAN_LITERALS
+        and not _is_arrow_value(node)
+    )
+
+
+#: What a Java ``switch`` expression hangs under. A ``switch`` statement hangs under a
+#: block, a colon case, a label or an unbraced body instead.
+_SWITCH_VALUE_PLACES = frozenset(
+    {
+        "argument_list",
+        "array_initializer",
+        "assignment_expression",
+        "binary_expression",
+        "cast_expression",
+        "lambda_expression",
+        "parenthesized_expression",
+        "return_statement",
+        "ternary_expression",
+        "unary_expression",
+        "variable_declarator",
+        "yield_statement",
+    }
+)
+
+
+def _is_arrow_value(statement: Node) -> bool:
+    """Whether ``statement`` is the value of an arrow case in a Java ``switch`` expression.
+
+    ``default -> true;`` holds the same node as the statement ``true;``. In a switch
+    expression it is the value of the case and compiles; in a ``switch`` statement it
+    does not.
+    """
+    while (rule := statement.parent) is not None and rule.type == "switch_rule":
+        switch = rule.parent.parent if rule.parent is not None else None
+        place = switch.parent if switch is not None else None
+        if place is None or place.type != "expression_statement":
+            return place is not None and place.type in _SWITCH_VALUE_PLACES
+        # `case 1 -> switch (x) { ... };`: a value if the case around it takes one.
+        statement = place
+    return False
+
+
+def _emptied_arrow_cases(source: str, language: str) -> int:
+    """Java arrow cases that lost their body to the ``default`` after them.
+
+    ``case 1 -> default -> x;`` has no ERROR node: the grammar reads a lambda whose
+    parameter is named ``default``. That is a keyword, so it never compiles. A lost body
+    before another ``case``, or before a ``}``, is an ERROR.
+    """
+    if language != "java":
+        return 0
+    return sum(
+        node.type == "lambda_expression"
+        and (name := node.child_by_field_name("parameters")) is not None
+        and name.text == b"default"
+        for node in _walk(_parse(source, language))
     )
 
 
@@ -2622,7 +2757,7 @@ def _discarded_read_holding_call(
         if node.type not in _LITERAL_HOLDING_STATEMENTS or node.named_child_count != 1:
             continue
         call = node.named_children[0]
-        if call.type not in _CALL_NODES:
+        if call.type not in _CALL_NODES or _is_arrow_value(node):
             continue
         text = call.text.decode("utf-8", "replace")
         if not reads_flag(text, read_markers):
@@ -3188,15 +3323,19 @@ def _dead_loop_replacement(node: Node, dialect: _Dialect) -> bytes | None:
     return None
 
 
-def _hoisted_replacement(node: Node, dialect: _Dialect) -> bytes | None:
+def _hoisted_replacement(
+    node: Node, dialect: _Dialect, stranded: list[Node], kept: set[tuple[int, bytes]]
+) -> bytes | None:
     """``var a = 1, b = f();`` -> ``var a, b;``; None to delete ``node`` outright.
 
     The name stays declared for the code above it that may read it, and the
     initialiser, which could never run, goes. A destructuring pattern has no
     such short form, so it is left in place, and Gate 1 refuses the file.
     """
-    if not dialect.hoists or node.type != "variable_declaration":
+    if not dialect.hoists:
         return None
+    if node.type != "variable_declaration":
+        return ts_hoisted_names.replacement(node, stranded, kept)
     names = []
     for declarator in node.named_children:
         if declarator.type == "comment":
@@ -3275,9 +3414,10 @@ def remove_unreachable_statements(
     assert dialect is not None
     for _ in range(10):
         nodes = _unreachable_statement_nodes(data.decode("utf-8"), language)
+        kept: set[tuple[int, bytes]] = set()
         replacements = {
             (n.start_byte, n.end_byte): _dead_loop_replacement(n, dialect)
-            or _hoisted_replacement(n, dialect)
+            or _hoisted_replacement(n, dialect, nodes, kept)
             for n in nodes
         }
         # A `var` this cannot shorten (a destructuring pattern) comes back as
@@ -3736,7 +3876,23 @@ def _literal_members(source: str, language: str) -> int:
         and "string" not in node.type
         and "comment" not in node.type
         and data[max(0, node.start_byte - 1) : node.start_byte] != b"."
-        and pattern.match(data, node.end_byte) is not None
+        and (found := pattern.match(data, node.end_byte)) is not None
+        and not _next_statement(node, found.group(), language)
+    )
+
+
+def _next_statement(node: Node, between: bytes, language: str) -> bool:
+    """Whether the ``[`` after a literal opens a statement of its own.
+
+    A line end ends a Ruby, Python, Go or Swift statement, so ``v = True`` above
+    ``[a, b]`` indexes nothing unless the grammar reads it as one (Python inside
+    brackets). It does not end a JavaScript one.
+    """
+    return (
+        language in ("ruby", "python", "go", "swift")
+        and between.endswith(b"[")
+        and b"\n" in between
+        and (node.parent is None or node.parent.type not in ("element_reference", "subscript"))
     )
 
 
@@ -4183,7 +4339,7 @@ def _erb_trim_hazard(before: str, after: str) -> str | None:
 def refusal_reason(
     before: str, after: str, language: str, *, excused_initializers: int = 0,
     read_markers: tuple[str, ...] = (), blade_directives: Mapping[str, str | None] | None = None,
-    engine_views: Sequence[tuple[str, str]] | None = None,
+    engine_views: Sequence[tuple[str, str]] | None = None, served: bool | None = None,
 ) -> str | None:
     """Which of :func:`transform_broke_syntax`'s checks refused; ``None`` if none.
 
@@ -4297,7 +4453,7 @@ def refusal_reason(
         ):
             return "a flag read was left as a bare true or false statement"
         # The sharper reasons above and in `ts_syntax` win when both apply.
-        reason = ts_syntax.refusal_reason(before, after, language)
+        reason = ts_syntax.refusal_reason(before, after, language, served, read_markers)
         if reason is not None:
             return reason
         # Sound by construction, not by shape: a boolean literal the fold put
@@ -4494,6 +4650,8 @@ def refusal_reason(
                 "statement that does not compile"
             )
         return "a boolean literal was left standing as a statement"
+    if _emptied_arrow_cases(after, language) > _emptied_arrow_cases(before, language):
+        return "an arrow case of a switch lost its body"
     if _null_literal_comparisons(after, language) > _null_literal_comparisons(
         before, language
     ):

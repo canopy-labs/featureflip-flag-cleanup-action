@@ -57,7 +57,7 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import key_const, ruby_owner_reach, source_index, syntax
+from flag_cleanup import key_const, own_file_keys, ruby_owner_reach, source_index, syntax
 
 #: The suffixes the runner treats as Ruby and ERB. Spelled out rather than
 #: imported from the runner, which imports the shared module at load.
@@ -208,8 +208,8 @@ _UNOFFERED: dict[str, list[tuple[str, int]]] = {}
 #: name, with its line: anything but its own declaration and a bare read
 #: the in-file rules remove (``bool_variation(NAME, ...)``). A second
 #: assignment, ``const_set(:NAME, ...)``, ``private_constant :NAME``, a
-#: mutation (``NAME.replace(...)``) or a qualified read the in-file rules
-#: leave all make the declared value, or the deletion, unsafe to trust from
+#: mutation (``NAME.replace(...)``) or a qualified read not proven to
+#: be this constant all make the declared value, or the deletion, unsafe to trust from
 #: another file.
 _HOME_MENTIONS: dict[str, list[int]] = {}
 #: :func:`ruby_owner_reach.family` per ``(repo_dir, owner)``, for one
@@ -250,12 +250,12 @@ def declarations(path: str, source: str, flag_key: str) -> list[xk.KeyDeclaratio
         declared.add(left.start_byte)
     _OWNERS[path] = asked
     _UNOFFERED[path] = unoffered
-    _HOME_MENTIONS[path] = _home_mentions(root, raw, found, declared)
+    _HOME_MENTIONS[path] = _home_mentions(path, root, raw, found, declared)
     return found
 
 
 def _home_mentions(
-    root: Node, raw: bytes, offered: list[xk.KeyDeclaration], declared: set[int]
+    path: str, root: Node, raw: bytes, offered: list[xk.KeyDeclaration], declared: set[int]
 ) -> list[int]:
     if not offered:
         return []
@@ -265,9 +265,12 @@ def _home_mentions(
     for node in xk.walk(root):
         if node.type != "constant" or _text(node) not in names or node.start_byte in declared:
             continue
+        value = node
         if node.parent is not None and node.parent.type == "scope_resolution":
-            continue  # `Flags::NAME` in its own file: the in-file rules leave it
-        call = _read_call(node, frozenset())
+            if own_file_keys.judge(node, "ruby", path)[1] is not None:
+                continue  # `Other::NAME`, `obj::NAME`: the in-file rules leave it
+            value = node.parent
+        call = _read_call(value, frozenset())
         if call is not None and _dot_call(call):
             allowed.add(node.start_byte)
     lines: list[int] = []

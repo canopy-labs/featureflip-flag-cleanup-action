@@ -31,7 +31,7 @@ import logging
 from collections.abc import Iterator
 from pathlib import Path
 
-from flag_cleanup import key_const
+from flag_cleanup import key_const, own_file_keys
 from flag_cleanup.syntax import const_path_is_safe, key_const_names, key_const_withheld
 
 #: Languages whose key constant folds its reads whatever else uses the name.
@@ -137,6 +137,22 @@ def kept_message(path: str, before: str, language: str, flag_key: str) -> str | 
     )
 
 
+def _owner_reads_message(
+    path: str, language: str, flag_key: str, accessors: tuple[str, ...]
+) -> str | None:
+    """The line for a withheld file whose only reads of its key constant are
+    written ``Owner.NAME`` and not proven to mean it, or ``None``."""
+    with _quiet():
+        reads = [r for r in own_file_keys.file_reads(path, language, flag_key, accessors) if r.reason]
+    if not reads:
+        return None
+    listed = "; ".join(f"`{r.text}` (line {r.line}): {r.reason}" for r in reads)
+    return (
+        f"{path}: a flag read here may mean the key constant {reads[0].member} this file "
+        f"declares, so it is not folded and the constant is kept: {listed}"
+    )
+
+
 def withheld_message(
     path: str,
     language: str,
@@ -156,7 +172,7 @@ def withheld_message(
             source, language, flag_key, accessors, fold_only=language in FOLDS_ANY_KEPT_CONSTANT
         )
     if not reads:
-        return None
+        return _owner_reads_message(path, language, flag_key, accessors)
     names = ", ".join(dict.fromkeys(name for name, _, _ in reads))
     lines = ", ".join(str(line) for _, line, _ in reads)
     if any(ambiguous for _, _, ambiguous in reads):

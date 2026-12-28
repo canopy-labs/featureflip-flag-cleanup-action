@@ -3714,6 +3714,7 @@ def pr_body(
                 "to the constant.",
                 "",
             ]
+        lines += unknown_module_lines(unproven)
     if competing:
         count = len(competing)
         noun = "declaration" if count == 1 else "declarations"
@@ -4539,6 +4540,21 @@ def unjudged_enum_held(
     return [(path, text) for path, text in enum_held if os.path.abspath(path) not in judged]
 
 
+def unknown_module_lines(rows) -> list[str]:
+    """What to do about the ``unknown-module`` rows of a list, if any."""
+    if not any(row[2] == "unknown-module" for row in rows):
+        return []
+    return [
+        "> The `unknown-module` rows take a whole module this run cannot place, so it may be the file "
+        "that declares the key, and the code there may change the key. If the name is an alias, "
+        "write it down where the run reads it: under `paths` in a `tsconfig.json` or "
+        "`jsconfig.json`, or under `imports` in `package.json`. If it is a package, declare it "
+        "in `package.json`. For a name built at run time, import what is needed by name instead "
+        "of the whole module, or load it by one plain string.",
+        "",
+    ]
+
+
 def _enum_lines(
     enum_findings: tuple[tuple[str, int, str, str], ...],
     enum_held: tuple[tuple[str, str], ...],
@@ -4579,6 +4595,7 @@ def _enum_lines(
                 for path, line, reason, text in refused
             ),
         ]
+        lines += unknown_module_lines(refused)
     if overrides:
         lines += [
             f"> **⚠️ {len(overrides)} test override(s) of this flag's provider were left as "

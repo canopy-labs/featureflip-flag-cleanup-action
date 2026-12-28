@@ -48,6 +48,16 @@ not_enclosing_node = """[
   (labeled_statement (expression_statement))
 ] @braceless"""
 
+# The body of an arrow case (`case 1 -> assertTrue(true);`) stays: the case needs one.
+[[rules.filters]]
+not_enclosing_node = """(
+  (switch_rule
+    (expression_statement
+      (method_invocation
+        name: (identifier) @arrow_fn))) @arrow_case
+  (#eq? @arrow_fn "@assert_method")
+)"""
+
 [[rules]]
 name = "delete_trivially_false_assertion"
 query = """(
@@ -77,6 +87,16 @@ not_enclosing_node = """[
   (do_statement body: (expression_statement))
   (labeled_statement (expression_statement))
 ] @braceless"""
+
+# The body of an arrow case (`case 1 -> assertTrue(true);`) stays: the case needs one.
+[[rules.filters]]
+not_enclosing_node = """(
+  (switch_rule
+    (expression_statement
+      (method_invocation
+        name: (identifier) @arrow_fn))) @arrow_case
+  (#eq? @arrow_fn "@assert_method")
+)"""
 
 [[rules]]
 name = "delete_trivially_equal_assertion"
@@ -108,3 +128,13 @@ not_enclosing_node = """[
   (do_statement body: (expression_statement))
   (labeled_statement (expression_statement))
 ] @braceless"""
+
+# The body of an arrow case (`case 1 -> assertTrue(true);`) stays: the case needs one.
+[[rules.filters]]
+not_enclosing_node = """(
+  (switch_rule
+    (expression_statement
+      (method_invocation
+        name: (identifier) @arrow_fn))) @arrow_case
+  (#eq? @arrow_fn "@assert_method")
+)"""

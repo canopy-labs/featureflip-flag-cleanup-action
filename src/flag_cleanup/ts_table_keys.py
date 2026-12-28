@@ -46,7 +46,7 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import source_bytes, ts_syntax
+from flag_cleanup import source_bytes, ts_new, ts_syntax
 
 _TRANSPARENT = frozenset(
     {"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression", "type_assertion"}
@@ -270,7 +270,7 @@ class Prover:
         if spelled is not None:
             return self.spelled(spelled, folds)
         if node.type not in ("identifier", "shorthand_property_identifier"):
-            return f"the key `{_text(node)[:40]}` is not a literal, a constant or a parameter"
+            return f"the key `{ts_new.plain(_text(node))[:40]}` is not a literal, a constant or a parameter"
         return self._name_key(path, root, node, whole, folds)
 
     def spelled(self, spelled: str, folds: bool = False) -> str | None:
@@ -642,7 +642,7 @@ class Prover:
                 inner = [c for c in value.named_children if c.type != "comment"]
                 value = inner[0] if len(inner) == 1 else None
             return self.key(path, root, value, whole, self.folding.folds(name, slot, path))
-        return f"`{name}` is used in {self._show(path)} other than by a call (`{_text(holder)[:40]}`)"
+        return f"`{name}` is used in {self._show(path)} other than by a call (`{ts_new.plain(_text(holder))[:40]}`)"
 
     def _property(self, path: str, root: Node, props: Node, prop: str, name: str, whole: bool, folds: bool = False) -> str | None:
         value = None

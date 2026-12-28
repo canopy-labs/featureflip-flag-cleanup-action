@@ -26,7 +26,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import source_index, ts_expectations, ts_syntax
+from flag_cleanup import source_index, ts_expectations, ts_new, ts_syntax
 
 _SUFFIXES = (".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _WRAPPERS = frozenset(
@@ -483,7 +483,7 @@ def _untruthy_reason(use: Node) -> str:
     while top.parent is not None:
         top = top.parent
     lines = _text(top).split("\n")
-    shown = lines[line - 1].strip() if line <= len(lines) else _text(use)
+    shown = ts_new.plain(lines[line - 1].strip() if line <= len(lines) else _text(use))
     if len(shown) > 80:
         shown = shown[:77] + "..."
     return (

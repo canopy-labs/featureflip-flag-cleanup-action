@@ -21,12 +21,16 @@ rolled back, exactly as an engine-produced one would be.
 from __future__ import annotations
 
 import ast
+import bisect
 import hashlib
 import io
+import re
 import symtable
 import tokenize
 from collections import Counter
-from functools import lru_cache
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from functools import cached_property, lru_cache
 
 from flag_cleanup import python_view
 
@@ -262,6 +266,8 @@ def _inline_once(
     if analysis is None:
         return None
     for node, name, value, owner in analysis.candidates(preexisting):
+        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) and analysis.finished(name, owner):
+            continue
         if analysis.refusal(name, node, owner) is not None:
             continue
         edited = analysis.edit(name, value, node, owner, marker)
@@ -334,12 +340,31 @@ def new_settled_bindings(before: str, after: str) -> frozenset[tuple[int, int]]:
             key = (path, binding[0], binding[1])
             existing[key] = existing.get(key, 0) + 1
     found = set()
-    for line, column, path, name, value in sorted(_settled(after, kept)):
+    for line, column, path, name, value in sorted(_settled(after, kept) | _kept_by_name(after)):
         key = (path, name, value)
         if existing.get(key, 0):
             existing[key] -= 1
             continue
         found.add((line, column))
+    return frozenset(found)
+
+
+@lru_cache(maxsize=16)
+def _kept_by_name(source: str) -> frozenset[tuple[int, int, tuple[str, ...], str, bool]]:
+    """``(line, column, scope path, name, value)`` of each literal binding that
+    stays only because something reads the local by its name, every plain read
+    of it being folded (:meth:`_Analysis.finished`)."""
+    analysis = _Analysis.of(source, frozenset())
+    if analysis is None:
+        return frozenset()
+    found = set()
+    for node, path, owner in analysis.statements:
+        binding = _literal_binding(node)
+        if binding is None or not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        # The refusal is the dearer question, so it is asked last.
+        if analysis.finished(binding[0], owner) and analysis.refusal(binding[0], node, owner) is None:
+            found.add((node.lineno, node.col_offset, path, *binding))
     return frozenset(found)
 
 
@@ -423,7 +448,7 @@ def _settled(
         return frozenset()
     found: set[tuple[int, int, tuple[str, ...], str, bool]] = set()
     for statement, name, value, owner, bindings, path in pending:
-        if _confined_to_its_function(name, owner, analysis.table) is not None:
+        if _confined_to_its_function(name, owner, analysis._function_scopes) is not None:
             continue
         first, last = _span_lines(owner)
         counted = sum(
@@ -684,6 +709,150 @@ def _new_literal_bindings(
     ]
 
 
+#: The calls that hand out a frame, and the attributes of one that hold no local.
+_FRAME_CALLS = frozenset({"_getframe", "currentframe"})
+_NOT_LOCALS = frozenset({"f_back", "f_builtins", "f_code", "f_globals", "f_lasti", "f_lineno", "f_trace"})
+
+
+def _reads_locals(node: ast.AST, bound: frozenset[str], aliases: dict[str, str]) -> bool:
+    """Whether ``node`` hands out, or looks names up in, the locals around it.
+
+    ``locals()``, and ``vars()``/``dir()`` without an argument: with one they
+    read that object. ``eval``/``exec`` too, unless given the namespace to use
+    (``eval(s, scope)``). A method of the same name (``model.eval()``) is not
+    one of them, apart from ``pandas.eval``; the bare name passed on
+    (``pool.submit(eval, s)``) is. A name in ``bound`` is the code's own, not
+    the builtin.
+    """
+    if isinstance(node, ast.Name):
+        return (
+            aliases.get(node.id, node.id) in ("locals", "vars", "dir", "eval", "exec")
+            and node.id not in bound
+            and isinstance(node.ctx, ast.Load)
+        )
+    if isinstance(node, ast.Attribute) and node.attr == "frame":
+        return _is_own_record(node.value)
+    if not isinstance(node, ast.Call):
+        return False
+    callee = node.func
+    if isinstance(callee, ast.Name) and callee.id in _FRAME_CALLS:
+        return True
+    if isinstance(callee, ast.Attribute):
+        if callee.attr in _FRAME_CALLS:
+            return True
+        receiver = callee.value.id if isinstance(callee.value, ast.Name) else None
+        if receiver in ("pd", "pandas") and callee.attr == "eval":
+            return not any(k.arg == "local_dict" for k in node.keywords)
+        if receiver not in ("builtins", "__builtins__"):
+            return False
+        name = callee.attr
+    elif isinstance(callee, ast.Name) and callee.id not in bound:
+        name = aliases.get(callee.id, callee.id)
+    else:
+        return False
+    splat = any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords)
+    given = len(node.args) + len(node.keywords)
+    if name == "locals":
+        return True
+    if name in ("vars", "dir"):
+        return splat or not given
+    return name in ("eval", "exec") and (splat or given < 2)
+
+
+def _is_own_record(node: ast.AST) -> bool:
+    """``inspect.stack()[0]`` (or ``…[0]``): this function's own frame record."""
+    if not isinstance(node, ast.Subscript) or not (isinstance(node.slice, ast.Constant) and node.slice.value == 0):
+        return False
+    called = node.value
+    if not isinstance(called, ast.Call):
+        return _is_own_record(called)
+    callee = called.func
+    return "stack" == (callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", None))
+
+
+def _bound_names(node: ast.AST) -> set[str]:
+    """The names ``node`` binds itself: assigned, imported, defined, or a parameter."""
+    if isinstance(node, ast.Name):
+        return set() if isinstance(node.ctx, ast.Load) else {node.id}
+    if isinstance(node, ast.arg):
+        return {node.arg}
+    if isinstance(node, ast.alias):
+        return {(node.asname or node.name).split(".")[0]}
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name}
+    return set()
+
+
+def _aliases_of_builtins(nodes: Iterable[ast.AST]) -> dict[str, str]:
+    """``from builtins import locals as loc``: ``loc`` -> ``locals``."""
+    return {
+        alias.asname: alias.name
+        for node in nodes
+        if isinstance(node, ast.ImportFrom) and node.module == "builtins"
+        for alias in node.names
+        if alias.asname
+    }
+
+
+def _own_scope(statement: ast.AST) -> Iterator[ast.AST]:
+    """``statement`` and what is under it outside any function or class body,
+    a comprehension's variables, and outside ``from builtins import …``, which
+    binds the builtin itself."""
+    stack = [statement]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.comprehension):
+            stack.extend([node.iter, *node.ifs])
+        elif not (isinstance(node, ast.ImportFrom) and node.module == "builtins"):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _handed(owner: ast.AST) -> Iterator[ast.AST]:
+    """The nodes of ``owner`` that run with its locals around them: not a nested
+    function's or class's body, a lambda's, or the frame of ``currentframe().f_code``."""
+    stack: list[tuple[ast.AST, frozenset[str]]] = [(node, frozenset()) for node in owner.body]
+    while stack:
+        node, shadowed = stack.pop()
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            # A comprehension's variables are its own, not the builtin's.
+            shadowed |= {
+                found.id
+                for each in node.generators
+                for found in ast.walk(each.target)
+                if isinstance(found, ast.Name)
+            }
+        if not (isinstance(node, ast.Name) and node.id in shadowed):
+            yield node
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in _NOT_LOCALS
+            and isinstance(node.value, ast.Call)
+        ):
+            stack.extend((argument, shadowed) for argument in node.value.args)
+            continue
+        for child in ast.iter_child_nodes(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child in node.body:
+                continue
+            if isinstance(node, ast.Lambda) and child is node.body:  # identity: Python ast nodes
+                continue
+            if isinstance(node, ast.Call) and child is node.func and isinstance(child, ast.Name):  # identity: ditto
+                continue  # judged with its arguments, by `_reads_locals`
+            stack.append((child, shadowed))
+
+
+@dataclass(frozen=True)
+class _OwnerFacts:
+    """What one function says about each of its locals."""
+
+    hands_out: bool
+    mentions: frozenset[str]
+    pinned: dict[str, list[ast.Name]]
+    loads: Counter[str]
+
+
 class _Analysis:
     """One parse of a file: its ``ast``, its symbol table and its NAME tokens."""
 
@@ -701,6 +870,8 @@ class _Analysis:
         self.data = source.encode("utf-8")
         self.lines = _line_offsets(self.data)
         self.statements = statements
+        self._facts: dict[int, _OwnerFacts] = {}
+        self._unrelated: dict[int, Counter[str]] = {}
 
     @classmethod
     def of(
@@ -741,12 +912,16 @@ class _Analysis:
         if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
             where = "a class body" if isinstance(owner, ast.ClassDef) else "module level"
             return f"it is bound at {where}, where other modules may read it"
-        why = _confined_to_its_function(name, owner, self.table)
+        why = _confined_to_its_function(name, owner, self._function_scopes)
         if why is not None:
             return why
         first, last = _span_lines(owner)
-        counted = sum(1 for spelled, row in self.tokens if spelled == name and first <= row <= last)
-        if counted != len(self.loads(name, owner)) + _unrelated_uses(owner, name) + 1:
+        rows = self._token_rows.get(name, [])
+        counted = bisect.bisect_right(rows, last) - bisect.bisect_left(rows, first)
+        unrelated = self._unrelated.get(id(owner))
+        if unrelated is None:
+            unrelated = self._unrelated[id(owner)] = _unrelated_names(owner)
+        if counted != self.facts(owner).loads[name] + unrelated[name] + 1:
             return (
                 "the function spells the name somewhere other than a plain read "
                 "(another binding, a `del`, a `global`/`nonlocal`, or a default)"
@@ -770,6 +945,108 @@ class _Analysis:
             and isinstance(found.ctx, ast.Load)
         ]
 
+    def facts(self, owner: ast.AST) -> _OwnerFacts:
+        """What every binding of ``owner`` is judged by, read once."""
+        found = self._facts.get(id(owner))
+        if found is None:
+            found = self._facts[id(owner)] = _OwnerFacts(
+                self._hands_out_locals(owner), self._mentions(owner), self._pinned(owner), self._loads(owner)
+            )
+        return found
+
+    def pinned(self, name: str, owner: ast.AST) -> list[ast.Name]:
+        """The reads of ``name`` whose spelling is part of the result: inside
+        the expression of an f-string's ``{v=}``, which prints ``v=True``."""
+        return self.facts(owner).pinned.get(name, [])
+
+    def _pinned(self, owner: ast.AST) -> dict[str, list[ast.Name]]:
+        found: dict[str, list[ast.Name]] = {}
+        for statement in owner.body:
+            for field in ast.walk(statement):
+                if isinstance(field, ast.FormattedValue) and self._echoes(field):
+                    for name in ast.walk(field.value):
+                        if isinstance(name, ast.Name):
+                            found.setdefault(name.id, []).append(name)
+        return found
+
+    def _loads(self, owner: ast.AST) -> Counter[str]:
+        return Counter(
+            found.id
+            for statement in owner.body
+            for found in ast.walk(statement)
+            if isinstance(found, ast.Name) and isinstance(found.ctx, ast.Load)
+        )
+
+    def _echoes(self, field: ast.FormattedValue) -> bool:
+        after = self.data[_offset(self.lines, field.value.end_lineno, field.value.end_col_offset) :]
+        return re.match(rb"(?:[\s)\\]|#[^\n]*\n)*=(?!=)", after) is not None
+
+    @cached_property
+    def _module_names(self) -> frozenset[str]:
+        return frozenset(
+            name for statement in self.tree.body for node in _own_scope(statement) for name in _bound_names(node)
+        )
+
+    @cached_property
+    def _token_rows(self) -> dict[str, list[int]]:
+        found: dict[str, list[int]] = {}
+        for spelled, row in self.tokens:
+            found.setdefault(spelled, []).append(row)
+        for rows in found.values():
+            rows.sort()
+        return found
+
+    @cached_property
+    def _function_scopes(self) -> dict[tuple[str, int], list[symtable.SymbolTable]]:
+        return _function_scopes(self.table)
+
+    @cached_property
+    def _builtin_aliases(self) -> dict[str, str]:
+        return _aliases_of_builtins(node for statement in self.tree.body for node in _own_scope(statement))
+
+    @cached_property
+    def _frame_lines(self) -> list[int]:
+        return sorted(row for spelled, row in self.tokens if spelled == "f_locals")
+
+    def read_by_name(self, name: str, owner: ast.AST) -> bool:
+        """Whether the function hands out its locals by name, so the binding
+        has to stay whatever happens to the reads that spell it."""
+        facts = self.facts(owner)
+        return facts.hands_out or name in facts.mentions
+
+    def _hands_out_locals(self, owner: ast.AST) -> bool:
+        first, last = _span_lines(owner)
+        at = bisect.bisect_left(self._frame_lines, first)
+        if at < len(self._frame_lines) and self._frame_lines[at] <= last:
+            return True
+        # A parameter or local of this function, or a module's own name.
+        own = [node for statement in [owner.args, *owner.body] for node in _own_scope(statement)]
+        aliases = self._builtin_aliases | _aliases_of_builtins(own)
+        bound = self._module_names | {name for node in own for name in _bound_names(node)}
+        return any(_reads_locals(node, bound, aliases) for node in _handed(owner))
+
+    def _mentions(self, owner: ast.AST) -> frozenset[str]:
+        """The names a query of this function looks up in its locals:
+        ``frame.query("price > @limit")``, the text of which may have been put
+        together on an earlier line."""
+        texts = []
+        queries = False
+        for node in _handed(owner):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and "@" in node.value:
+                texts.append(node.value)
+            elif isinstance(node, ast.Attribute) and node.attr in ("query", "eval"):
+                queries = True
+        if not queries:
+            return frozenset()
+        return frozenset(name for text in texts for name in re.findall(r"@(\w+)", text))
+
+    def finished(self, name: str, owner: ast.AST) -> bool:
+        """Whether the binding has to stay and no read of it is left to fold."""
+        pinned = self.pinned(name, owner)
+        if not pinned and not self.read_by_name(name, owner):
+            return False
+        return self.facts(owner).loads[name] == len(pinned)
+
     def edit(
         self,
         name: str,
@@ -780,16 +1057,20 @@ class _Analysis:
     ) -> str | None:
         """The edit itself, once :meth:`refusal` has passed."""
         data, lines = self.data, self.lines
+        pinned = {(found.lineno, found.col_offset) for found in self.pinned(name, owner)}
+        # The binding stays for what reads it by name; only the other reads fold.
+        keep = bool(pinned) or self.read_by_name(name, owner)
         span = _whole_lines(data, lines, node)
-        if span is None:
+        if span is None and not keep:
             return None
-        start, end = span
+        start, end = (0, 0) if keep or span is None else span
         replacements = [
             (
                 _offset(lines, found.lineno, found.col_offset),
                 _offset(lines, found.end_lineno, found.end_col_offset),
             )
             for found in self.loads(name, owner)
+            if (found.lineno, found.col_offset) not in pinned
         ]
         if any(start <= begin < end for begin, _ in replacements):
             # Unreachable as things stand, and kept because what makes it so
@@ -808,15 +1089,24 @@ class _Analysis:
             f"{marker}({literal})" if marker is not None else literal
         ).encode("utf-8")
         edits = [(begin, finish, substitute) for begin, finish in replacements]
-        edits.append((start, end, _binding_filler(self.tree, node, data, start)))
+        if not keep:
+            edits.append((start, end, _binding_filler(self.tree, node, data, start)))
         text = data
         for begin, finish, replacement in sorted(edits, reverse=True):
             text = text[:begin] + replacement + text[finish:]
         return text.decode("utf-8")
 
 
+def _function_scopes(table: symtable.SymbolTable) -> dict[tuple[str, int], list[symtable.SymbolTable]]:
+    found: dict[tuple[str, int], list[symtable.SymbolTable]] = {}
+    for scope in _scopes(table):
+        if scope.get_type() == "function":
+            found.setdefault((scope.get_name(), scope.get_lineno()), []).append(scope)
+    return found
+
+
 def _confined_to_its_function(
-    name: str, owner: ast.AST, table: symtable.SymbolTable
+    name: str, owner: ast.AST, scopes: dict[tuple[str, int], list[symtable.SymbolTable]]
 ) -> str | None:
     """Why ``name`` is not one plain local of ``owner`` that only ``owner``
     reads; ``None`` when it is.
@@ -835,13 +1125,7 @@ def _confined_to_its_function(
     function's own and are rewritten with them; a comprehension that binds
     the name is a token the count below does not model, so it refuses.
     """
-    matches = [
-        scope
-        for scope in _scopes(table)
-        if scope.get_type() == "function"
-        and scope.get_name() == owner.name
-        and scope.get_lineno() == owner.lineno
-    ]
+    matches = scopes.get((owner.name, owner.lineno), [])
     if len(matches) != 1:  # pragma: no cover - a def opens its own line
         return "its function could not be told apart from another"
     scope = matches[0]
@@ -907,6 +1191,15 @@ def _binding_filler(tree: ast.AST, node: ast.AST, data: bytes, start: int) -> by
                 return b""
             return _indent_of(data, start) + b"pass\n"
     return b""  # pragma: no cover - every statement is in some block
+
+
+def _unrelated_names(tree: ast.AST) -> Counter[str]:
+    """:func:`_unrelated_uses` of every name at once."""
+    return Counter(
+        node.attr if isinstance(node, ast.Attribute) else node.arg
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) or (isinstance(node, ast.keyword) and node.arg is not None)
+    )
 
 
 def _unrelated_uses(tree: ast.AST, name: str) -> int:

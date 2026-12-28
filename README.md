@@ -8258,7 +8258,7 @@ What counts as a resolvable constant, per language:
 | Kotlin | `const val K = "key"`. A plain `val` or `var` is **not** |
 | Dart | `const` or `final`. A `var` or a bare-typed declaration is **not** |
 | PHP | `const K = 'key'`, at class, trait or file level, read as `self::K`, `Cls::K`, `static::K` or bare. A visibility modifier, `final`, a PHP 8.3 type and an attribute are all resolved (`#[A] final public const string K = 'key'`). A `static $k` property is **not** a constant, and `define()` is left alone |
-| Python | a module-level `K = "key"` |
+| Python | a module-level `K = "key"`, typed or not, or the string alone in one pair of parentheses on one line or several, as `ruff` and `black` lay a long line out. A tuple (`("key",)`), adjacent strings and bytes (`b"key"`) are **not** |
 | Ruby | `K = 'key'`, with or without a trailing `.freeze` |
 | Swift | `let K = "key"`, at file scope, as a `static let` in a struct, class, enum (including a caseless `enum` used as a namespace), actor or extension body, or local to a function. A `var` is **not** — it may be reassigned |
 
@@ -8457,6 +8457,58 @@ reach, such as one in a type's own body when the constant is declared in an
 extension of that type. A file is also left untouched when the constant or its
 read is written in backticks (`` `darkMode` ``).
 
+### Read through its owner in the same file
+
+A constant declared in a type is often read through that type, in the file
+that declares it:
+
+```swift
+struct Store {
+    static let checkoutKey = "old-checkout"
+    func refresh() {
+        if client.boolVariation(Self.checkoutKey, default: false) { showNew() }
+    }
+}
+```
+
+Such a read is resolved like the bare name, and the constant goes under the
+same conditions, when the owner can only be that type:
+
+| Language | Read forms resolved in the declaring file |
+| --- | --- |
+| C# | `Owner.K` |
+| Swift | `Owner.k` and `Outer.Owner.k`; `Self.k`, `type(of: self).k`, and `self.k` in a `static` or `class` member, in the type that declares it |
+| Java | `Owner.K`, `Outer.Owner.K`, `this.K` |
+| Kotlin | `Owner.K`, `Owner.Companion.K`, `this.K` in the object that declares it |
+| Dart | `Owner.k` |
+| PHP | `Owner::K` (also qualified, `\Ns\Owner::K`), `self::K`, `static::K`, `$this::K`, `parent::K` |
+| Ruby | `Owner::K`, `Outer::Owner::K` |
+
+The owner's name must mean the declaring type at the read: declared once in
+the file, visible there, and not also a variable, parameter, type parameter,
+import, or a type that a base type of the surrounding class brings in under the
+same name.
+
+In PHP a read inside the declaring class, and any `self::K`, `static::K` or
+`parent::K`, is resolved unless it can read another class's constant: `Other::K`,
+the parent's own `K`, or `static::K` when a class that extends this one, in any
+file and through any chain, declares `K` again. A constant the same file also
+looks up by a string (`constant('Owner::K')`) keeps its declaration.
+
+In Swift the reads are folded and the declaration kept, and listed in the log,
+when it is an instance constant (`let k`, which `Codable` and `Mirror` see) or
+when another file still spells its name as a member (`element.k`).
+
+A Ruby constant can be assigned from any file, so a read through its owner is
+folded only when every mention of the constant in the repository is a flag read
+that is removed with it.
+
+A read that is not proven stays, the constant with it, and the log names the
+line and the reason. That includes Ruby's `self::K` and `self.class::K`, and a
+Python class attribute (`A.K`, `self.K`), which any code can assign. In
+TypeScript and JavaScript, a class's static field, an enum member or an object
+property read in its own file is left alone.
+
 ### Declared in another file
 
 A key constant declared in one file and read from another is resolved for
@@ -8504,6 +8556,69 @@ of it included, keeps the declaration the same way. The constant's proven
 reads are still folded; only the declaration stays. An `export * from` the
 module (a barrel) is followed rather than refused, so a namespace of the
 barrel handed on keeps the declaration too.
+
+The same holds for a module the run cannot place, which may be the file that
+declares the constant. Such a use is reported as `unknown-module`, with its
+file and line. A TypeScript enum and an object holding the key are judged by
+the same rule (see "Modules the run cannot place" below).
+
+#### Modules the run cannot place
+
+In TypeScript and JavaScript, a script can take a whole module through a name
+that leads to no file the run can find: `import * as all from "@app/flags"`
+where only your bundler knows `@app`. That module may be the file declaring
+your enum, constant or key object, and the code may change the key
+(`Object.values(all)`). So the run asks where the name may lead:
+
+| The name | Where it may lead |
+| --- | --- |
+| A Node built-in, a package a `package.json` declares or a lockfile lists | nowhere that matters |
+| A name ending in the suffix of a file that is no script (`.json`, `.svg`, `.css`, a font), also when the rest is built at run time | nowhere that matters |
+| A single lowercase word no manifest declares (`d3`, `react`) | a file of that name, or anywhere when a bundler's config file (`webpack.config.js`, `.storybook/main.ts`) sets it as an `alias` |
+| A relative path (`./gen/routes`) that finds no file | that path only |
+| A path starting with `/` | any file whose path ends the same way |
+| A name a `paths` entry of any `tsconfig*.json` or `jsconfig*.json`, an `imports` entry of `package.json`, or a Jest, Vite or Vitest alias fits | the places these say |
+| A dependency on a folder (`file:`, `link:`, `portal:`), or a package of your workspace | that folder |
+| Any other name, a URL, a name built at run time, a loader held as a value (`const r = require`, `eval`) | any file |
+
+If the place may be the declaring file and the whole module is taken, the key
+stays, and the pull request lists the line as `unknown-module`. Taking the
+whole module means `export *`, a namespace that is passed on, stored or
+exported, `import()` whose result is not just read by name, or a mock factory
+handed the original. Imports by name (`import { a } from "@app/things"`,
+`all.a`) do not count here.
+
+A call through the namespace (`all.setup()`) hands the whole module to the
+called function as `this`. Where the namespace reaches the declaring file, the
+key stays if that function uses `this`, or if the file it comes from cannot be
+read.
+
+To let the run fold the key, give it the place: write the alias down under
+`paths` in a `tsconfig.json` or `jsconfig.json`, or under `imports` in
+`package.json`; declare the package in `package.json`; or import the names you
+need instead of the whole module.
+
+Some limits remain. The run believes your configuration: a bundler plugin or
+alias that sends a declared package, or a name your `paths` place elsewhere, to
+the declaring file is not seen. Neither is code that does not exist when the
+run starts, such as a file your build generates. And a few steps that only
+together could change the key are not looked for, because each is ordinary code
+on its own:
+
+- a value's `constructor` stored or passed on first and called with code later
+  (`const make = f.constructor; make(code)`), or an object made by
+  `new f.constructor(code)` and called later; called on the spot, both count,
+  except on `this`;
+- an alias for a single lowercase word set in a file that is not named like a
+  bundler's config (`build/aliases.js`), or by an import map;
+- a test runner's object (`vi`, `jest`) copied under another name and asked for
+  a module there;
+- `typeof require === "function" && require`, the lookup bundlers write into
+  their output, stored and called with a name of your sources;
+- `ns.fn()` where `fn` is not written as a function in your code: made by a call
+  (`memoize(...)`, `createSelector(...)`), read from an object (`tools.fn`),
+  chosen (`a ? f : g`, `(0, f)`, `fn ??= f`), destructured, or from a package,
+  also a single word your `baseUrl` places.
 
 One stored `require` of the module is followed rather than refused: a
 statement `holder.slot = require(...)`, where `holder` is a `const` declared
@@ -8713,9 +8828,14 @@ comments above the line, and any barrel under a `package.json` that is not
 decides, and no file name is matched; npm publishes a named package's
 `index.js` by default, and without `exports` any of its files can be imported
 by path) stay `import-unresolved`, with the reads and the declaration kept.
-The same goes for a key constant declared in such a package: its reads fold,
+The same goes for a key constant declared in such a package, one held in
+`new Feature("key", false)` included: its reads fold,
 its declaration stays, listed as `unsupported-form` (mark an internal
-workspace package `"private": true` to let it go). A
+workspace package `"private": true` to let it go). One call is not seen: after
+`import * as m from "./flags-barrel"`, a function called as `m.setup()` gets the
+whole module as `this`, and could change the `new Feature(...)` object or the
+enum through it. If your code does that, don't let the Action remove those
+flags. A
 comment after the removed line goes with it, and a CRLF file stays CRLF.
 
 **Workspace packages** (opt-in: `workspace-packages: follow`). In a monorepo,
@@ -9596,7 +9716,13 @@ names. A computed specifier with no literal text in front (`require(path)`), or
 `require` used as anything but a call (`const r = require`,
 `(0, require)(...)`, `const c = require.context`), can load any file and
 counts everywhere. A specifier computed for `module.require`,
-`jest.requireActual` or `vi.importActual` is read the same way. A loader made
+`jest.requireActual` or `vi.importActual` is read the same way, and a typed
+load (`jest.requireActual<typeof import("react")>("react")`) as the call it is.
+A typed load of a `#` name (`jest.requireActual<typeof import("#flags")>("#flags")`)
+that no `tsconfig.json` path resolves counts too, as `imports` in `package.json`
+is not read for it. Any other name is judged as in an untyped load, with the
+same limit: a name that only a bundler's own configuration maps to the enum's
+file is not seen. A loader made
 by `createRequire` (imported or destructured under its own name, or taken off
 its module) from the file's own location (`createRequire(import.meta.url)`, or
 `createRequire(__filename)` where the file does not bind `__filename`) is read
@@ -9630,7 +9756,9 @@ exported template literal opens no fence there). A fence or frontmatter that
 never closes, and a code span that runs into an `import` line, count as code. Prose
 that quotes code after the word `from` (``from `bg-{color}-600` ``) is not an
 import: a specifier is always quoted with `'` or `"`.
-The reads that could be resolved are still folded.
+The reads that could be resolved are still folded. A script that takes the
+whole of a module the run cannot place keeps every entry too, listed as
+`unknown-module` (see "Modules the run cannot place").
 
 A key held in an enum in any other language, or in a form outside the table,
 is not resolved. The pull request names the file and the entry rather than
@@ -10700,6 +10828,12 @@ literal, since a boolean is never nullish. Your own empty static blocks are
 kept, and so are your own unused labels, except one directly around code the
 fold changed.
 
+A statement that is the whole body of an `if`, an `else`, a loop or a label
+without braces leaves an empty block when it goes: `if (ready) if (<read>) go();`
+served **false** becomes `if (ready) { }`. Without it the next statement would
+become the body. ESLint's `no-empty` can report the block. Remove the `if` too
+when its condition does no work.
+
 A local variable left with no remaining use after a fold is cleaned up the same
 way an import is — except one level inside a `const Component = () => { ... }`
 function. An arrow function has no name of its own for the grammar to expose
@@ -11270,9 +11404,37 @@ of a method of your repository with a written return type
 be meant and nothing assigns it another value. It is written with the short name where that name means
 the same type, and as `global::Your.Namespace.T` where it does not.
 
-It cannot be read from a method or property of a package or of .NET itself
-(`"a".Trim()`, `list.Count`) but those above, a generic method, an anonymous type or a tuple
-literal, or a call that several of your methods could take when they return
+C# derives some types by a fixed rule, and those are read too:
+
+- the variable of a `foreach` or of `from x in xs`, over an array, a `string` or
+  a common .NET collection (`List<T>`, `IEnumerable<T>`, `Dictionary<K, V>`, …),
+  and what `xs[i]` and `xs.Count` give for one;
+- a lambda's parameter without a type, where a delegate type is written or in a
+  LINQ call on such a collection (`xs.Where(x => …)`);
+- `t.Item1`, `t.Name` and the variables of `var (a, b) = t` for a tuple or a
+  `KeyValuePair<K, V>`, and `.Key` and `.Value` of the latter;
+- `v.Value`, `v.HasValue` and `v.GetValueOrDefault()` of a nullable value, and
+  the `Length` of a `string` or an array;
+- `a ?? b`, sums and other arithmetic on numbers, comparisons, `x is T`, and a
+  text added to a text or a number;
+- the members of `string`, `int`, `long`, `short`, `byte`, `decimal`, `double`,
+  `bool`, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan`,
+  `Guid`, `Path` and `Task` that give one type in every overload
+  (`DateTimeOffset.UtcNow`, `decimal.Parse(s)`, `day.AddDays(1)`). A call on a
+  value counts when its arguments are proven to fit that type's own method,
+  because C# would otherwise take an extension method;
+- `Math.Min` and `Math.Max` of two numbers, and LINQ's `Count`, `Max`, `Min` and
+  `Sum` over such a collection.
+
+`xs.Add(…)`, `xs.Insert(…)` and `all.TryAdd(…)` of a `List<T>`, a `HashSet<T>` or
+a `Dictionary<K, V>` give a value the type of their parameter, like a method of
+your own.
+
+A type of your repository with the same name, a `using` alias for it, or an
+extension method of your own called `Where` turns the rule off for that name.
+
+It cannot be read from another method or property of a package or of .NET itself
+(`Math.Round(a)`, `xs.First()`), a generic method, an anonymous type, or a call that several of your methods could take when they return
 different types. The branch then stays only where the place alone settles it:
 
 - `null` where a type is written, in `$"{…}"`, before `?? "text"`, and beside a
@@ -11363,7 +11525,9 @@ conditional's type down, a plain number as a number of that type (`1.0`, `1f`,
 It does so only when both types can be read as above and differ, and the place
 could tell them apart: `double x = <read> ? 2.5 : 1` becomes `double x = 1`. A
 branch whose type can't be read, or whose type's name could mean several types
-there, stays as you wrote it, without a refusal. So does
+there, stays as you wrote it, without a refusal, and so does one beside such a
+branch: `var x = <read> ? Money.Parse(s) : 0` becomes `var x = 0`, an `int`
+where it was a `decimal`. So does
 one the cast would add a compiler warning to (a class value that may be `null`,
 or that the method compares with `null` or assigns one), one read from a member
 of a class whose base class isn't in your repository,
@@ -12199,7 +12363,21 @@ value where a method `y` exists). The tool resolves every bare identifier in
 the file the way Ruby does, before and after, and leaves the file alone, with
 the reason, when a read changes between local and method. Move the read or
 assign the local before the flag check, then run it again. `.erb` templates are
-checked the same way. A local read only through `binding` or `eval` is not seen.
+checked the same way. A local whose assignment stood in a removed branch and that
+is read only through `binding` or `eval` is not seen. One that holds the flag, or
+is assigned from one that does (`ready = show && user.active?`), is, in `.rb`
+files: where `binding`, `local_variables`, `eval` (also through `send`),
+a block's `proc {}.binding`, or `instance_eval`, `class_eval` or `module_eval`
+with a string can see it (the same method, or a block inside the scope that
+holds the local), `show = <flag>` stays as `show = true`, so
+`ERB.new(template).result(binding)` still finds it, while `if show` folds as
+usual. One assigned from it stays too, as `ready = false` where it folds to a
+boolean. Where the removed code took the reader with it, nothing is kept. A class that defines its own `eval` or `binding` method, or a file
+whose top level does, is taken to mean that method. Where the assignment cannot be kept, as in
+`show = <flag> && begin; go; end and log`, the file is left alone and reported. Not seen: a
+local in an `.erb` template that only `eval` or `binding` reads, a method that
+reads its caller's `binding` from another file, and code in another language
+that looks names up (a stored procedure's bind variables).
 A block's numbered parameters are kept the same way: a block takes its
 arguments by the highest of `_1`..`_9` (or `it`) it uses, so a removal that
 would drop that one (`pairs.map { <read> ? _1 : _2 }` becoming
@@ -12463,9 +12641,9 @@ A local bound to the read is inlined and its declaration removed, and a boxed
 `Boolean useNew = client.boolVariation(…)` folds exactly like the primitive
 `boolean`. A local that is later **reassigned** is left standing. A boxed local
 that is tested against `null` — `if (useNew != null && useNew)`, the usual
-reason to write the boxed type — refuses the flag when it serves **true**,
-because inlining it there produces `true != null`, which does not compile.
-Served false the whole `if` goes and the rewrite is clean.
+reason to write the boxed type — folds with its check, since a literal is
+never `null`. Where the value cannot stand in for the variable, as in
+`useNew.hashCode()`, the declaration stays and holds the constant.
 
 A read in a **loop condition** is handled, and the three loop forms differ:
 
@@ -14771,7 +14949,15 @@ means no PR.
   reference replaced with the literal, and the expression around it is then
   folded exactly as it would have been had the read been written inline —
   `use_legacy or other` becomes what `client.variation(…) or other` becomes,
-  in every position. But only when the name is a plain local of the function
+  in every position. The binding itself stays, as `use_legacy = True`, when the
+  function reads its locals by name: `locals()`, `vars()` or `dir()` without an
+  argument (unless the code has its own variable of that name), `eval`, `exec`
+  or `pandas.eval` not given a namespace, the frame (`currentframe()`,
+  `f_locals`), or a string naming it for pandas
+  (`frame.query("price > @limit")`). A helper that reads its caller's frame by
+  itself is not seen, nor is
+  `locals` under another name taken in a `try` with a fallback assignment. In
+  `f"{use_legacy=}"` the name is printed, so there it stays as well. But only when the name is a plain local of the function
   that binds it and every mention of it in that function is one the safety
   analysis accounts for. A local is invisible outside its function, so other
   functions in the file binding or reading the same name (a common

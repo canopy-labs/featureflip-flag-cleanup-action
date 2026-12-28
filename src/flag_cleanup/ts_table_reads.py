@@ -51,7 +51,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import source_index, ts_syntax
+from flag_cleanup import source_index, ts_new, ts_syntax
 
 _SUFFIXES = (".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _TRANSPARENT = frozenset(
@@ -294,7 +294,7 @@ def _where(root: Node, data: bytes, offset: int) -> str:
     outer = _outer(node)
     holder = outer.parent
     shown = holder if holder is not None and holder.type in ("member_expression", "subscript_expression", "type_query", "spread_element") else outer
-    text = " ".join(_text(shown).split())
+    text = ts_new.plain(" ".join(_text(shown).split()))
     return f" (line {line}: `{text[:57] + '...' if len(text) > 60 else text}`)"
 
 

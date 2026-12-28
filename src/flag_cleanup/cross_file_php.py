@@ -441,7 +441,9 @@ def _class_likes(
 
 def _constant_names(class_like: Node) -> set[str]:
     """Every constant and enum case a class-like declares directly."""
-    body = class_like.child_by_field_name("body")
+    body = class_like.child_by_field_name("body") or next(
+        (c for c in class_like.named_children if c.type == "declaration_list"), None
+    )
     names: set[str] = set()
     for child in body.named_children if body is not None else []:
         if child.type == "const_declaration":
@@ -620,6 +622,9 @@ class _ClassInfo:
     parents: tuple[str | None, ...]
     #: Its own constants and enum cases.
     constants: frozenset[str]
+    #: ``parents`` with how each is reached (``extends``, ``implements``,
+    #: ``uses``) and its last segment as written, lowercased.
+    links: tuple[tuple[str, str | None, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -627,43 +632,51 @@ class _Share:
     classes: tuple[_ClassInfo, ...]
     #: Every name a ``class_alias()`` here makes an alias.
     aliases: frozenset[str] = frozenset()
+    #: The anonymous classes, which no name reaches.
+    anonymous: tuple[_ClassInfo, ...] = ()
 
 
-def _parents(node: Node, sections: list[_Section], imports: list[_Import]) -> tuple[str | None, ...]:
-    found: list[str | None] = []
-    for child in node.named_children:
-        if child.type in ("base_clause", "class_interface_clause"):
-            found.extend(
-                _resolve_class(sections, imports, n) for n in child.named_children if n.type in _CLASS_NAMES
-            )
-    body = node.child_by_field_name("body")
-    for child in body.named_children if body is not None else []:
-        if child.type == "use_declaration":
-            found.extend(
-                _resolve_class(sections, imports, n) for n in child.named_children if n.type in _CLASS_NAMES
-            )
-    return tuple(found)
+def _links(
+    node: Node, sections: list[_Section], imports: list[_Import]
+) -> tuple[tuple[str, str | None, str], ...]:
+    roles = {"base_clause": "extends", "class_interface_clause": "implements", "use_declaration": "uses"}
+    body = node.child_by_field_name("body") or next(
+        (c for c in node.named_children if c.type == "declaration_list"), None
+    )
+    clauses = [c for c in node.named_children if roles.get(c.type) in ("extends", "implements")]
+    clauses += [c for c in (body.named_children if body is not None else []) if c.type == "use_declaration"]
+    return tuple(
+        (roles[clause.type], _resolve_class(sections, imports, n), _text(n).rsplit("\\", 1)[-1].lower())
+        for clause in clauses
+        for n in clause.named_children
+        if n.type in _CLASS_NAMES
+    )
+
+
+def _class_info(fqn: str, node: Node, sections: list[_Section], imports: list[_Import]) -> _ClassInfo:
+    links = _links(node, sections, imports)
+    return _ClassInfo(
+        fqn, node.type, tuple(parent for _role, parent, _simple in links), frozenset(_constant_names(node)), links
+    )
 
 
 def _share(text: str) -> tuple[_Share, bool]:
     root = syntax._parse(text, "php")
     sections, imports = _sections(root), _imports(root)
     classes = tuple(
-        _ClassInfo(
-            _join(namespace, [name]),
-            node.type,
-            _parents(node, sections, imports),
-            frozenset(_constant_names(node)),
-        )
+        _class_info(_join(namespace, [name]), node, sections, imports)
         for namespace, name, node in _class_likes(root, sections)
+    )
+    anonymous = tuple(
+        _class_info("", node, sections, imports) for node in _typed(root, {"anonymous_class"}, None)
     )
     try:
         aliases = frozenset(
             _join(namespace, [name]) for namespace, name in _runtime_names(root, sections, imports)[1]
         )
     except xk.DeclarationsUnreadable:
-        return _Share(classes), False  # an alias of anything, under any name
-    return _Share(classes, aliases), not root.has_error
+        return _Share(classes, anonymous=anonymous), False  # an alias of anything, under any name
+    return _Share(classes, aliases, anonymous), not root.has_error
 
 
 @dataclass(frozen=True)
@@ -675,6 +688,8 @@ class _Index:
     #: run-time fact, so it may be the owner, whatever else declares the name
     #: (an IDE stub, an ``if (false) { class X {} }`` shim).
     aliases: frozenset[str] = frozenset()
+    #: Every anonymous class, for what it inherits and redeclares.
+    anonymous: tuple[_ClassInfo, ...] = ()
 
     def reaches(self, fqn: str, owner: str) -> bool:
         """Whether the class ``fqn`` may be, or inherit from, ``owner``.
@@ -727,11 +742,15 @@ class _Index:
 def _combine(shares: list[tuple[str, _Share]], incomplete: bool, _unreadable: bool) -> _Index:
     by_fqn: dict[str, list[_ClassInfo]] = defaultdict(list)
     aliases: set[str] = set()
+    anonymous: list[_ClassInfo] = []
     for _path, share in shares:
         for info in share.classes:
             by_fqn[info.fqn].append(info)
         aliases |= share.aliases
-    return _Index({k: tuple(v) for k, v in by_fqn.items()}, incomplete, frozenset(aliases))
+        anonymous.extend(share.anonymous)
+    return _Index(
+        {k: tuple(v) for k, v in by_fqn.items()}, incomplete, frozenset(aliases), tuple(anonymous)
+    )
 
 
 #: Every PHP class-like in a checkout, Composer's ``vendor/`` aside.

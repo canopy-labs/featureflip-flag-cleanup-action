@@ -40,10 +40,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -315,17 +316,26 @@ class _Types:
         #: Per project: the namespaces and the aliases its `global using` lines name.
         self._globals: dict[str, tuple[set[str], set[str]]] = {}
         self._aliases: set[str] = set()
+        #: The aliases any file declares with `dynamic` in what they stand for.
+        self.dynamic_aliases: set[str] = set()
         self._projects: dict[str, str] = {}
         self._declared: dict[str, list[_Declared] | None] = {}
         self._implicit: dict[str, bool] = {}
         self._methods: dict[str, list[tuple[Node, str]] | None] = {}
         self._derived: dict[str, bool] = {}
+        #: What :func:`_type_of` found per expression, and how deep it was then.
+        self.read: dict[tuple, tuple[Written | None, int]] = {}
+        #: What :func:`_is_dynamic` answered per expression, and how deep it was then.
+        self.dynamic: dict[tuple, tuple[bool | None, int]] = {}
         #: The marks a cast may name, with what they stand for.
         self.marks: dict[str, _Arm] = {}
         #: While a typed arm is judged: no member of a type with an unseen base.
         self.strict = False
         #: Whether a variable that may hold a null has its type too.
         self.loose = False
+        #: While an expression is read: whether every argument in it has to be
+        #: proven not to be ``dynamic``. ``None``: nothing is being read.
+        self.proven: bool | None = None
 
     def text(self, path: str) -> str:
         path = os.path.abspath(path)
@@ -360,6 +370,8 @@ class _Types:
                 text = text.removeprefix("\ufeff")
                 for match in _HEAD.finditer(text):
                     self._heads.setdefault(match.group(1) or match.group(2), set()).add(path)
+                if "dynamic" in text:
+                    self.dynamic_aliases.update(re.findall(r"\busing\s+(?:unsafe\s+)?@?(\w+)\s*=[^;]*\bdynamic\b", text))
                 if "global" in text:
                     known = self._globals.setdefault(self.project(path), (set(), set()))
                     for names, more in zip(known, self._usings(text, global_only=True)):
@@ -631,12 +643,12 @@ class _Types:
             text = text[:-1].rstrip()
         if "?" in text.rstrip("?") and _flat(text) not in _flat(self.text(path)):
             return None
-        if re.search(r"\b(?:var|delegate)\b|\*", text):
+        if re.search(r"\b(?:var|delegate)\b|\*", text) or _commented(text):
             return None
         out, last = [], 0
         for match in re.finditer(r"(?:global::)?@?[A-Za-z_]\w*(?:\s*\.\s*@?[A-Za-z_]\w*)*", text):
             before = text[:match.start()].rstrip()
-            if text.startswith("(") and before and before[-1] not in "(,<[":
+            if before and before[-1] not in "(,<[":
                 continue  # a tuple element's name
             name = self._name(_flat(match.group()), written, path, at)
             if name is None:
@@ -879,12 +891,62 @@ def _hidden(name: str, at: Node) -> bool:
 
 
 def _type_of(node: Node, path: str, types: _Types, depth: int = 0) -> Written | None:
-    """The type of the expression ``node``, where the source writes it."""
+    """The type of the expression ``node``, where the source writes it or C#
+    derives it from one that is written."""
     if depth > 12:
         return None
+    if types.proven is None:
+        return _in_turn(types, lambda: _type_of(node, path, types, depth))
     node = _bare(node)
-    found = _written_type(node, path, types, depth)
+    key = (node, path, types.strict, types.loose, types.proven)
+    found, reached = types.read.get(key, (None, 99))
+    if found is None and depth < reached:  # deeper down, the limit may have cut it off
+        found = _read_type(node, path, types, depth)
+        types.read[key] = found, depth
+    return found
+
+
+def _in_turn(types: _Types, read: Callable[[], Written | None]) -> Written | None:
+    """What ``read`` finds with every argument proven, else without."""
+    return _where(types, True, read) or _where(types, False, read)
+
+
+def _where(types: _Types, proven: bool, read: Callable[[], Written | None]) -> Written | None:
+    before, types.proven = types.proven, proven
+    try:
+        return read()
+    finally:
+        types.proven = before
+
+
+def _read_type(node: Node, path: str, types: _Types, depth: int) -> Written | None:
+    """The type of ``node``. What a rule derives from another type (an element, a
+    sum) needs every argument on the way proven not to be ``dynamic``. A call of a
+    method the checkout declares has the type that returns without the proof too,
+    nothing is derived from it then, and only an argument proven to be ``dynamic``
+    makes it unread (see :func:`_is_dynamic`). Known to be wrong: ``Num(x)`` beside a ``2.5``, where a method of
+    another file makes the ``out var x`` ``dynamic``, is written ``(double)Num(x)``."""
+    from flag_cleanup import cs_value_types  # it imports this module
+
+    if node.type in ("invocation_expression", "element_access_expression") and _may_be_dynamic(node, path, types, depth) \
+            and not _calls_local(node):
+        return None
+    found = _by_value(_written_type(node, path, types, depth))
+    if found is None and types.proven:
+        found = _by_value(cs_value_types.type_of(node, path, types, depth))
+    if found is None:
+        return None
+    if not _in_reach(found, node):
+        return None
     return _lifted(found, types) if _after_a_question(node) and not _goes_on(node) else found
+
+
+def _by_value(found: Written | None) -> Written | None:
+    """``found`` without its ``ref``, which no value has."""
+    by_reference = found and re.match(r"(?:scoped\s+)?ref\s+(?:readonly\s+)?", found.text)
+    if by_reference:
+        found = Written(found.text[by_reference.end():], found.path, found.at)
+    return found if found is None or found.text != "var" else None
 
 
 def _after_a_question(node: Node) -> bool:
@@ -912,7 +974,17 @@ def _goes_on(node: Node) -> bool:
         or around.type == "conditional_access_expression" and around.child_by_field_name("condition") == node)
 
 
+def _in_reach(found: Written, node: Node) -> bool:
+    """Whether every type parameter in ``found`` is one ``node`` stands in
+    itself, and no other type's or method's."""
+    if found.at == node:
+        return True
+    return all(_binder(name, found.at) == _binder(name, node) for name in set(re.findall(r"\w+", found.text)) - _KEYWORDS
+               if _type_parameter(name, found.at))
+
+
 def _written_type(node: Node, path: str, types: _Types, depth: int) -> Written | None:
+    """The type of the expression ``node``, where the source writes it."""
     kind = node.type
 
     def written(text: str, at: Node = node, where: str = path) -> Written:
@@ -950,7 +1022,11 @@ def _written_type(node: Node, path: str, types: _Types, depth: int) -> Written |
         found = _type_of(node.named_children[0], path, types, depth + 1)
         return found if found is not None and _flat(found.text) in ("int", "long", "float", "double", "decimal") else None
     if kind == "await_expression":
-        return _awaited(_type_of(node.named_children[0], path, types, depth + 1))
+        awaited = _bare(node.named_children[0])
+        called = awaited.child_by_field_name("function") if awaited.type == "invocation_expression" else None
+        if called is not None and called.type == "member_access_expression" and _text(called.child_by_field_name("name")) == "ConfigureAwait":
+            awaited = called.child_by_field_name("expression")
+        return _awaited(_type_of(awaited, path, types, depth + 1))
     if kind == "with_expression":
         return _type_of(node.named_children[0], path, types, depth + 1)
     if kind == "assignment_expression" and _text(node.named_children[0].next_sibling) == "=":
@@ -1040,8 +1116,11 @@ def _static_owner(receiver: Node, path: str, types: _Types) -> list[_Declared] |
 def _is_local(node: Node, name: str) -> bool:
     """Whether the member around ``node`` may bind ``name`` to a variable."""
     member = _within(node, _MEMBERS)
-    if member is None:
-        return False
+    return member is not None and _binds_in(member, name)
+
+
+@functools.lru_cache(maxsize=256)
+def _binds_in(member: Node, name: str) -> bool:
     for n in _walk(member):
         if n.type in ("implicit_parameter", "single_variable_designation"):
             named: Node | None = n
@@ -1066,9 +1145,7 @@ def _is_group(node: Node, path: str, types: _Types) -> bool | None:
         return False
     if node.type != "member_access_expression" and _is_local(node, name):
         return False
-    if node.type != "member_access_expression" and any(
-            n.type == "local_function_statement" and _text(n.child_by_field_name("name")) == name
-            for n in _walk(_within(node, _MEMBERS) or node)):
+    if node.type != "member_access_expression" and _local_functions(node, name):
         return True
     found = _members_named(node, name, path, types)
     return all(n.type == "method_declaration" for n, _ in found) if found else None
@@ -1091,7 +1168,7 @@ def _constant(node: Node, path: str, types: _Types) -> bool:
     node = _bare(node)
     if node.type.endswith("_literal") or node.type == "default_expression":
         return True
-    if node.type in ("prefix_unary_expression", "binary_expression", "cast_expression"):
+    if node.type in ("prefix_unary_expression", "binary_expression", "cast_expression", "conditional_expression"):
         return all(_constant(n, path, types) for n in node.named_children if n != node.child_by_field_name("type"))
     if node.type not in ("identifier", "member_access_expression"):
         return False
@@ -1100,6 +1177,31 @@ def _constant(node: Node, path: str, types: _Types) -> bool:
         return any(n.type == "variable_declarator" and _text(n.child_by_field_name("name")) == name
                    and _has_const(n.parent.parent) for n in _walk(_within(node, _MEMBERS)))
     return any(n.type == "enum_member_declaration" or _has_const(n) for n, _ in _members_named(node, name, path, types))
+
+
+def _varies(node: Node, path: str, types: _Types) -> bool:
+    """Whether ``node`` is proven not to be a constant, nor a ``switch``, whose
+    constant arms are converted one by one. Neither this nor
+    :func:`_constant` holds for a name no declaration in the checkout explains."""
+    node = _bare(node)
+    if node.type == "invocation_expression":
+        return _text(node.child_by_field_name("function")) != "nameof"
+    if node.type == "object_creation_expression":  # `new int()` is the constant 0
+        given = node.child_by_field_name("arguments")
+        return given is None or bool(given.named_children)
+    if node.type in ("element_access_expression", "await_expression", "assignment_expression",
+                     "conditional_access_expression", "postfix_unary_expression"):
+        return True
+    if node.type in ("prefix_unary_expression", "binary_expression", "cast_expression", "conditional_expression"):
+        return any(_varies(n, path, types) for n in node.named_children if n != node.child_by_field_name("type"))
+    if node.type not in ("identifier", "member_access_expression"):
+        return False
+    name = _text(node.child_by_field_name("name") or node)
+    if node.type == "identifier" and _is_local(node, name):
+        bound = _sole_binding(node, name)
+        return bound is not None and not (bound.type == "variable_declarator" and _has_const(bound.parent.parent))
+    found = _members_named(node, name, path, types)
+    return bool(found) and all(n.type != "enum_member_declaration" and not _has_const(n) for n, _ in found)
 
 
 def _has_const(declaration: Node) -> bool:
@@ -1112,8 +1214,24 @@ def _around(node: Node, types: _Types) -> list[_Declared] | None:
     return types.whole(owners[-1]) if owners else None
 
 
-def _member_type(owner: list[_Declared] | None, name: str, types: _Types) -> Written | None:
-    found = types.members(owner, name) or (types.inherited(owner, name) if owner else [])
+def _holding(node: Node, name: str, types: _Types) -> list[_Declared] | None:
+    """The type around ``node`` whose member the bare ``name`` is: the innermost
+    that has one. A base no file shows may have it, so no type around one counts."""
+    owners = [types.whole(o) for o in reversed(_owners(node))]
+    for owner in owners:
+        if types.members(owner, name) or types.inherited(owner or [], name):
+            return owner
+        if owner is None or types.open(owner):
+            break
+    return owners[0] if owners else None
+
+
+def _member_type(owner: list[_Declared] | None, name: str, types: _Types, *, as_written: bool = False) -> Written | None:
+    """The type of the member ``name`` of ``owner``. One of a generic base has it
+    with what the base lists give the base's parameters; ``as_written`` asks for
+    the text at its declaration instead, which means nothing outside of it."""
+    own = types.members(owner, name)
+    found = own or (types.inherited(owner, name) if owner else [])
     if len(found) != 1 or types.strict and types.open(owner):
         return None
     node, path = found[0]
@@ -1125,7 +1243,12 @@ def _member_type(owner: list[_Declared] | None, name: str, types: _Types) -> Wri
     elif node.type not in ("property_declaration", "parameter"):
         return None
     named = node.child_by_field_name("type")
-    return Written(_text(named), path, node) if named is not None else None
+    if named is None:
+        return None
+    if not own and not as_written and any(_type_parameter(word, node) for word in re.findall(r"\w+", _text(named))):
+        own_parameters = {p: Written(p, owner[0].path, owner[0].node) for p in _type_parameters(owner[0].node)}
+        return _put_in((owner, own_parameters), name, None, types)
+    return Written(_text(named), path, node)
 
 
 def _name_type(node: Node, path: str, types: _Types, depth: int) -> Written | None:
@@ -1134,15 +1257,16 @@ def _name_type(node: Node, path: str, types: _Types, depth: int) -> Written | No
     if found is not None:
         return Written(found[1], path, found[2]) if found[0] == "written" else None
     member = _within(node, _MEMBERS)
-    declared = [n for n in _walk(member) if n.type == "variable_declarator" and _text(n.child_by_field_name("name")) == name] if member else []
-    if len(declared) == 1:
+    around = (n.parent for n in _named_in(member).get(name, ())) if member is not None else ()
+    declared = [n for n in around if n.type == "variable_declarator" and _text(n.child_by_field_name("name")) == name]
+    if len(declared) == 1 and _sole_binding(node, name) == declared[0]:
         named = declared[0].parent.child_by_field_name("type")
         if named is not None and named.type == "implicit_type" and len(declared[0].named_children) == 2:
             return _type_of(declared[0].named_children[1], path, types, depth + 1)
         return None
     if declared or (member is not None and cs_receiver_types._binds_otherwise(member, name)):
         return None
-    return _member_type(_around(node, types), name, types)
+    return _member_type(_holding(node, name, types), name, types)
 
 
 def _call_type(call: Node, path: str, types: _Types, depth: int) -> Written | None:
@@ -1152,26 +1276,23 @@ def _call_type(call: Node, path: str, types: _Types, depth: int) -> Written | No
     function = call.child_by_field_name("function")
     if function is None:
         return None
-    lifted = False
     if function.type == "identifier":
-        local = [n for n in _walk(_within(call, _MEMBERS) or call) if n.type == "local_function_statement"
-                 and _text(n.child_by_field_name("name")) == _text(function)]
-        if local:
+        if local := _local_functions(call, _text(function)):
             return _returned([n for n in local if _takes(n, call)], [path] * len(local), call)
         if _is_local(call, _text(function)):
             return _func_result(function, path, types)  # a delegate, which hides a method of the name
-        owner, name = _around(call, types), _text(function)
+        name = _text(function)
+        owner = _holding(call, name, types)
     else:
         receiver, named = cs_receiver_types.call_parts(call)
         if receiver is None or named is None or named.type != "identifier":
             return None
         name = _text(named)
-        lifted = function.type == "conditional_access_expression"
         if name == "ConfigureAwait":
-            return _type_of(receiver, path, types, depth + 1)
+            return None  # no task any more: see the `await`
         owner = _owner_of(receiver, path, types, depth)
-        if owner is None and receiver.type == "identifier" and not lifted:
-            owner = types.meant(_text(receiver), path, receiver)  # a static call
+        if owner is None and function.type == "member_access_expression":
+            owner = _static_owner(receiver, path, types)
         if owner and (held := _nullable_receiver(function, path, types, depth)) is not None:
             return _of_nullable(held, name)
     found = types.members(owner, name) + types.inherited(owner or [], name)
@@ -1181,9 +1302,119 @@ def _call_type(call: Node, path: str, types: _Types, depth: int) -> Written | No
     if declared is None:
         return None
     found = [(n, p) for n, p in found if _takes(n, call)]
-    if function.type != "identifier":
-        found += [(n, p) for n, p in declared if _extends(n) and _takes(n, call, 1)]
+    if function.type != "identifier" and not _is_enough(found, call, owner):
+        found += [(n, p) for n, p in declared if _extends(n) and _takes(n, call, 1) and _may_extend(n, p, owner, types)]
     return _returned([n for n, _ in found], [p for _, p in found], call)
+
+
+def _is_enough(members: list[tuple[Node, str]], call: Node, owner: list[_Declared]) -> bool:
+    """Whether ``call`` is proven to be of one of the type's own ``members``, so
+    that no extension method is asked: a public one that isn't generic takes a
+    call without arguments. With one, it may not convert. What an interface has
+    is only offered by a value of an interface type."""
+    return not _text(call.child_by_field_name("arguments")).strip("() \t\r\n") and any(
+        not _type_parameters(m) and (_owners(m)[-1].type == "interface_declaration" and owner[0].kind == "interface" or any(_text(c) == "public" for c in m.children))
+        for m, _ in members)
+
+
+def _local_functions(node: Node, name: str) -> list[Node]:
+    """The local functions ``name`` may be at ``node``: those of the closest
+    member or local function around it that has any."""
+    member = _within(node, _MEMBERS)
+    while member is not None:
+        found = [n.parent for n in _named_in(member).get(name, ()) if n.parent.type == "local_function_statement"
+                 and n == n.parent.child_by_field_name("name")]
+        if found or member.type != "local_function_statement":
+            return found
+        member = _within(member.parent, _MEMBERS)
+    return []
+
+
+def _calls_local(call: Node) -> bool:
+    """Whether ``call`` may be of a local function: its type is the declared one
+    whatever the arguments are."""
+    function = call.child_by_field_name("function")
+    return function is not None and function.type == "identifier" and bool(_local_functions(call, _text(function)))
+
+
+def _may_be_dynamic(call: Node, path: str, types: _Types, depth: int) -> bool:
+    """Whether an argument of ``call``, or an index in the brackets of ``a[i]``,
+    makes the result ``dynamic``, whatever is declared. A rule that derives a type
+    needs each one proven static; a call of a checkout's method only loses the
+    type it is declared with by one that is proven ``dynamic``. One given by
+    ``ref``, ``out`` or ``in`` never does it."""
+    if types.proven:
+        return any(_is_dynamic(v, path, types, depth) is not False for v in _by_value_given(call))
+    return any(_is_dynamic(v, path, types, depth) for v in _by_value_given(call))
+
+
+def _by_value_given(call: Node) -> list[Node]:
+    listed = call.child_by_field_name("arguments") or call.child_by_field_name("subscript")
+    given = [a for a in listed.named_children if a.type == "argument"] if listed is not None else []
+    return [a.named_children[-1] for a in given if a.named_children  # `this` is no named node
+            and not any(c.type in ("ref", "out", "in") for c in a.children)]
+
+
+#: What always has a type of its own that isn't read.
+_STATIC = ("array_creation_expression", "anonymous_object_creation_expression", "typeof_expression", "sizeof_expression", "tuple_expression")
+
+
+def _is_dynamic(value: Node, path: str, types: _Types, depth: int) -> bool | None:
+    """``True``: ``value`` is proven to be ``dynamic``. ``False``: it is proven to
+    have another type, or to take one from where it stands. ``None``: unknown, as
+    the word can stand in another file, or in a package."""
+    value = _bare(value)
+    key = (value, path, types.strict, types.loose)
+    found, reached = types.dynamic.get(key, (None, 99))
+    if found is None and depth < reached:  # deeper down, the limit may have cut it off
+        found = _dynamic_by_form(value, path, types, depth)
+        types.dynamic[key] = (found, depth)
+    return found
+
+
+def _dynamic_by_form(value: Node, path: str, types: _Types, depth: int) -> bool | None:
+    if value.type in _STATIC or value.type.endswith("_literal") or typeless_kind(value) is not None:
+        return False
+    if depth > 12:
+        return None
+    ask = functools.partial(_is_dynamic, path=path, types=types, depth=depth + 1)
+    operator = _text(value.child_by_field_name("operator")) if value.type == "binary_expression" else None
+    sides = [value.child_by_field_name(side) for side in ("left", "right")] if operator is not None else []
+    if picked := sides if operator == "??" else _branches(value):  # what it is tested by doesn't matter
+        answers = [ask(v) for v in picked]
+        return True if True in answers else None if None in answers else False
+    if value.type == "prefix_unary_expression" and _text(value).startswith("^"):
+        return False
+    if value.type == "invocation_expression" and _text(value.child_by_field_name("function")) == "nameof":
+        return False if types.methods("nameof") == [] else None
+    held = _where(types, True, lambda: _type_of(value, path, types, depth + 1))
+    if held is not None:
+        return not _names_no_dynamic(held, types)
+    from flag_cleanup import cs_platform_members  # it imports this module
+
+    if value.type in ("identifier", "member_access_expression") and _is_group(value, path, types) or cs_platform_members.is_known_value(value, path, types):
+        return False
+    # What is done with a `dynamic` value gives another one.
+    if value.type in ("prefix_unary_expression", "postfix_unary_expression", "await_expression"):
+        used = value.named_children
+    elif operator is not None:
+        used = sides
+    elif value.type == "invocation_expression":
+        used = [cs_receiver_types.call_parts(value)[0]]
+        if used[0] is not None or _call_type(value, path, types, depth + 1) is not None:
+            used += _by_value_given(value)
+    else:
+        used = [value.child_by_field_name("expression"), value.child_by_field_name("condition")]
+        if value.type == "element_access_expression" and (held := _type_of(used[0], path, types, depth + 1)) is not None \
+                and not held.text.rstrip("?").endswith("]"):  # of an array it is the element
+            used += _by_value_given(value)
+    return True if any(ask(v) for v in used if v is not None) else None
+
+
+def _names_no_dynamic(held: Written, types: _Types) -> bool:
+    """Whether the type ``held`` is not ``dynamic``, nor an alias of it."""
+    types.imports(held.path)  # which reads the aliases
+    return _flat(held.text).rstrip("?").lstrip("@") not in ("dynamic", *types.dynamic_aliases)
 
 
 def _binds(n: Node) -> Node | None:
@@ -1325,13 +1556,22 @@ def _outermost(node: Node) -> Node | None:
     return member.parent if member is not None and member.type == "global_statement" else member
 
 
+@functools.lru_cache(maxsize=64)
+def _named_in(member: Node) -> dict[str, list[Node]]:
+    """Every name inside ``member``, by its text."""
+    found: dict[str, list[Node]] = {}
+    for n in _walk(member):
+        if n.type in ("identifier", "implicit_parameter", "single_variable_designation"):
+            found.setdefault(_text(n), []).append(n)
+    return found
+
+
 def _sole_binding(node: Node, name: str) -> Node | None:
     """What declares the variable ``name`` at ``node``: the only declaration
     of one whose scope holds ``node``. That fixes its type, whatever it is
     given later."""
     member = _outermost(node)
-    named = [n for n in _walk(member) if _text(n) == name and n.type in ("identifier", "implicit_parameter", "single_variable_designation")] \
-        if member is not None else []
+    named = _named_in(member).get(name, ()) if member is not None else ()
     found = [bound for n in named if (bound := _binds(n)) is not None and _in_scope(node, bound)]
     return found[0] if len(found) == 1 else None
 
@@ -1377,8 +1617,9 @@ def _func_result(name: Node, path: str, types: _Types) -> Written | None:
 def _designated(name: Node) -> Node | None:
     """The pattern or the ``out var`` that may declare the variable ``name``."""
     member = _outermost(name)
-    return next((n for n in _walk(member) if n.type in ("declaration_pattern", "declaration_expression")
-                 and _text(n.child_by_field_name("name")) == _text(name) and _in_scope(name, n)), None) if member is not None else None
+    around = (n.parent for n in _named_in(member).get(_text(name), ())) if member is not None else ()
+    return next((n for n in around if n.type in ("declaration_pattern", "declaration_expression")
+                 and _text(n.child_by_field_name("name")) == _text(name) and _in_scope(name, n)), None)
 
 
 def _holds_for(test: Node, name: Node) -> bool:
@@ -1448,9 +1689,9 @@ def _instance(written: Written, types: _Types) -> tuple[list[_Declared], dict[st
     """The checkout type ``written`` names, by the number of its type arguments
     too, and what each of its type parameters stands for."""
     match = re.fullmatch(r"((?:global::)?[\w.]+)(?:<(.+)>)?\??", _flat(written.text))
-    if match is None or _type_parameter(match[1], written.at):
+    if match is None or _commented(written.text) or _type_parameter(match[1], written.at):
         return None
-    arguments = [Written(a, written.path, written.at) for a in _split(match[2])] if match[2] else []
+    arguments = [Written(a, written.path, written.at) for a in _type_arguments(" ".join(written.text.split()))]  # `(int Id, …)` needs its spaces
     parts = _one(d for d in types.visible(match[1], written.path, written.at) if len(_type_parameters(d.node)) == len(arguments))
     return (parts, dict(zip(_type_parameters(parts[0].node), arguments))) if parts else None
 
@@ -1478,8 +1719,14 @@ def _substituted(node: Node, path: str, types: _Types, depth: int) -> Written | 
         return _of_nullable(start, name)
     if call:
         methods = types.methods(name)
-        if methods is None or any(_extends(m) and _takes(m, node, 1) for m, _ in methods):
+        if methods is None or any(_extends(m) and _takes(m, node, 1) and _may_extend(m, p, first[0], types) for m, p in methods):
             return None
+    return _put_in(first, name, node if call else None, types)
+
+
+def _put_in(first: tuple[list[_Declared], dict[str, Written]], name: str, call: Node | None, types: _Types) -> Written | None:
+    """The type of the member ``name`` that the type ``first`` or its bases
+    declare, or of the method the ``call`` is of, with the type arguments put in."""
     found: list[Written] = []
     waiting, seen = [first], set()
     while waiting:
@@ -1488,20 +1735,19 @@ def _substituted(node: Node, path: str, types: _Types, depth: int) -> Written | 
             continue
         seen.add((parts[0].full, *(a.text for a in bound.values())))
         for member, where in types.members(parts, name):
-            if (member.type == "method_declaration") != call:
+            if parts[0].full != first[0][0].full and parts[0].kind != "interface" and member.type != "parameter" \
+                    and not {_text(c) for c in member.children} & {"public", "protected", "internal"}:
+                continue  # private: not inherited
+            if (member.type == "method_declaration") != (call is not None):
                 return None
-            if call and not _takes(member, node):
+            if call is not None and not _takes(member, call):
                 continue
             result = _with_arguments(member, where, bound, types)
             if result is None:
                 return None
             found.append(result)
         for part in parts:
-            for base in next((c.named_children for c in part.node.children if c.type == "base_list"), ()):
-                if base.type == "primary_constructor_base_type":
-                    base = base.named_children[0]
-                if base.type == "argument_list":
-                    continue
+            for base in _bases_of(part.node):
                 simple = types.simple(Written(_text(base), part.path, base))
                 if types.declared(simple) == []:
                     continue  # an interface no source shows, which hands a class none
@@ -1514,6 +1760,12 @@ def _substituted(node: Node, path: str, types: _Types, depth: int) -> Written | 
     return found[0]
 
 
+def _bases_of(node: Node) -> list[Node]:
+    """The types in the base list of the type declaration ``node``."""
+    listed = next((c.named_children for c in node.children if c.type == "base_list"), ())
+    return [b.named_children[0] if b.type == "primary_constructor_base_type" else b for b in listed if b.type not in ("argument_list", "comment")]
+
+
 def _based(base: Node, path: str, bound: dict[str, Written], types: _Types) -> tuple[list[_Declared], dict[str, Written]] | None:
     """The type ``base`` names in a base list, where ``bound`` holds."""
     found = _instance(Written(_text(base), path, base), types)
@@ -1521,12 +1773,22 @@ def _based(base: Node, path: str, bound: dict[str, Written], types: _Types) -> t
         return None
     arguments = {}
     for parameter, argument in found[1].items():
-        if any(word in bound for word in re.findall(r"\w+", argument.text)):
-            if argument.text not in bound:
+        words, labels = _words(argument.text)
+        if labels & set(bound):
+            return None
+        # A type names its own parameters in its base list as anywhere in it.
+        if any(bound[w].text != w or _binder(w, bound[w].at) != _binder(w, base) for w in words & set(bound)):
+            argument = _put_into(argument.text, words, path, base, bound, types)
+            if argument is None:
                 return None
-            argument = bound[argument.text]
         arguments[parameter] = argument
     return found[0], arguments
+
+
+def _words(text: str) -> tuple[set[str], set[str]]:
+    """The type names in the type ``text``, and the names of tuple elements: ``X`` in ``(T X, T Y)``."""
+    labels = set(re.findall(r"(?<=[\w>\])?]) @?(\w+)(?=\s*[,)])", text))
+    return set(re.findall(r"\w+", text)) - labels, labels
 
 
 def _with_arguments(member: Node, path: str, bound: dict[str, Written], types: _Types) -> Written | None:
@@ -1535,28 +1797,55 @@ def _with_arguments(member: Node, path: str, bound: dict[str, Written], types: _
     if member.type in ("field_declaration", "event_field_declaration"):
         member = next(c for c in member.named_children if c.type == "variable_declaration")
     named = member.child_by_field_name("returns") or member.child_by_field_name("type")
-    text = _flat(_text(named))
-    words = set(re.findall(r"\w+", text))
-    if not text or text == "void" or words & set(_type_parameters(member)):
+    text = " ".join(_text(named).split())
+    words, labels = _words(text)
+    if not text or text == "void" or words & set(_type_parameters(member)) or labels & set(bound):
         return None
     used = words & set(bound)
     if not used:
         return Written(_text(named), path, member)
-    if len(used) != 1 or any(w not in _KEYWORDS and (w not in _CARRIERS or types.declared(w) != []) for w in words - used):
+    return _put_into(text, words, path, member, bound, types)
+
+
+def _put_into(text: str, words: set[str], path: str, at: Node, bound: dict[str, Written], types: _Types) -> Written | None:
+    """The type ``text``, written at ``at``, with ``bound`` put in. The others of
+    its ``words`` have to mean the same where the arguments are written."""
+    used = sorted(words & set(bound))
+    given = bound[used[0]]
+    if any((bound[u].path, bound[u].at) != (given.path, given.at) for u in used) or any(
+            not _means_same(w, Written(w, path, at), given, types) for w in words - set(used)):
         return None
-    parameter, = used
-    argument = bound[parameter]
-    kind, limit = types.kind(argument), _constrained(parameter, member, types)
+    for parameter in used:
+        argument, limit = bound[parameter], _constrained(parameter, at, types)
+        # An unconstrained `T?` stays one where another unconstrained type parameter is put in.
+        told = types.kind(argument) != "unknown" or limit == "unknown" and _type_parameter(argument.text, argument.at)
+        if (not told or limit is None) and re.search(rf"\b{parameter}\?", text):
+            return None
+        if argument.text.endswith("]") and re.search(rf"\b{parameter}\s*\[", text) and re.search(r"\[[\s,]*,", text + argument.text):
+            return None  # an array of `int[,]` is an `int[][,]`
 
     def put(match: re.Match) -> str:
-        if not match[1] or argument.text.endswith("?"):
+        argument = bound[match[1]]
+        if not match[2] or argument.text.endswith("?"):
             return argument.text
         # `T?` of a value type is only its `Nullable` where T must be one.
-        return argument.text + ("" if kind == "value" and limit != "value" else "?")
+        return argument.text + ("" if types.kind(argument) == "value" and _constrained(match[1], at, types) != "value" else "?")
 
-    if (kind == "unknown" or limit is None) and re.search(rf"\b{parameter}\?", text):
-        return None
-    return Written(re.sub(rf"\b{parameter}\b(\??)", put, text), argument.path, argument.at)
+    return Written(re.sub(rf"\b({'|'.join(used)})\b(\??)", put, text), given.path, given.at)
+
+
+def _means_same(name: str, written: Written, there: Written, types: _Types) -> bool:
+    """Whether the type ``name``, as ``written``, is the same where ``there`` is."""
+    if name in _KEYWORDS or name in _CARRIERS and types.declared(name) == []:
+        return True
+    if not types.declared(name):
+        return types._name(name, written, there.path, there.at) == name
+    one, other = types.meant(name, written.path, written.at), types.meant(name, there.path, there.at)
+    return one is not None and other is not None and _identity(one) == _identity(other)
+
+
+#: What the SDK's own usings import that is asked for here.
+_IMPLICIT = frozenset({"System", "System.IO", "System.Linq", "System.Threading.Tasks"})
 
 
 def _means_platform(name: Node, simple: str, namespace: str, path: str, types: _Types) -> bool:
@@ -1567,7 +1856,7 @@ def _means_platform(name: Node, simple: str, namespace: str, path: str, types: _
     around = _around(name, types)
     if simple in types.imports(path)[1] or _hidden(simple, name) or types.inherited(around or [], simple):
         return False
-    return text != simple or namespace in types.scope(path, name) or namespace == "System" and types.implicit_usings(path)
+    return text != simple or namespace in types.scope(path, name) or namespace in _IMPLICIT and types.implicit_usings(path)
 
 
 def _platform_call(call: Node, path: str, types: _Types) -> Written | None:
@@ -1620,7 +1909,50 @@ def _selected(call: Node, path: str, types: _Types, depth: int) -> Written | Non
 
 def _extends(method: Node) -> bool:
     """Whether ``method`` is an extension method."""
-    return re.match(r"\(\s*(?:\[[^\]]*\]\s*)*this\b", _text(method.child_by_field_name("parameters"))) is not None
+    return _in_a_block(method) or re.match(r"\(\s*(?:\[[^\]]*\]\s*)*this\b", _text(method.child_by_field_name("parameters"))) is not None
+
+
+def _may_extend(method: Node, path: str, owner: list[_Declared] | None, types: _Types) -> bool:
+    """Whether the extension ``method`` may be one for the checkout type
+    ``owner``. It isn't where it is written for a type that ``owner`` is proven
+    not to be: neither its name nor that of any base."""
+    listed = next((c for c in method.parent.parent.named_children if c.type == "receiver_parameter"), None) if _in_a_block(method) \
+        else _parameters(method)[0]
+    named = next((c for c in listed.named_children if c.type not in ("modifier", "attribute_list")), None) if listed is not None else None
+    if named is None or not owner:
+        return True
+    extended = Written(_text(named), path, named)
+    simple = types.simple(extended)
+    if not re.fullmatch(r"(?:global::)?[\w.]+(?:<.*>)?\??", _flat(extended.text)) or simple in _EVERY_TYPES \
+            or _type_parameter(simple, method) or simple in types.imports(path)[1]:
+        return True
+    declared, seen, waiting = types.declared(simple), set(), list(owner)
+    while waiting:
+        part = waiting.pop()
+        if simple == _text(part.node.child_by_field_name("name")).lstrip("@"):
+            return True
+        for base in _bases_of(part.node):
+            written = Written(_text(base), part.path, base)
+            if (key := (part.path, _flat(written.text))) in seen:
+                continue
+            seen.add(key)
+            found, named = _instance(written, types), types.simple(written)
+            shown, count = types.declared(named), len(_type_arguments(written.text))
+            # One no file shows may be it, or have it as a base, but for a type of the checkout.
+            if found is None and (shown is None or _commented(written.text) or not declared or named in types.imports(part.path)[1]
+                                  or any(len(_type_parameters(d.node)) == count for d in shown)):
+                return True
+            waiting += found[0] if found is not None else ()
+    return declared is None
+
+
+#: What a type may be without a word of it in its base list.
+_EVERY_TYPES = frozenset({"object", "Object", "dynamic", "ValueType", "Enum", "Delegate", "MulticastDelegate", "IEquatable"})
+
+
+def _in_a_block(method: Node) -> bool:
+    """Whether ``method`` stands in an ``extension(X x) { … }``."""
+    return method.parent is not None and method.parent.type == "extension_body"
 
 
 def _returned(methods: list[Node], paths: list[str], call: Node) -> Written | None:
@@ -1643,6 +1975,7 @@ def _parameters(method: Node) -> list[Node]:
 def _takes(method: Node, call: Node, more: int = 0) -> bool:
     """Whether ``method`` takes as many arguments as ``call`` gives, and ``more``."""
     arguments = call.child_by_field_name("arguments") or next((c for c in call.children if c.type == "argument_list"), None)
+    more = 0 if _in_a_block(method) else more  # the block has the value it extends
     given = more + len([a for a in arguments.named_children if a.type == "argument"]) if arguments is not None else 0
     parameters = _parameters(method)
     if "params " in _text(method.child_by_field_name("parameters")):
@@ -1653,7 +1986,10 @@ def _takes(method: Node, call: Node, more: int = 0) -> bool:
 
 def _common_type(values: list[Node], path: str, types: _Types, depth: int = 0) -> Written | None:
     """The type a conditional or an array of ``values`` has: the one every
-    value is of or converts to. The typeless ones take it."""
+    value is of or converts to. The typeless ones take it. One read by a rule
+    that needs a proof doesn't go together with one that is read without."""
+    if types.proven is None:
+        return _in_turn(types, lambda: _common_type(values, path, types, depth))
     typed = [a for a in values if typeless_kind(a) is None]
     found = [_type_of(a, path, types, depth + 1) for a in typed]
     if not found or any(f is None for f in found):
@@ -1690,7 +2026,9 @@ def _widens(node: Node, own: Written, wanted: Written, types: _Types) -> bool:
         return False
     if b.rstrip("?") == "object":
         return a.rstrip("?") not in ("object", "dynamic") and types.kind(own) != "unknown"
-    return types.derives(own, wanted)
+    from flag_cleanup import cs_value_types  # it imports this module
+
+    return types.derives(own, wanted) or cs_value_types.has_platform_base(own, wanted, types)
 
 
 def _unlifted(written: Written) -> Written:
@@ -1875,8 +2213,11 @@ def _parameter(place: Place, path: str, types: _Types) -> tuple[Written | None, 
     call = listed.parent if listed is not None else None
     if call is not None and call.type == "object_creation_expression" and (given := _tuple_part(argument, call, path, types)) is not None:
         return given, True
-    if call is not None and call.type == "invocation_expression" and (given := _agreed(place, call, path, types)) is not None:
-        return given, True
+    if call is not None and call.type == "invocation_expression":
+        from flag_cleanup import cs_platform_members  # it imports this module
+
+        if (given := _agreed(place, call, path, types) or cs_platform_members.parameter_of(argument, call, path, types)) is not None:
+            return given, True
     if call is not None and call.type in ("object_creation_expression", "implicit_object_creation_expression", "constructor_initializer"):
         if call.type == "constructor_initializer":
             owner = _owners(call)[-1]
@@ -1901,6 +2242,7 @@ def _parameter(place: Place, path: str, types: _Types) -> tuple[Written | None, 
         methods = [(n, p) for n, p in types.methods(_text(named)) or [] if _extends(n) or _takes(n, call)]
         owner = _around(call, types) if receiver is None or _text(receiver) == "this" else (
             _owner_of(receiver, path, types, 0) or _static_owner(receiver, path, types))
+        methods = [(n, p) for n, p in methods if not _extends(n) or _may_extend(n, p, owner, types)]
         if len(methods) > 1 and owner:  # an interface's and those of the classes that implement it
             own = types.members(owner, _text(named)) + types.inherited(owner, _text(named))
             methods = [m for m in methods if _extends(m[0]) or any(n == m[0] for n, _ in own)]
@@ -1957,7 +2299,7 @@ def _agreed(place: Place, call: Node, path: str, types: _Types) -> Written | Non
     if owner is None or every is None or types.open(owner):
         return None
     members = types.members(owner, name) + types.inherited(owner, name)
-    extensions = [(m, p) for m, p in every if _extends(m) and _takes(m, call, 1)]
+    extensions = [(m, p) for m, p in every if _extends(m) and _takes(m, call, 1) and _may_extend(m, p, owner, types)]
     if members and _nullable_receiver(call.child_by_field_name("function"), path, types) is not None:
         return None
     if members:
@@ -1981,7 +2323,7 @@ def _agreed(place: Place, call: Node, path: str, types: _Types) -> Written | Non
 
 def _extended(method: Node, where: str, held: Written, call: Node, path: str, types: _Types) -> bool:
     """Whether the extension ``method`` is in scope and extends the type ``held``."""
-    named = _parameters(method)[0].child_by_field_name("type")
+    named = _parameters(method)[0].child_by_field_name("type") if not _in_a_block(method) else None
     if named is None or _namespace(method) not in types.scope(path, call):
         return False
     wanted = Written(_text(named), where, named)
@@ -2019,7 +2361,14 @@ def _split(text: str) -> list[str]:
         if char == "," and depth == 0:
             found.append(text[last:at].strip())
             last = at + 1
-    return [*found, text[last:].strip()]
+    # A comma in a comment is none: no part of such a type may pass as a type.
+    return [("/**/" if _commented(text) else "") + part for part in (*found, text[last:].strip())]
+
+
+def _commented(text: str) -> bool:
+    """Whether the type ``text`` has a comment or a directive in it: nothing else
+    in a type has these characters. On one line, a ``//`` swallows the rest."""
+    return "/" in text or "#" in text
 
 
 def _type_arguments(text: str) -> list[str]:
@@ -2073,7 +2422,7 @@ def given_type(place: Place, path: str, types: _Types) -> Written | None:
         whole = _type_of(place.node.parent.named_children[0], path, types)
         if whole is None or _type_arguments(whole.text):
             return None
-        return _member_type(types.meant(_flat(whole.text).rstrip("?"), whole.path, whole.at), _text(place.node.named_children[0]), types)
+        return _set_type(types.meant(_flat(whole.text).rstrip("?"), whole.path, whole.at), _text(place.node.named_children[0]), types)
     return None
 
 
@@ -2081,7 +2430,7 @@ def _target_type(target: Node, path: str, types: _Types) -> Written | None:
     """The type of what is assigned to: in ``new X { A = … }``, X's ``A``."""
     listed = target.parent.parent
     if listed is None or listed.type not in ("initializer_expression", "with_initializer"):
-        return _type_of(target, path, types)
+        return _type_of(target, path, types) or _untold_type(target, path, types)
     maker = listed.parent
     if target.type != "identifier" or maker is None:
         return None
@@ -2094,7 +2443,26 @@ def _target_type(target: Node, path: str, types: _Types) -> Written | None:
         whole = None
     if whole is None or _type_arguments(whole.text):
         return None
-    return _member_type(types.meant(_flat(whole.text).rstrip("?"), whole.path, whole.at), _text(target), types)
+    return _set_type(types.meant(_flat(whole.text).rstrip("?"), whole.path, whole.at), _text(target), types)
+
+
+def _untold_type(target: Node, path: str, types: _Types) -> Written | None:
+    """The type of the inherited member ``target`` as its declaration writes it."""
+    if target.type == "identifier":
+        name = _text(target)
+        return _set_type(_holding(target, name, types), name, types) if not _is_local(target, name) else None
+    if target.type != "member_access_expression":
+        return None
+    receiver, name = target.child_by_field_name("expression"), target.child_by_field_name("name")
+    return _set_type(_owner_of(receiver, path, types, 0), _text(name), types)
+
+
+def _set_type(owner: list[_Declared] | None, name: str, types: _Types) -> Written | None:
+    """The type of the member ``name`` that a value is put into. Where what
+    stands for a base's ``T`` isn't read, it is as the base writes it: the place
+    has a type, so a ``new()`` or ``null`` is fine there, and no name in it can be
+    written anywhere else (``_Types.spelled``)."""
+    return _member_type(owner, name, types) or _member_type(owner, name, types, as_written=True)
 
 
 def _converting(place: Place, types: _Types) -> bool:
@@ -2147,10 +2515,14 @@ def _tested(place: Place, path: str, types: _Types) -> bool:
 
 def _sums_nothing(kind: str, found: Written | None, place: Place, path: str, types: _Types) -> bool:
     """A number that may be missing, now always is: the compiler warns of the
-    sum, where the other side is a number too. A text with nothing is the text."""
+    sum, where the other side is a number too. A text with nothing is the text.
+    A number C# only derives (``s.Length``, ``n * 2``, a member of a ``foreach``'s
+    ``var``) doesn't count: the value is right without a refusal, and the
+    warning isn't worth one."""
     if kind != "null" or place.kind not in ("added", "combined") or found is None or types.kind(found) != "nullable":
         return False
-    other = _type_of(place.node if place.kind == "combined" else place.others[0], path, types)
+    beside = place.node if place.kind == "combined" else place.others[0]
+    other = _where(types, False, lambda: _type_of(beside, path, types))
     return other is not None and types.kind(other) in ("value", "nullable")
 
 
@@ -3052,8 +3424,19 @@ def _written_marks(arm: _Arm, number: str) -> list[tuple[str, str]]:
     if arm.kind == "new":
         return [(f" {number}", "")]
     if arm.kind in ("lambda", "typed"):
-        return [(f"({number})(", ""), (f"/*{number}*/)", "")]
+        more = _is_read_as_a_call(arm.text)
+        return [(f"({number})(" + "(" * more, ""), (f"/*{number}*/)" + ")" * more, "")]
     return [(f"({number})", "")]
+
+
+@functools.lru_cache(maxsize=1024)
+def _is_read_as_a_call(text: str) -> bool:
+    """Whether the grammar takes ``(T)(text)`` for a call: of ``(T)(a * b)``,
+    ``a*`` for the type of a pointer. Twice in parentheses it is the cast."""
+    if "*" not in text:
+        return False
+    root = syntax._parse(f"class C {{ object o = (T)({text}); }}", "csharp")
+    return not any(n.type == "cast_expression" and n.end_byte - n.start_byte == len(text.encode()) + 5 for n in _walk(root))
 
 
 def _marking(leaf: Node, arm: _Arm, number: str) -> list[tuple[int, int, bytes]]:
@@ -3107,14 +3490,15 @@ def _replacing(node: Node, arm: _Arm, number: str, written: str | None) -> list[
         return [(node.start_byte, node.end_byte, f"default({written})".encode())]
     named = node.child_by_field_name("type")
     edits = [(named.start_byte, named.end_byte, written.encode())]
-    end = f"/*{number}*/)".encode()
+    more = arm.kind in ("lambda", "typed") and _is_read_as_a_call(arm.text)
+    end = f"/*{number}*/)".encode() + b")" * more
     if arm.kind in ("lambda", "typed") and node.text.endswith(end):
         value = node.child_by_field_name("value")
         if arm.kind == "typed" and (literal := _as_literal(value, written)) is not None:
             return [(node.start_byte, node.end_byte, literal.encode())]
-        alone = arm.kind == "typed" and value.named_children[0].type in _ALONE
+        alone = not more and arm.kind == "typed" and value.named_children[0].type in _ALONE
         edits.append((node.end_byte - len(end), node.end_byte, b"" if alone else b")"))
-        if alone:
+        if alone or more:
             edits.append((value.start_byte, value.start_byte + 1, b""))
     return edits
 

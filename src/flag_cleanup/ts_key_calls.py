@@ -30,7 +30,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import source_index, ts_scope, ts_syntax
+from flag_cleanup import source_index, ts_new, ts_scope, ts_syntax
 from flag_cleanup.ts_test_files import RUNNER_NAME, declared_by_version, package_name
 from flag_cleanup.ts_trusted_reads import _arguments, _bare, _constant, _in_type, _text, _walk, _written
 
@@ -120,7 +120,7 @@ class Judge:
             kept += 1
         if not kept:
             return False
-        self.kept.append((path, assertion.start_point[0] + 1, " ".join(_text(assertion).split())[:200]))
+        self.kept.append((path, assertion.start_point[0] + 1, ts_new.plain(" ".join(_text(assertion).split()))[:200]))
         return True
 
     def _declares_accessor(self, file: ts_scope.File) -> bool:

@@ -1,0 +1,735 @@
+{
+ "System.DateTime": {
+  "static": {
+   "MaxValue": "System.DateTime",
+   "MinValue": "System.DateTime",
+   "Now": "System.DateTime",
+   "Today": "System.DateTime",
+   "UnixEpoch": "System.DateTime",
+   "UtcNow": "System.DateTime"
+  },
+  "static()": {
+   "Compare": "int",
+   "DaysInMonth": "int",
+   "Equals": "bool",
+   "FromBinary": "System.DateTime",
+   "FromFileTime": "System.DateTime",
+   "FromFileTimeUtc": "System.DateTime",
+   "FromOADate": "System.DateTime",
+   "IsLeapYear": "bool",
+   "Parse": "System.DateTime",
+   "ParseExact": "System.DateTime",
+   "SpecifyKind": "System.DateTime",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance": {
+   "Date": "System.DateTime",
+   "Day": "int",
+   "DayOfYear": "int",
+   "Hour": "int",
+   "Microsecond": "int",
+   "Millisecond": "int",
+   "Minute": "int",
+   "Month": "int",
+   "Nanosecond": "int",
+   "Second": "int",
+   "Ticks": "long",
+   "TimeOfDay": "System.TimeSpan",
+   "Year": "int"
+  },
+  "instance()": {
+   "Add": ["System.DateTime", "System.TimeSpan"],
+   "AddDays": ["System.DateTime", "double"],
+   "AddHours": ["System.DateTime", "double"],
+   "AddMicroseconds": ["System.DateTime", "double"],
+   "AddMilliseconds": ["System.DateTime", "double"],
+   "AddMinutes": ["System.DateTime", "double"],
+   "AddMonths": ["System.DateTime", "int"],
+   "AddSeconds": ["System.DateTime", "double"],
+   "AddTicks": ["System.DateTime", "long"],
+   "AddYears": ["System.DateTime", "int"],
+   "CompareTo": ["int", "System.DateTime", "object"],
+   "Equals": ["bool", "System.DateTime", "object"],
+   "GetDateTimeFormats": ["string[]", "", "System.IFormatProvider", "char", "char; System.IFormatProvider"],
+   "GetHashCode": ["int", ""],
+   "IsDaylightSavingTime": ["bool", ""],
+   "ToBinary": ["long", ""],
+   "ToFileTime": ["long", ""],
+   "ToFileTimeUtc": ["long", ""],
+   "ToLocalTime": ["System.DateTime", ""],
+   "ToLongDateString": ["string", ""],
+   "ToLongTimeString": ["string", ""],
+   "ToOADate": ["double", ""],
+   "ToShortDateString": ["string", ""],
+   "ToShortTimeString": ["string", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "ToUniversalTime": ["System.DateTime", ""],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.DateTimeOffset": {
+  "static": {
+   "MaxValue": "System.DateTimeOffset",
+   "MinValue": "System.DateTimeOffset",
+   "Now": "System.DateTimeOffset",
+   "UnixEpoch": "System.DateTimeOffset",
+   "UtcNow": "System.DateTimeOffset"
+  },
+  "static()": {
+   "Compare": "int",
+   "Equals": "bool",
+   "FromFileTime": "System.DateTimeOffset",
+   "FromUnixTimeMilliseconds": "System.DateTimeOffset",
+   "FromUnixTimeSeconds": "System.DateTimeOffset",
+   "Parse": "System.DateTimeOffset",
+   "ParseExact": "System.DateTimeOffset",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance": {
+   "Date": "System.DateTime",
+   "DateTime": "System.DateTime",
+   "Day": "int",
+   "DayOfYear": "int",
+   "Hour": "int",
+   "LocalDateTime": "System.DateTime",
+   "Microsecond": "int",
+   "Millisecond": "int",
+   "Minute": "int",
+   "Month": "int",
+   "Nanosecond": "int",
+   "Offset": "System.TimeSpan",
+   "Second": "int",
+   "Ticks": "long",
+   "TimeOfDay": "System.TimeSpan",
+   "TotalOffsetMinutes": "int",
+   "UtcDateTime": "System.DateTime",
+   "UtcTicks": "long",
+   "Year": "int"
+  },
+  "instance()": {
+   "Add": ["System.DateTimeOffset", "System.TimeSpan"],
+   "AddDays": ["System.DateTimeOffset", "double"],
+   "AddHours": ["System.DateTimeOffset", "double"],
+   "AddMicroseconds": ["System.DateTimeOffset", "double"],
+   "AddMilliseconds": ["System.DateTimeOffset", "double"],
+   "AddMinutes": ["System.DateTimeOffset", "double"],
+   "AddMonths": ["System.DateTimeOffset", "int"],
+   "AddSeconds": ["System.DateTimeOffset", "double"],
+   "AddTicks": ["System.DateTimeOffset", "long"],
+   "AddYears": ["System.DateTimeOffset", "int"],
+   "CompareTo": ["int", "System.DateTimeOffset"],
+   "Equals": ["bool", "System.DateTimeOffset", "object"],
+   "EqualsExact": ["bool", "System.DateTimeOffset"],
+   "GetHashCode": ["int", ""],
+   "ToFileTime": ["long", ""],
+   "ToLocalTime": ["System.DateTimeOffset", ""],
+   "ToOffset": ["System.DateTimeOffset", "System.TimeSpan"],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "ToUniversalTime": ["System.DateTimeOffset", ""],
+   "ToUnixTimeMilliseconds": ["long", ""],
+   "ToUnixTimeSeconds": ["long", ""],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.DateOnly": {
+  "static": {
+   "MaxValue": "System.DateOnly",
+   "MinValue": "System.DateOnly"
+  },
+  "static()": {
+   "FromDateTime": "System.DateOnly",
+   "FromDayNumber": "System.DateOnly",
+   "Parse": "System.DateOnly",
+   "ParseExact": "System.DateOnly",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance": {
+   "Day": "int",
+   "DayNumber": "int",
+   "DayOfYear": "int",
+   "Month": "int",
+   "Year": "int"
+  },
+  "instance()": {
+   "AddDays": ["System.DateOnly", "int"],
+   "AddMonths": ["System.DateOnly", "int"],
+   "AddYears": ["System.DateOnly", "int"],
+   "CompareTo": ["int", "System.DateOnly", "object"],
+   "Equals": ["bool", "System.DateOnly", "object"],
+   "GetHashCode": ["int", ""],
+   "ToDateTime": ["System.DateTime", "System.TimeOnly", "System.TimeOnly; System.DateTimeKind"],
+   "ToLongDateString": ["string", ""],
+   "ToShortDateString": ["string", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.TimeOnly": {
+  "static": {
+   "MaxValue": "System.TimeOnly",
+   "MinValue": "System.TimeOnly"
+  },
+  "static()": {
+   "FromDateTime": "System.TimeOnly",
+   "FromTimeSpan": "System.TimeOnly",
+   "Parse": "System.TimeOnly",
+   "ParseExact": "System.TimeOnly",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance": {
+   "Hour": "int",
+   "Microsecond": "int",
+   "Millisecond": "int",
+   "Minute": "int",
+   "Nanosecond": "int",
+   "Second": "int",
+   "Ticks": "long"
+  },
+  "instance()": {
+   "Add": ["System.TimeOnly", "System.TimeSpan", "System.TimeSpan; int&"],
+   "AddHours": ["System.TimeOnly", "double", "double; int&"],
+   "AddMinutes": ["System.TimeOnly", "double", "double; int&"],
+   "CompareTo": ["int", "System.TimeOnly", "object"],
+   "Equals": ["bool", "System.TimeOnly", "object"],
+   "GetHashCode": ["int", ""],
+   "IsBetween": ["bool", "System.TimeOnly; System.TimeOnly"],
+   "ToLongTimeString": ["string", ""],
+   "ToShortTimeString": ["string", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "ToTimeSpan": ["System.TimeSpan", ""],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.TimeSpan": {
+  "static": {
+   "MaxValue": "System.TimeSpan",
+   "MinValue": "System.TimeSpan",
+   "NanosecondsPerTick": "long",
+   "TicksPerDay": "long",
+   "TicksPerHour": "long",
+   "TicksPerMicrosecond": "long",
+   "TicksPerMillisecond": "long",
+   "TicksPerMinute": "long",
+   "TicksPerSecond": "long",
+   "Zero": "System.TimeSpan"
+  },
+  "static()": {
+   "Compare": "int",
+   "Equals": "bool",
+   "FromDays": "System.TimeSpan",
+   "FromHours": "System.TimeSpan",
+   "FromMicroseconds": "System.TimeSpan",
+   "FromMilliseconds": "System.TimeSpan",
+   "FromMinutes": "System.TimeSpan",
+   "FromSeconds": "System.TimeSpan",
+   "FromTicks": "System.TimeSpan",
+   "Parse": "System.TimeSpan",
+   "ParseExact": "System.TimeSpan",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance": {
+   "Days": "int",
+   "Hours": "int",
+   "Microseconds": "int",
+   "Milliseconds": "int",
+   "Minutes": "int",
+   "Nanoseconds": "int",
+   "Seconds": "int",
+   "Ticks": "long",
+   "TotalDays": "double",
+   "TotalHours": "double",
+   "TotalMicroseconds": "double",
+   "TotalMilliseconds": "double",
+   "TotalMinutes": "double",
+   "TotalNanoseconds": "double",
+   "TotalSeconds": "double"
+  },
+  "instance()": {
+   "Add": ["System.TimeSpan", "System.TimeSpan"],
+   "CompareTo": ["int", "System.TimeSpan", "object"],
+   "Duration": ["System.TimeSpan", ""],
+   "Equals": ["bool", "System.TimeSpan", "object"],
+   "GetHashCode": ["int", ""],
+   "Multiply": ["System.TimeSpan", "double"],
+   "Negate": ["System.TimeSpan", ""],
+   "Subtract": ["System.TimeSpan", "System.TimeSpan"],
+   "ToString": ["string", "", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Guid": {
+  "static": {
+   "Empty": "System.Guid"
+  },
+  "static()": {
+   "NewGuid": "System.Guid",
+   "Parse": "System.Guid",
+   "ParseExact": "System.Guid",
+   "TryParse": "bool",
+   "TryParseExact": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "System.Guid", "object"],
+   "Equals": ["bool", "System.Guid", "object"],
+   "GetHashCode": ["int", ""],
+   "ToByteArray": ["byte[]", "", "bool"],
+   "ToString": ["string", "", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]"],
+   "TryWriteBytes": ["bool", "System.Span`1[byte]", "System.Span`1[byte]; bool; int&"]
+  }
+ },
+ "System.String": {
+  "static": {
+   "Empty": "string"
+  },
+  "static()": {
+   "Compare": "int",
+   "CompareOrdinal": "int",
+   "Concat": "string",
+   "Copy": "string",
+   "Create": "string",
+   "Equals": "bool",
+   "Format": "string",
+   "GetHashCode": "int",
+   "Intern": "string",
+   "IsInterned": "string?",
+   "IsNullOrEmpty": "bool",
+   "IsNullOrWhiteSpace": "bool",
+   "Join": "string"
+  },
+  "instance": {
+   "Length": "int"
+  },
+  "instance()": {
+   "Clone": ["object", ""],
+   "CompareTo": ["int", "object", "string"],
+   "Contains": ["bool", "char", "char; System.StringComparison", "string", "string; System.StringComparison"],
+   "EndsWith": ["bool", "char", "string", "string; System.StringComparison", "string; bool; System.Globalization.CultureInfo"],
+   "Equals": ["bool", "object", "string", "string; System.StringComparison"],
+   "GetHashCode": ["int", "", "System.StringComparison"],
+   "IndexOf": ["int", "char", "char; System.StringComparison", "char; int", "char; int; int", "string", "string; System.StringComparison", "string; int", "string; int; System.StringComparison", "string; int; int", "string; int; int; System.StringComparison"],
+   "IndexOfAny": ["int", "char[]", "char[]; int", "char[]; int; int"],
+   "Insert": ["string", "int; string"],
+   "IsNormalized": ["bool", "", "System.Text.NormalizationForm"],
+   "LastIndexOf": ["int", "char", "char; int", "char; int; int", "string", "string; System.StringComparison", "string; int", "string; int; System.StringComparison", "string; int; int", "string; int; int; System.StringComparison"],
+   "LastIndexOfAny": ["int", "char[]", "char[]; int", "char[]; int; int"],
+   "Normalize": ["string", "", "System.Text.NormalizationForm"],
+   "PadLeft": ["string", "int", "int; char"],
+   "PadRight": ["string", "int", "int; char"],
+   "Remove": ["string", "int", "int; int"],
+   "Replace": ["string", "char; char", "string; string", "string; string; System.StringComparison", "string; string; bool; System.Globalization.CultureInfo"],
+   "ReplaceLineEndings": ["string", "", "string"],
+   "Split": ["string[]", "char; = System.StringSplitOptions", "char; int; = System.StringSplitOptions", "char[]; System.StringSplitOptions", "char[]; int", "char[]; int; System.StringSplitOptions", "params char[]", "string; = System.StringSplitOptions", "string; int; = System.StringSplitOptions", "string[]; System.StringSplitOptions", "string[]; int; System.StringSplitOptions"],
+   "StartsWith": ["bool", "char", "string", "string; System.StringComparison", "string; bool; System.Globalization.CultureInfo"],
+   "Substring": ["string", "int", "int; int"],
+   "ToCharArray": ["char[]", "", "int; int"],
+   "ToLower": ["string", "", "System.Globalization.CultureInfo"],
+   "ToLowerInvariant": ["string", ""],
+   "ToString": ["string", "", "System.IFormatProvider"],
+   "ToUpper": ["string", "", "System.Globalization.CultureInfo"],
+   "ToUpperInvariant": ["string", ""],
+   "Trim": ["string", "", "char", "params char[]"],
+   "TrimEnd": ["string", "", "char", "params char[]"],
+   "TrimStart": ["string", "", "char", "params char[]"],
+   "TryCopyTo": ["bool", "System.Span`1[char]"]
+  }
+ },
+ "System.Int32": {
+  "static": {
+   "MaxValue": "int",
+   "MinValue": "int"
+  },
+  "static()": {
+   "Abs": "int",
+   "Clamp": "int",
+   "CopySign": "int",
+   "CreateChecked": "int",
+   "CreateSaturating": "int",
+   "CreateTruncating": "int",
+   "IsEvenInteger": "bool",
+   "IsNegative": "bool",
+   "IsOddInteger": "bool",
+   "IsPositive": "bool",
+   "IsPow2": "bool",
+   "LeadingZeroCount": "int",
+   "Log2": "int",
+   "Max": "int",
+   "MaxMagnitude": "int",
+   "Min": "int",
+   "MinMagnitude": "int",
+   "Parse": "int",
+   "PopCount": "int",
+   "RotateLeft": "int",
+   "RotateRight": "int",
+   "Sign": "int",
+   "TrailingZeroCount": "int",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "int", "object"],
+   "Equals": ["bool", "int", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Int64": {
+  "static": {
+   "MaxValue": "long",
+   "MinValue": "long"
+  },
+  "static()": {
+   "Abs": "long",
+   "Clamp": "long",
+   "CopySign": "long",
+   "CreateChecked": "long",
+   "CreateSaturating": "long",
+   "CreateTruncating": "long",
+   "IsEvenInteger": "bool",
+   "IsNegative": "bool",
+   "IsOddInteger": "bool",
+   "IsPositive": "bool",
+   "IsPow2": "bool",
+   "LeadingZeroCount": "long",
+   "Log2": "long",
+   "Max": "long",
+   "MaxMagnitude": "long",
+   "Min": "long",
+   "MinMagnitude": "long",
+   "Parse": "long",
+   "PopCount": "long",
+   "RotateLeft": "long",
+   "RotateRight": "long",
+   "Sign": "int",
+   "TrailingZeroCount": "long",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "long", "object"],
+   "Equals": ["bool", "long", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Int16": {
+  "static": {
+   "MaxValue": "short",
+   "MinValue": "short"
+  },
+  "static()": {
+   "Abs": "short",
+   "Clamp": "short",
+   "CopySign": "short",
+   "CreateChecked": "short",
+   "CreateSaturating": "short",
+   "CreateTruncating": "short",
+   "IsEvenInteger": "bool",
+   "IsNegative": "bool",
+   "IsOddInteger": "bool",
+   "IsPositive": "bool",
+   "IsPow2": "bool",
+   "LeadingZeroCount": "short",
+   "Log2": "short",
+   "Max": "short",
+   "MaxMagnitude": "short",
+   "Min": "short",
+   "MinMagnitude": "short",
+   "Parse": "short",
+   "PopCount": "short",
+   "RotateLeft": "short",
+   "RotateRight": "short",
+   "Sign": "int",
+   "TrailingZeroCount": "short",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "object", "short"],
+   "Equals": ["bool", "object", "short"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Byte": {
+  "static": {
+   "MaxValue": "byte",
+   "MinValue": "byte"
+  },
+  "static()": {
+   "Clamp": "byte",
+   "CreateChecked": "byte",
+   "CreateSaturating": "byte",
+   "CreateTruncating": "byte",
+   "IsEvenInteger": "bool",
+   "IsOddInteger": "bool",
+   "IsPow2": "bool",
+   "LeadingZeroCount": "byte",
+   "Log2": "byte",
+   "Max": "byte",
+   "Min": "byte",
+   "Parse": "byte",
+   "PopCount": "byte",
+   "RotateLeft": "byte",
+   "RotateRight": "byte",
+   "Sign": "int",
+   "TrailingZeroCount": "byte",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "byte", "object"],
+   "Equals": ["bool", "byte", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Decimal": {
+  "static": {
+   "MaxValue": "decimal",
+   "MinValue": "decimal",
+   "MinusOne": "decimal",
+   "One": "decimal",
+   "Zero": "decimal"
+  },
+  "static()": {
+   "Abs": "decimal",
+   "Add": "decimal",
+   "Ceiling": "decimal",
+   "Clamp": "decimal",
+   "Compare": "int",
+   "CopySign": "decimal",
+   "CreateChecked": "decimal",
+   "CreateSaturating": "decimal",
+   "CreateTruncating": "decimal",
+   "Divide": "decimal",
+   "Equals": "bool",
+   "Floor": "decimal",
+   "FromOACurrency": "decimal",
+   "IsCanonical": "bool",
+   "IsEvenInteger": "bool",
+   "IsInteger": "bool",
+   "IsNegative": "bool",
+   "IsOddInteger": "bool",
+   "IsPositive": "bool",
+   "Max": "decimal",
+   "MaxMagnitude": "decimal",
+   "Min": "decimal",
+   "MinMagnitude": "decimal",
+   "Multiply": "decimal",
+   "Negate": "decimal",
+   "Parse": "decimal",
+   "Remainder": "decimal",
+   "Round": "decimal",
+   "Sign": "int",
+   "Subtract": "decimal",
+   "ToByte": "byte",
+   "ToDouble": "double",
+   "ToInt16": "short",
+   "ToInt32": "int",
+   "ToInt64": "long",
+   "ToOACurrency": "long",
+   "ToSByte": "sbyte",
+   "ToSingle": "float",
+   "ToUInt16": "ushort",
+   "ToUInt32": "uint",
+   "ToUInt64": "ulong",
+   "Truncate": "decimal",
+   "TryGetBits": "bool",
+   "TryParse": "bool"
+  },
+  "instance": {
+   "Scale": "byte"
+  },
+  "instance()": {
+   "CompareTo": ["int", "decimal", "object"],
+   "Equals": ["bool", "decimal", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Double": {
+  "static": {
+   "E": "double",
+   "Epsilon": "double",
+   "MaxValue": "double",
+   "MinValue": "double",
+   "NaN": "double",
+   "NegativeInfinity": "double",
+   "NegativeZero": "double",
+   "Pi": "double",
+   "PositiveInfinity": "double",
+   "Tau": "double"
+  },
+  "static()": {
+   "Abs": "double",
+   "Acos": "double",
+   "AcosPi": "double",
+   "Acosh": "double",
+   "Asin": "double",
+   "AsinPi": "double",
+   "Asinh": "double",
+   "Atan": "double",
+   "Atan2": "double",
+   "Atan2Pi": "double",
+   "AtanPi": "double",
+   "Atanh": "double",
+   "BitDecrement": "double",
+   "BitIncrement": "double",
+   "Cbrt": "double",
+   "Ceiling": "double",
+   "Clamp": "double",
+   "CopySign": "double",
+   "Cos": "double",
+   "CosPi": "double",
+   "Cosh": "double",
+   "CreateChecked": "double",
+   "CreateSaturating": "double",
+   "CreateTruncating": "double",
+   "DegreesToRadians": "double",
+   "Exp": "double",
+   "Exp10": "double",
+   "Exp10M1": "double",
+   "Exp2": "double",
+   "Exp2M1": "double",
+   "ExpM1": "double",
+   "Floor": "double",
+   "FusedMultiplyAdd": "double",
+   "Hypot": "double",
+   "ILogB": "int",
+   "Ieee754Remainder": "double",
+   "IsEvenInteger": "bool",
+   "IsFinite": "bool",
+   "IsInfinity": "bool",
+   "IsInteger": "bool",
+   "IsNaN": "bool",
+   "IsNegative": "bool",
+   "IsNegativeInfinity": "bool",
+   "IsNormal": "bool",
+   "IsOddInteger": "bool",
+   "IsPositive": "bool",
+   "IsPositiveInfinity": "bool",
+   "IsPow2": "bool",
+   "IsRealNumber": "bool",
+   "IsSubnormal": "bool",
+   "Lerp": "double",
+   "Log": "double",
+   "Log10": "double",
+   "Log10P1": "double",
+   "Log2": "double",
+   "Log2P1": "double",
+   "LogP1": "double",
+   "Max": "double",
+   "MaxMagnitude": "double",
+   "MaxMagnitudeNumber": "double",
+   "MaxNumber": "double",
+   "Min": "double",
+   "MinMagnitude": "double",
+   "MinMagnitudeNumber": "double",
+   "MinNumber": "double",
+   "Parse": "double",
+   "Pow": "double",
+   "RadiansToDegrees": "double",
+   "ReciprocalEstimate": "double",
+   "ReciprocalSqrtEstimate": "double",
+   "RootN": "double",
+   "Round": "double",
+   "ScaleB": "double",
+   "Sign": "int",
+   "Sin": "double",
+   "SinPi": "double",
+   "Sinh": "double",
+   "Sqrt": "double",
+   "Tan": "double",
+   "TanPi": "double",
+   "Tanh": "double",
+   "Truncate": "double",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "double", "object"],
+   "Equals": ["bool", "double", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider", "string", "string; System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[byte]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider", "System.Span`1[char]; int&; = System.ReadOnlySpan`1[char]; = System.IFormatProvider"]
+  }
+ },
+ "System.Boolean": {
+  "static": {
+   "FalseString": "string",
+   "TrueString": "string"
+  },
+  "static()": {
+   "Parse": "bool",
+   "TryParse": "bool"
+  },
+  "instance()": {
+   "CompareTo": ["int", "bool", "object"],
+   "Equals": ["bool", "bool", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string", "", "System.IFormatProvider"],
+   "TryFormat": ["bool", "System.Span`1[char]; int&"]
+  }
+ },
+ "System.IO.Path": {
+  "static": {
+   "AltDirectorySeparatorChar": "char",
+   "DirectorySeparatorChar": "char",
+   "InvalidPathChars": "char[]",
+   "PathSeparator": "char",
+   "VolumeSeparatorChar": "char"
+  },
+  "static()": {
+   "ChangeExtension": "string?",
+   "Combine": "string",
+   "EndsInDirectorySeparator": "bool",
+   "Exists": "bool",
+   "GetFullPath": "string",
+   "GetInvalidFileNameChars": "char[]",
+   "GetInvalidPathChars": "char[]",
+   "GetRandomFileName": "string",
+   "GetRelativePath": "string",
+   "GetTempFileName": "string",
+   "GetTempPath": "string",
+   "HasExtension": "bool",
+   "IsPathFullyQualified": "bool",
+   "IsPathRooted": "bool",
+   "Join": "string",
+   "TryJoin": "bool"
+  },
+  "instance()": {
+   "Equals": ["bool", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string?", ""]
+  }
+ },
+ "System.Threading.Tasks.Task": {
+  "static": {
+   "CompletedTask": "System.Threading.Tasks.Task"
+  },
+  "static()": {
+   "Delay": "System.Threading.Tasks.Task",
+   "WaitAny": "int"
+  },
+  "instance": {
+   "AsyncState": "object?",
+   "Id": "int",
+   "IsCanceled": "bool",
+   "IsCompleted": "bool",
+   "IsCompletedSuccessfully": "bool",
+   "IsFaulted": "bool"
+  },
+  "instance()": {
+   "Equals": ["bool", "object"],
+   "GetHashCode": ["int", ""],
+   "ToString": ["string?", ""],
+   "WaitAsync": ["System.Threading.Tasks.Task", "System.Threading.CancellationToken", "System.TimeSpan", "System.TimeSpan; System.Threading.CancellationToken", "System.TimeSpan; System.TimeProvider", "System.TimeSpan; System.TimeProvider; System.Threading.CancellationToken"]
+  }
+ }
+}

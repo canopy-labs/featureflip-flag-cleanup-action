@@ -529,6 +529,8 @@ def _argument_text(value: Node) -> str | None:
     if value.type == "identifier":
         text = value.text.decode("utf-8", "replace")
         return text[1:-1] if len(text) > 2 and text[0] == text[-1] == "`" else text
+    if value.type == "this_expression" and value.text == b"this":
+        return "this"  # `this.NAME` in the object declaring it
     if value.type != "navigation_expression":
         return None
     named = [c for c in value.named_children if c.type not in ("line_comment", "block_comment")]

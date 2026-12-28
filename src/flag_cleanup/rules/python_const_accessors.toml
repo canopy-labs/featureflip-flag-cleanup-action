@@ -80,8 +80,11 @@ enclosing_node = """(
     (expression_statement
       (assignment
         left: (identifier) @decl_name
-        right: (string (string_start) . (string_content) @flag_name . (string_end))))) @scope
+        right: [
+          (string (string_start) @key_prefix . (string_content) @flag_name . (string_end))
+          (parenthesized_expression (string (string_start) @key_prefix . (string_content) @flag_name . (string_end)))]))) @scope
   (#eq? @flag_name "@stale_flag_name")
+  (#not-match? @key_prefix "[bBtT]")
   (#eq? @decl_name "@key_const")
 )"""
 

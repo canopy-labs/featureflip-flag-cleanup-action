@@ -33,7 +33,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 enclosing_node = """(
@@ -163,7 +163,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((spread_element) @spread)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 not_contains = ["""((computed_property_name) @computed)"""]
@@ -282,7 +282,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 enclosing_node = """(
@@ -393,7 +393,7 @@ not_contains = ["""((call_expression "?." arguments: (arguments)) @optional_call
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 enclosing_node = """(
@@ -505,7 +505,7 @@ not_contains = ["""((call_expression) @call)"""]
 not_contains = ["""((optional_chain) @optional)"""]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 [[rules.filters]]
 enclosing_node = '''(
@@ -609,7 +609,7 @@ groups = ["replace_expression_with_boolean_literal"]
 holes = ["treated", "stale_flag_name"]
 
 [[rules.filters]]
-not_contains = ["""((comment) @comment)"""]
+not_contains = ["""((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \\t\\r\\n]*[*]/$"))"""]
 
 # `yield* call(...)` delegates to the effect object rather than running it.
 [[rules.filters]]

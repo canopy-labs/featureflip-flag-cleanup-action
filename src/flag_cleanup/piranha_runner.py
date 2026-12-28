@@ -153,6 +153,7 @@ from flag_cleanup import (
     forwarder_csharp,
     method_param_csharp,
     mock_stubs,
+    own_file_keys,
     private_constant_params,
     python_accessor_patches,
     python_overrides,
@@ -161,6 +162,7 @@ from flag_cleanup import (
     residue,
     ruby_guard_methods,
     python_attribute_fold,
+    ruby_held_locals,
     ruby_ivar_fold,
     ruby_owner_reach,
     source_index,
@@ -235,7 +237,7 @@ from flag_cleanup.ts_unread_members import (
     unread_factory_parameters,
     unread_members,
 )
-from flag_cleanup import ts_syntax
+from flag_cleanup import ts_new, ts_syntax
 from flag_cleanup.ts_syntax import count_syntax_errors, strip_dangling_type_separators
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.unused import MODULE_MARKER, go_import_facts, remove_stranded_bindings, unread_locals
@@ -2403,7 +2405,7 @@ def transform_flag(
         flag_maps if language in _FLAG_MAP_LANGUAGES else ()
     ), ts_member_reads.declaring(
         member_accessors if language in ("ts", "tsx", "js") else (), ready_members
-    ), _running_languages(languages):
+    ), _running_languages(languages), ts_new.joining(repo_dir, language, paths):
         try:
             try:
                 return _transform_flag(
@@ -2798,17 +2800,62 @@ class _PinKeptStubs(Exception):
         self.survivor = survivor
 
 
-def _transform_flag(repo_dir: str, *args, **kwargs) -> TransformOutcome:
+class _KeepKeyConstants(Exception):
+    """The run was undone because a Swift key constant it deleted is still
+    named somewhere: it runs again keeping those files' declarations."""
+
+    def __init__(self, paths: frozenset[str]) -> None:
+        super().__init__(", ".join(sorted(paths)))
+        self.paths = paths
+
+
+class _HoldMoot(Exception):
+    """The fold left these files no reader for what was held in them."""
+
+    def __init__(self, paths: frozenset[str]) -> None:
+        super().__init__(sorted(paths))
+        self.paths = paths
+
+
+def _transform_flag(
+    repo_dir: str,
+    language: str,
+    flag_key: str,
+    treatment: bool,
+    paths: list[str] | None,
+    accessors: tuple[str, ...],
+    known_flag_keys: frozenset[str],
+    doubles: list[mock_stubs.Prepass] | None,
+    *args,
+    **kwargs,
+) -> TransformOutcome:
     """One attempt at a flag: :func:`_transform_flag_attempt`, with Gate 1's
     record of engine runs (`syntax.start_engine_views`) started for it and
     cleared after it, so no later reader sees a finished run's views. The C#
     marks (:mod:`flag_cleanup.cs_typeless_arms`) last as long."""
-    syntax.start_engine_views()
-    try:
-        with cs_typeless_arms.scope(repo_dir):
-            return _transform_flag_attempt(repo_dir, *args, **kwargs)
-    finally:
-        syntax.stop_engine_views()
+    keep_constants: frozenset[str] = frozenset()
+    unheld: frozenset[str] = frozenset()
+    while True:
+        passes = len(doubles) if doubles is not None else 0
+        syntax.start_engine_views()
+        try:
+            with cs_typeless_arms.scope(repo_dir):
+                return ts_new.unmarked(_transform_flag_attempt(
+                    repo_dir, language, flag_key, treatment, paths, accessors, known_flag_keys, doubles, *args,
+                    keep_constants=keep_constants, unheld=unheld, **kwargs,
+                ))
+        except (_KeepKeyConstants, _HoldMoot) as again:
+            # The attempt put its own files back; so do its earlier passes.
+            if doubles is not None:
+                for prepass in reversed(doubles[passes:]):
+                    prepass.restore_all()
+                del doubles[passes:]
+            if isinstance(again, _HoldMoot):
+                unheld |= again.paths
+            else:
+                keep_constants |= again.paths
+        finally:
+            syntax.stop_engine_views()
 
 
 def _transform_flag_attempt(
@@ -2830,6 +2877,8 @@ def _transform_flag_attempt(
     code_keys: frozenset[str] = frozenset(),
     negated_accessors: tuple[str, ...] = (),
     pin_kept: str = "",
+    keep_constants: frozenset[str] = frozenset(),
+    unheld: frozenset[str] = frozenset(),
 ) -> TransformOutcome:
     """Remove ``flag_key`` from the code under ``repo_dir`` and return a diff.
 
@@ -3398,11 +3447,16 @@ def _transform_flag_attempt(
     elif kept_declarations and language != "go" and _rewrites_constants(repo_dir, language):
         # A Go constant cannot be assigned: `go build` rejects it.
         kept_declarations = []
+    with rule_synthesis.negating(xconst_negated):
+        with_const, kept_declarations, reader_const = own_file_keys.placed(
+            with_const, kept_declarations, reader_const, language, flag_key,
+            (*accessors, *xconst_negated), keep_constants,
+        )
     without_const = [p for p in without_const if p not in kept_declarations]
     # Said once the rewrite stands: what folded, and what a later pass removed.
     kept_before = (
         {p: Path(p).read_text(encoding="utf-8") for p in kept_declarations}
-        if language in _FOLDS_ANY_KEPT_CONSTANT
+        if language in _FOLDS_ANY_KEPT_CONSTANT or language in ("swift", "php")
         else {}
     )
     # Withheld whole with a flag read left in it: said by name, and a run that
@@ -3734,7 +3788,9 @@ def _transform_flag_attempt(
         flag_key,
         accessors,
         const_key_paths=frozenset(with_const),
-        external_keys=_external_keys(language, resolution, proven),
+        external_keys=own_file_keys.marked_texts(
+            with_const, language, flag_key, accessors, _external_keys(language, resolution, proven)
+        ),
         wrapper_spans={
             p: (*wrappers.spans.get(p, ()), *read_marks.get(p, ()))
             for p in dict.fromkeys([*wrappers.spans, *read_marks])
@@ -3796,8 +3852,20 @@ def _transform_flag_attempt(
             reader_entries=forced_entries if entries_rules_file is not None and proven_defaults else [],
         )
 
+    # `Owner.NAME` read in the file that declares NAME (:mod:`own_file_keys`).
+    if language == "python":
+        own_file_keys.warn_python_attributes(
+            [*with_const, *without_const, *kept_declarations], flag_key, accessors
+        )
+    with rule_synthesis.negating(xconst_negated):
+        own_rules = own_file_keys.rules_by_path(
+            [*with_const, *kept_declarations, *reader_const], language, flag_key,
+            (*accessors, *xconst_negated), RULES_DIR,
+        )
+
     run_groups = partial(
         _execute_groups,
+        own_rules=own_rules,
         kept_declarations=kept_declarations,
         reader_rules=reader_rules,
         language=language,
@@ -3828,8 +3896,21 @@ def _transform_flag_attempt(
     # (its only `yield`, a `global`) is marked while the engine runs, so what is
     # left of it can be told from every other. See :mod:`flag_cleanup.scope_kinds`.
     scoped = _mark_scopes(engine_paths, language)
+    # Ruby: a local of the flag that a method hands out by name (`binding`,
+    # `eval`) is one the engine must not delete. See
+    # :mod:`flag_cleanup.ruby_held_locals`.
+    held_locals: dict[str, tuple[str, ruby_held_locals.Held]] = {}
+    held_reasons: dict[str, str] = {}
     folded = False
     try:
+        if language == "ruby":
+            _hold_ruby_locals(
+                [path for path in engine_paths if path not in unheld],
+                resolution,
+                (flag_key, *sorted(code_keys)),
+                substitutions["sentinel"],
+                held_locals,
+            )
         try:
             run_groups(
                 with_const=with_const,
@@ -3990,11 +4071,19 @@ def _transform_flag_attempt(
                 repo_dir=repo_dir,
                 assertions=engine_assertions,
             )
+        # Inside this statement: whatever goes wrong, the calls leave the disk.
+        summaries, held_reasons = _release_ruby_locals(summaries, held_locals)
         folded = True
     finally:
         if not folded:
+            # Newest first: each pass read its file as the one before left it.
+            _restore(summaries)
+            for path, (source, _held) in held_locals.items():
+                Path(path).write_text(source, encoding="utf-8", newline="")
             for path, (source, _marked) in scoped.items():
                 Path(path).write_text(source, encoding="utf-8", newline="")
+            if prepass is not None:
+                prepass.restore_all()
         # Every engine invocation — the first pass, the quarantine retry, and
         # each round of the Python marker pass — happens inside this
         # statement, and nothing after it reads a rule file. `raise abort`
@@ -4883,7 +4972,10 @@ def _transform_flag_attempt(
     # Last of all, off the bytes that stay on disk: every pass above has run, so a
     # local one of them removed is not named.
     bindings = bindings + _unread_locals(summaries, language, repo_dir)
-    reasons: dict[str, str] = {**withheld_views, **barrel_reasons, **branch_test_reasons, **scope_reasons, **yield_reasons}
+    reasons: dict[str, str] = {
+        **withheld_views, **barrel_reasons, **branch_test_reasons, **scope_reasons, **yield_reasons,
+        **held_reasons,
+    }
     run_tokens = _RunTokens(summaries, language)
     # What a read of the flag spells: its key, as the code spells it and as
     # each alias does, the key constants that hold it, its keyless wrappers,
@@ -4910,6 +5002,7 @@ def _transform_flag_attempt(
             read_markers=read_markers,
             blade_directives=blade_registrations,
             engine_views=syntax.engine_views_for(s.path),
+            served=treatment,
         )
         # A surviving sentinel means the engine did not consume a read the
         # pre-pass marked. It parses, so Gate 1's checks are blind to it, and
@@ -5066,9 +5159,14 @@ def _transform_flag_attempt(
     for path, reason in load_doubts.items():
         reasons.setdefault(path, reason)
     if language == "swift" and changed:
-        for path, reason in swift_removed_members.refusals(
-            changed, repo_dir, file_deletion.deleted
-        ).items():
+        named_still = swift_removed_members.refusals(changed, repo_dir, file_deletion.deleted)
+        # A key constant read through its owner in its own file: folding those
+        # reads never costs the flag, so its declaration stays instead.
+        own_kept = frozenset(p for p in own_rules if p in named_still and p not in keep_constants)
+        if own_kept:
+            _restore(changed)
+            raise _KeepKeyConstants(own_kept)
+        for path, reason in named_still.items():
             reasons.setdefault(path, reason)
     # A Swift ternary on the flag folded to an arm whose type came from the
     # other arm (`<read> ? 1 : 2.5` became the Int `1`, `(<read> ? nil : s)?.x`
@@ -5244,6 +5342,8 @@ def _transform_flag_attempt(
                 "does not rewrite and the compiler may still build: remove that read (or the "
                 "generator writing it) by hand, then run again",
             )
+    # Everything above read each `new` that ends a line as one expression.
+    reasons = ts_new.unmarked({**reasons, **ts_new.refusals(changed)})
     refused = sorted(reasons)
     if refused:
         _restore(changed)
@@ -5269,6 +5369,7 @@ def _transform_flag_attempt(
             reasons=reasons,
         )
 
+    summaries = ts_new.settle(summaries, Rewrite)
     diff = _summaries_to_diff(summaries, repo_dir)
     if not diff and language in _REFUSES_HELD_READS:
         standing = _standing_key_reads(repo_dir, flag_key, (*gate_accessors, *configured_accessors))
@@ -9055,6 +9156,7 @@ def _execute_groups(
     reader_paths: Iterable[str] = (),
     reader_rules: _ReaderRules | None = None,
     kept_declarations: Iterable[str] = (),
+    own_rules: Mapping[str, str] | None = None,
     **kwargs,
 ) -> list:
     """Run the engine over both Gate 2 groups, collecting every summary.
@@ -9068,16 +9170,17 @@ def _execute_groups(
     Returning them instead loses them on exactly the path that needs them —
     which is the regression `test_an_engine_panic_in_the_second_group_rolls_back
     _the_first` exists to catch, and did.
+
+    ``own_rules`` holds, per file, the clones for the reads it makes of its own
+    key constant through the owner: put in front of that file's const rules,
+    in an invocation of its own. Every other file runs as it did.
     """
     for group, use_const_rules in ((with_const, True), (without_const, False)):
         if not group:
             continue
-        _execute_each_grammar(
-            collected,
-            paths=group,
-            const_rules_file=const_rules_file if use_const_rules else None,
-            **kwargs,
-        )
+        for own, members in own_file_keys.grouped(group, own_rules or {}):
+            with _in_front(own, const_rules_file if use_const_rules else None) as const_file:
+                _execute_each_grammar(collected, paths=members, const_rules_file=const_file, **kwargs)
     kept_declarations = list(kept_declarations)
     if kept_declarations:
         with tempfile.TemporaryDirectory(prefix="ff-const-reads-") as scratch:
@@ -9088,11 +9191,28 @@ def _execute_groups(
                 ),
                 encoding="utf-8",
             )
-            _execute_each_grammar(collected, paths=kept_declarations, const_rules_file=reads_only, **kwargs)
+            for own, members in own_file_keys.grouped(kept_declarations, own_rules or {}):
+                with _in_front(own, reads_only) as const_file:
+                    _execute_each_grammar(collected, paths=members, const_rules_file=const_file, **kwargs)
     reader_paths = list(reader_paths)
     if reader_paths and reader_rules is not None:
-        _execute_readers(reader_paths, reader_rules, const_rules_file, collected, kwargs)
+        _execute_readers(reader_paths, reader_rules, const_rules_file, collected, kwargs, own_rules or {})
     return collected
+
+
+@contextlib.contextmanager
+def _in_front(own: str, const_rules_file: Path | None) -> Iterator[Path | None]:
+    """``const_rules_file`` itself when ``own`` is empty, or a copy with the
+    ``own`` rules first (seeds fire in declaration order). For a file that runs
+    without const rules (None), ``own`` alone."""
+    if not own:
+        yield const_rules_file
+        return
+    with tempfile.TemporaryDirectory(prefix="ff-own-const-") as scratch:
+        joined = Path(scratch) / "own_const.toml"
+        rest = "" if const_rules_file is None else const_rules_file.read_text(encoding="utf-8")
+        joined.write_text(f"{own}\n{rest}", encoding="utf-8")
+        yield joined
 
 
 def _execute_each_grammar(
@@ -9122,6 +9242,7 @@ def _execute_readers(
     const_rules_file: Path,
     collected: list,
     kwargs: dict,
+    own_rules: Mapping[str, str],
 ) -> None:
     """The third invocation: proven cross-file readers, under the reader rules.
 
@@ -9156,12 +9277,14 @@ def _execute_readers(
             for paths, rules_file, const_file, group_kwargs in invocations:
                 if not paths:
                     continue
-                _execute_each_grammar(
-                    collected,
-                    paths=paths,
-                    const_rules_file=const_file,
-                    **{**group_kwargs, "rules_file": rules_file},
-                )
+                for own, own_paths in own_file_keys.grouped(paths, own_rules):
+                    with _in_front(own, const_file) as fronted:
+                        _execute_each_grammar(
+                            collected,
+                            paths=own_paths,
+                            const_rules_file=fronted,
+                            **{**group_kwargs, "rules_file": rules_file},
+                        )
 
 
 def _execute_ctor_param_rules(
@@ -10178,6 +10301,64 @@ def _inline_constant_members(
     return list(current.values())
 
 
+def _hold_ruby_locals(
+    paths: Iterable[str],
+    resolution: cross_file_keys.Resolution,
+    keys: tuple[str, ...],
+    sentinel: str,
+    held: dict[str, tuple[str, ruby_held_locals.Held]],
+) -> None:
+    """Write :func:`ruby_held_locals.hold` of each file, recording in ``held``
+    each one it changed, as it was, before it is written."""
+    for path in dict.fromkeys(paths):
+        try:
+            source = Path(path).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        constants = _key_constant_names(resolution, [Rewrite(path, source, source)], keys)
+        found = ruby_held_locals.hold(source, (*keys, sentinel, *sorted(constants)))
+        if found is not None:
+            held[path] = (source, found)
+            Path(path).write_text(found.text, encoding="utf-8", newline="")
+
+
+def _release_ruby_locals(summaries, held: dict[str, tuple[str, ruby_held_locals.Held]]) -> tuple[list, dict[str, str]]:
+    """Undo :func:`_hold_ruby_locals`. A file whose local is gone for all that
+    is put back, with the reason."""
+    released = []
+    reasons: dict[str, str] = {}
+    untouched = dict(held)
+    moot = frozenset(
+        summary.path
+        for summary in summaries
+        if summary.path in held
+        and summary.content != summary.original_content
+        and ruby_held_locals.moot(summary.content, held[summary.path][1])
+    )
+    if moot:
+        raise _HoldMoot(moot)
+    for summary in summaries:
+        untouched.pop(summary.path, None)
+        if summary.path not in held:
+            released.append(summary)
+            continue
+        source, found = held[summary.path]
+        result = source
+        if summary.content != summary.original_content:
+            result = None if found.blocked else ruby_held_locals.release(summary.content, source, found)
+        if result is None:
+            result = source
+            reasons[summary.path] = (
+                "a method here reads its locals by name (`binding`, `eval`), and the local holding the "
+                "flag could not be kept for it. Write the read where the local is used, then run again"
+            )
+        Path(summary.path).write_text(result, encoding="utf-8", newline="")
+        released.append(Rewrite(summary.path, source, result))
+    for path, (source, _found) in untouched.items():
+        Path(path).write_text(source, encoding="utf-8", newline="")
+    return released, reasons
+
+
 def _collapse_python_constant_functions(summaries, repo_dir: str) -> tuple[list, tuple]:
     """Reduce each function the fold made constant to its ``return``, and write it back.
 
@@ -10507,6 +10688,7 @@ def _remove_stranded_bindings(
 
 
 def _clip(text: str, limit: int = 200) -> str:
+    text = ts_new.plain(text)
     return text if len(text) <= limit else text[:limit].rstrip() + "..."
 
 

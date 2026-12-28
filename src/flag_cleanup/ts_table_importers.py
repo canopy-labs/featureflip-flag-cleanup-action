@@ -47,7 +47,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_ts, source_bytes, source_index, ts_flag_maps, ts_syntax, ts_table_reads
+from flag_cleanup import cross_file_ts, source_bytes, source_index, ts_flag_maps, ts_new, ts_syntax, ts_table_reads
 
 _TRANSPARENT = frozenset(
     {"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression", "type_assertion"}
@@ -2124,14 +2124,14 @@ def _load_result(
             # A promise of a module, or the module itself awaited
             # (`await require(x)`), calls a `then` it has with the module as
             # `this`, awaited or not.
-            return f"the module loaded by `{_text(node)[:40]}` in {unit.path} may be a thenable: resolving the load calls its `then` with the module"
+            return f"the module loaded by `{ts_new.plain(_text(node))[:40]}` in {unit.path} may be a thenable: resolving the load calls its `then` with the module"
     if holder is not None and holder.type == "expression_statement":
         return None  # loaded for its effects: nothing reads the result
     if holder is not None and holder.type == "unary_expression" and _text(holder).startswith("void"):
         return None
     if module is not None and holder is not None and holder.type == "spread_element" and holder.parent is not None and returns.get(holder.parent.id) == module:
         return None  # `{ ...(await importOriginal()) }`: the replacement hands the real module on whole
-    unbound = f"the module is loaded by `{_text(node)[:40]}` in {unit.path}, whose result is not bound to a name"
+    unbound = f"the module is loaded by `{ts_new.plain(_text(node))[:40]}` in {unit.path}, whose result is not bound to a name"
     whole = _namespace_names(wanted, module)
     if not awaited and not _synchronous(node, _require_makers(_root_of(node))):
         param = _then_parameter(holder, top)
@@ -2159,7 +2159,7 @@ def _load_result(
             and _text(prop) not in wanted and _text(prop) not in _OBJECT_MEMBERS and _text(prop) != "default"
         ) or (prop is not None and _text(prop) == "default" and _DEFAULT_IS_MODULE not in whole and "default" not in wanted):
             if _called(holder) and not _foreign(prop):
-                return f"a member of the module loaded by `{_text(node)[:40]}` in {unit.path} is called on it: the call hands it the module as `this`"
+                return f"a member of the module loaded by `{ts_new.plain(_text(node))[:40]}` in {unit.path} is called on it: the call hands it the module as `this`"
             return None  # another export of whatever it loads
         return unbound
     target = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
@@ -2169,7 +2169,7 @@ def _load_result(
     if declaration is not None and declaration.parent is not None and declaration.parent.type == "export_statement":
         # `export const r = require(…)`: another module reads the result by a
         # name this does not follow.
-        return f"the module is loaded by `{_text(node)[:40]}` in {unit.path} and its result exported"
+        return f"the module is loaded by `{ts_new.plain(_text(node))[:40]}` in {unit.path} and its result exported"
     if target.type == "identifier":
         if _escaped(target):
             return f"a name spelled with an escape in {unit.path}"

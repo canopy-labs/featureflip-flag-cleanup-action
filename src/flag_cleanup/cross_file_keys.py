@@ -50,6 +50,10 @@ REBOUND = "rebound"
 #: gitignored and absent from the checkout: a generated barrel that has not been
 #: generated. Nothing can be proven through it until it exists.
 GENERATED_BARREL = "generated-barrel"
+#: A script takes the whole of a module the run cannot place (an alias no
+#: config of the checkout spells, a name built at run time), which may be the
+#: file declaring the key.
+UNKNOWN_MODULE = "unknown-module"
 OTHER_LANGUAGE = "other-language"
 UNSUPPORTED_FORM = "unsupported-form"
 #: A proven reader left unfolded because a declaration it reads is kept by
@@ -195,7 +199,9 @@ class Refusal:
     #: enumeration, a spread into a new object, ``typeof``): it names the use
     #: and voids nothing. Every other escape of a mutable owner may rewrite
     #: the entry, and voids its reads (:attr:`KeyDeclaration.mutable_owner`).
-    #: Likewise a Dart doc comment linking to an enum entry, which stays.
+    #: Likewise a Dart doc comment linking to an enum entry, which stays, and
+    #: a constant's module in a package that may be published, which keeps the
+    #: declaration and changes nothing the checkout reads.
     harmless: bool = field(default=False, compare=False)
     #: C#: the key's text, when the mention is the key of a call DESCRIBED to a
     #: mock (``Setup(x => x.IsEnabled(Keys.X))``), an expression tree no reader
@@ -1339,13 +1345,18 @@ def _resolve(
                 kept_whole.add(holder)
                 if escape not in refusals:
                     refusals.append(escape)
+    # Kept for importers outside the checkout alone: no reason to void a read.
+    published: set[str] = set()
     if (constants or defaults_of) and profile.module_escapes is not None:
         # A refusal a reader already gave on the same line is this escape.
         refused_at = {(r.path, r.line) for r in refusals if not r.entry}
         for path in sorted({d.path for d in constants} | {d.path for d in defaults_of if d in live}):
             for escape in profile.module_escapes(path, repo_dir):
-                blocked.add(path)
-                kept_whole.add(path)
+                if escape.harmless:
+                    published.add(path)
+                else:
+                    blocked.add(path)
+                    kept_whole.add(path)
                 if (escape.path, escape.line) not in refused_at:
                     refused_at.add((escape.path, escape.line))
                     refusals.append(escape)
@@ -1496,6 +1507,7 @@ def _resolve(
             readers, refusals, {d.path for d in holders}, holders, lambda path: sources.get(path)
         )
         blocked |= voided_by
+    blocked |= published
     setter_blocked: set[str] = set()
     for path in kept_setters:
         setter_blocked |= spelled_in(sources.get(path) or "", path)

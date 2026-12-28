@@ -1306,17 +1306,11 @@ def module_escapes(repo_dir: str, wrapper: wi.Wrapper) -> list[tuple[str, int, s
     return handed_on(repo_dir, wrapper.path)
 
 
-def handed_on(
-    repo_dir: str, module_path: str, named: bool = False, holders: bool = False
-) -> list[tuple[str, int, str]]:
-    """``(path, line, text)`` of each use that hands the module at
-    ``module_path`` on as an object (:func:`cross_file_ts.module_escapes`),
-    which can then reach any of its exports by a name computed at run time.
-
-    A barrel's ``export * from`` the module is followed rather than refused:
-    the barrel joins the modules judged, so a namespace of it handed on
-    escapes in turn. A file that cannot be read escapes at its first line.
-    ``holders``: see :func:`cross_file_ts.module_escapes`."""
+def _barrel_walk(
+    repo_dir: str, module_path: str, named: bool
+) -> tuple[set[str], dict[str, str | None], dict[str, list[tuple[int, int]]]]:
+    """The module and every barrel that re-exports it (``export * from``), the
+    text of each file that may name one, and where each barrel does."""
     from flag_cleanup import source_index
 
     module = str(Path(module_path).resolve())
@@ -1347,6 +1341,26 @@ def handed_on(
                 followed.setdefault(path, []).extend(spans)
                 found.add(str(Path(path).resolve()))
         frontier = found - modules
+    return modules, texts, followed
+
+
+def barrels_of(repo_dir: str, module_path: str) -> set[str]:
+    """The key constant's module and every barrel that re-exports it."""
+    return _barrel_walk(repo_dir, module_path, True)[0]
+
+
+def handed_on(
+    repo_dir: str, module_path: str, named: bool = False, holders: bool = False
+) -> list[tuple[str, int, str]]:
+    """``(path, line, text)`` of each use that hands the module at
+    ``module_path`` on as an object (:func:`cross_file_ts.module_escapes`),
+    which can then reach any of its exports by a name computed at run time.
+
+    A barrel's ``export * from`` the module is followed rather than refused:
+    the barrel joins the modules judged, so a namespace of it handed on
+    escapes in turn. A file that cannot be read escapes at its first line.
+    ``holders``: see :func:`cross_file_ts.module_escapes`."""
+    modules, texts, followed = _barrel_walk(repo_dir, module_path, named)
     pattern = cross_file_ts.module_pattern(modules, repo_dir)
     escapes: list[tuple[str, int, str]] = []
     for path, text in sorted(texts.items()):

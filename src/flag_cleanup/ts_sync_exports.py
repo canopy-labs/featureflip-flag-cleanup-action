@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from tree_sitter import Node
 
-from flag_cleanup import source_index, ts_scope
+from flag_cleanup import source_index, ts_new, ts_scope
 from flag_cleanup.ts_trusted_reads import (
     _CLASSES, _FUNCTIONS, _bare, _constant, _module_exports, _test_file, _text, _walk, _written,
 )
@@ -113,7 +113,7 @@ class _Follow:
             ):
                 self._once(bound, file)
                 return self._value(holder, file, depth + 1)
-        raise _Doubt(f"`{_text(node)[:60]}` is no function declaration, so it cannot be followed")
+        raise _Doubt(f"`{ts_new.plain(_text(node))[:60]}` is no function declaration, so it cannot be followed")
 
     @staticmethod
     def _once(bound: Node | None, file: ts_scope.File) -> None:
@@ -273,7 +273,7 @@ class _Follow:
             named = next((n for n in _walk(node) if n.type in ("identifier", "type_identifier")), None)
             if named is not None and (node.type == "type_identifier" or _text(node).split() == ["typeof", _text(named)]):
                 return self._declared(_text(named), name, file, depth, node.type == "type_query")
-        raise _Doubt(f"its declared type `{_text(node)[:60]}` cannot be followed")
+        raise _Doubt(f"its declared type `{ts_new.plain(_text(node))[:60]}` cannot be followed")
 
     def _declared(self, spelled: str, name: str, file: ts_scope.File, depth: int, value: bool) -> list[tuple[Node, ts_scope.File]]:
         hits = [i for i in file.imports if i.local == spelled]
@@ -324,7 +324,7 @@ class _Follow:
     def _sync_type(self, node: Node, name: str) -> None:
         rtype, _file = self._result(node, None)
         if not _PLAIN_TYPES.match(_text(rtype)):
-            raise _Doubt(f"the declared type of `{name}` returns `{_text(rtype)[:60]}`, not a plain value")
+            raise _Doubt(f"the declared type of `{name}` returns `{ts_new.plain(_text(rtype))[:60]}`, not a plain value")
 
 
 def _not_promise(node: Node, name: str) -> None:

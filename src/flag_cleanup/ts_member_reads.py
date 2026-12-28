@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, ts_syntax
+from flag_cleanup import mock_stubs, ts_new, ts_syntax
 
 _declared: tuple[tuple[str, str], ...] = ()
 _ready: tuple[tuple[str, str], ...] = ()
@@ -243,7 +243,7 @@ def _line(node: Node) -> int:
 
 
 def _shown(node: Node) -> str:
-    text = " ".join(_text(node).split())
+    text = ts_new.plain(" ".join(_text(node).split()))
     return text if len(text) <= 80 else text[:77] + "..."
 
 

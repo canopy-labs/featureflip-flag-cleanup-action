@@ -173,6 +173,18 @@ not_enclosing_node = """[
   (labeled_statement (expression_statement))
 ] @braceless"""
 
+# The body of an arrow case (`case 1 -> read;`) parses as such a statement too, and the
+# case needs a body. Left alone it folds to the literal: right in a switch expression,
+# refused in a switch statement.
+[[rules.filters]]
+not_enclosing_node = """(
+  (switch_rule
+    (expression_statement
+      (method_invocation
+        name: (identifier) @arrow_fn))) @arrow_case
+  (#eq? @arrow_fn "@sdk_fn")
+)"""
+
 [[rules]]
 name = "delete_discarded_boolvariation_interface_const_key_statement"
 query = """(
@@ -219,6 +231,18 @@ not_enclosing_node = """[
   (do_statement body: (expression_statement))
   (labeled_statement (expression_statement))
 ] @braceless"""
+
+# The body of an arrow case (`case 1 -> read;`) parses as such a statement too, and the
+# case needs a body. Left alone it folds to the literal: right in a switch expression,
+# refused in a switch statement.
+[[rules.filters]]
+not_enclosing_node = """(
+  (switch_rule
+    (expression_statement
+      (method_invocation
+        name: (identifier) @arrow_fn))) @arrow_case
+  (#eq? @arrow_fn "@sdk_fn")
+)"""
 
 # --- fold the read: `boolVariation(FLAG_KEY, …)` -> @treated ----------------
 # Declared BEFORE the delete rule. Seed rules fire in declaration order, and the

@@ -46,7 +46,7 @@ from collections.abc import Iterator
 
 from tree_sitter import Node
 
-from flag_cleanup import ctor_param_ts, source_index, ts_scope, ts_unread_members
+from flag_cleanup import ctor_param_ts, source_index, ts_new, ts_scope, ts_unread_members
 from flag_cleanup.ctor_param_model import IDENT, Refusal, Removal, Site
 from flag_cleanup.unused import _parse
 
@@ -264,7 +264,7 @@ def plan(path: str, source: str, label: str, repo_dir: str) -> Removal | Refusal
             return Refusal(label, _REFUSED_MODIFIERS[child.type])
     value = declaration.child_by_field_name("value")
     if value is not None and not _inert(value):
-        return Refusal(label, f"an initializer that may do work ({' '.join(_text(value).split())[:60]})")
+        return Refusal(label, f"an initializer that may do work ({ts_new.plain(' '.join(_text(value).split()))[:60]})")
 
     if _asi_hazard(body, declaration):
         return Refusal(label, "deleting it would join the members either side (no `;`)")

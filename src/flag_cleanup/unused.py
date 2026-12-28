@@ -2826,13 +2826,28 @@ def _python_declared_name_and_value(
         scope = scope.parent
     if scope is None or scope.type != "function_definition":
         return None
+    module = scope
+    while module.parent is not None:
+        module = module.parent
+    # `from builtins import locals as loc` at the top of the file.
+    aliases = {
+        alias.text
+        for statement in module.named_children
+        if statement.type == "import_from_statement"
+        and (statement.child_by_field_name("module_name") or statement).text == b"builtins"
+        for imported in statement.children_by_field_name("name")
+        if imported.type == "aliased_import"
+        and imported.child_by_field_name("name").text in _PYTHON_NAMESPACE_READERS
+        for alias in [imported.child_by_field_name("alias")]
+    }
     if any(
         leaf.type == "identifier"
-        and (leaf.text in _PYTHON_NAMESPACE_READERS or not leaf.text.isascii())
+        and (leaf.text in _PYTHON_NAMESPACE_READERS or leaf.text in aliases or not leaf.text.isascii())
         for leaf in _walk(scope)
-    ):
+    ) or b"stack()[0]" in (scope.text or b""):
         # A non-ASCII name may read any of them: Python compares names after
         # NFKC normalization, so the fullwidth `ｒetries` is `retries`.
+        # `inspect.stack()[0].frame` is this function's frame.
         return None
     statements = [c for c in node.named_children if c.type != "comment"]
     if len(statements) != 1 or statements[0].type != "assignment":

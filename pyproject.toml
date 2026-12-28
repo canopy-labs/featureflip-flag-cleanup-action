@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.31.0"
+version = "2.32.0"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -921,7 +921,28 @@ dependencies = [
     # `Unit`. Ruby: `x.nil? && false` and `x.present? || true` fold when `x` is a
     # variable. Go: a hoist checks every name of a `const` line, not only the
     # first. No grammar rev moved.
-    "polyglot-piranha==0.78.0",
+    #
+    # 0.79.0. TypeScript, TSX, JavaScript: a statement that is a whole unbraced
+    # body leaves `{ }` when it goes; `<read> && f()` without a `;` leaves no bare
+    # `false`. Java, Dart: one name of a declaration goes alone and the others
+    # stay. Java: an inline replaces only the reads of its own variable. Dart: an
+    # operand beside a comment stays; code outside a named type has a class scope.
+    # Python: a conditional expression with a comment or a line-ending `\` inside
+    # it folds to the right arm. Ruby: a kept `else` keeps what stands after a
+    # `;`. Java, C#: a quoted string beside the flag no longer aborts at random.
+    # Java, C#, Dart, PHP too: a deleted whole unbraced body leaves `{ }`, for a
+    # rule of ours as well. All: scopes queued by one step run in a fixed order.
+    # Gate 1's count of unbraced bodies (ts_syntax.py) needs this version. No
+    # grammar rev moved.
+    #
+    # 0.80.0. TypeScript, TSX, JavaScript: a member that is called without its
+    # object stays so behind a cast, `!` or more parentheses (`(void 0, q.m)`); a
+    # dead statement whose nested `var` a use still needs is left standing, and
+    # ts_hoisted_names.py shortens it to `var k;`, so the two go together.
+    # Kotlin: a branch or a loop body still holds exactly one statement after an
+    # edit. Go, Kotlin, Python, Ruby, Swift: a deleted comment no longer takes the
+    # `;` before it. No grammar rev moved.
+    "polyglot-piranha==0.80.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.

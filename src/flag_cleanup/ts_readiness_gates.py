@@ -104,7 +104,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_ts, file_deletion, git_ops, inert_load, source_index, ts_scope, ts_tests
+from flag_cleanup import cross_file_ts, file_deletion, git_ops, inert_load, source_index, ts_new, ts_scope, ts_tests
 from flag_cleanup.ctor_param_model import choose_sentinel, mark, render_rules
 from flag_cleanup.inert_load import SIDE_EFFECT_FREE_PACKAGES
 from flag_cleanup.ts_exported_props import _File, _exported_function, _users, is_directive, only_in_comments
@@ -829,7 +829,7 @@ def _extra(guard: _Guard) -> str:
     for statement in body.named_children if body is not None else ():
         if statement.type in ("comment", "return_statement") or statement in guard.statements:
             continue
-        text = " ".join(_text(statement).split())
+        text = ts_new.plain(" ".join(_text(statement).split()))
         return f" (it also runs `{text[:80]}`)"
     return ""
 

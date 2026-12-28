@@ -2721,80 +2721,6 @@ def _outer_inner(node: Node) -> Node:
 _COMPARISONS = frozenset({"===", "!==", "==", "!=", "instanceof"})
 
 
-def _file_scan(path: Path, text: str, repo_dir: str):
-    """The whole uses of one script (:func:`_file_whole_uses`), parsed only
-    when its text may load such a module (:func:`_whole_use_candidate`)."""
-    if not _whole_use_candidate(str(path), text, repo_dir):
-        return ()
-    try:
-        root = ts_syntax._parse(text, _language(str(path)))
-    except Exception:  # noqa: BLE001 - an unparsable file may do anything
-        return ((1, "", True, False),)
-    return tuple(_file_whole_uses(str(path), text, repo_dir, root))
-
-
-def _checkout_scan(repo_dir: str) -> tuple[tuple[str, int, str, object, bool], ...]:
-    """Every whole use of a module no scan follows, as ``(path, line, text,
-    reach, default)``, over every script of the checkout, ignored build
-    output included: computed ONCE per run (:func:`source_index.run_memo`),
-    shared by every flag. A flag's own edits only take code away (a fold, a
-    removal), so an answer kept from before them can only say more is used.
-    Each file's answer is also kept by its size and time."""
-    memo = source_index.run_memo("ts_checkout_scan")
-    if memo is not None and repo_dir in memo:
-        return memo[repo_dir]
-    files = source_index.run_memo("ts_file_scan")
-    suffixes = (_MODULE_EXTENSIONS - {""}) & source_index.all_suffixes()
-    uses: list[tuple[str, int, str, object, bool]] = []
-    for source in source_index.files(repo_dir, suffixes, with_ignored=True):
-        try:
-            stat = source.path.stat()
-            key = (source.resolved, stat.st_mtime_ns, stat.st_size)
-            if files is not None and key in files:
-                found = files[key]
-            else:
-                text = source.path.read_text(encoding="utf-8", errors="replace")
-                found = _file_scan(source.path, text, repo_dir)
-                if files is not None:
-                    files[key] = found
-        except OSError:
-            found = ((1, "", True, False),)
-        uses += [(str(source.path), *use) for use in found]
-    answer = tuple(uses)
-    if memo is not None:
-        memo[repo_dir] = answer
-    return answer
-
-
-def _unjudged_specifier(path: str, spec: str, repo_dir: str):
-    """Whether ``spec``, imported at ``path``, may load a script of the
-    checkout that no scan follows from that import: a package of the checkout
-    whose entry is not proven, or a name no registry package can have
-    (:data:`_REGISTRY_NAME`: ``~f``, ``@/flags``), which only an alias the
-    run does not follow resolves, or any other name a ``paths`` pattern or a
-    runner's alias (:func:`_alias_targets`) maps onto the checkout's code
-    (``react`` mapped onto ``src/flags``). A relative specifier resolves to a
-    file the scans judge, or to none at all; a name no script can have
-    (``./logo.svg``) loads none. Truthy then: True for any file, else what
-    may be loaded, by its ``reaches(module)``. A Babel ``module-resolver``
-    alias or root matching the name makes it True (its target is not
-    followed). The residual: an alias in a config that cannot be read, or in
-    a webpack ``resolve.alias`` (not read), mapping a registry package's name
-    onto the declaring module."""
-    if not spec or spec.startswith((".", "/")) or "\n" in spec:
-        return False
-    if Path(spec.split("?", 1)[0].rstrip("/")).suffix.lower() in _ASSET_SUFFIXES:
-        return False
-    memo = source_index.run_memo("ts_unjudged_specifier")
-    key = (str(Path(path).parent), spec)
-    if memo is not None and key in memo:
-        return memo[key]
-    answer = _unjudged_bare(path, spec, repo_dir)
-    if memo is not None:
-        memo[key] = answer
-    return answer
-
-
 #: Suffixes of a specifier that names no script, whatever a bundler loads
 #: it as.
 _ASSET_SUFFIXES = frozenset(
@@ -2804,19 +2730,6 @@ _ASSET_SUFFIXES = frozenset(
         ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".wav", ".graphql", ".gql", ".wasm",
     }
 )
-
-
-def _unjudged_bare(path: str, spec: str, repo_dir: str):
-    """:func:`_unjudged_specifier` for a bare name, asked afresh. A name the
-    run's own resolver resolves (``paths``, an explicit ``baseUrl``) is
-    followed by the escape scan, whatever it looks like; one it does not
-    resolve and no registry package can have is loaded only by an alias:
-    any file."""
-    if _REGISTRY_NAME.match(spec) is None:
-        stop = _stop_for(repo_dir)
-        if _resolve(path, spec, stop, strict=False, base_url=lambda _r, _s: True) is None:
-            return True
-    return _bare_reach(spec, repo_dir)
 
 
 def _bare_reach(spec: str, repo_dir: str):
@@ -3108,18 +3021,9 @@ def _alias_targets(spec: str, repo_dir: str) -> list[_Target]:
     return found
 
 
-#: A specifier a registry package can be named by (``react``, ``@scope/pkg/sub``,
-#: ``node:fs``): anything else (``~f``, ``@/flags``, ``#flags``, ``$lib/x``)
-#: only an alias can resolve, and an alias may resolve it to any file.
-_REGISTRY_NAME = re.compile(r"^(?:node:[a-z_/]+|(?:@[a-z0-9-][a-z0-9-._]*/)?[a-z0-9][a-z0-9-._]*(?:/[^\s]*)?)$")
-
-
-
-
-
 #: A name a file may bind to a whole module by a default or namespace import
 #: or a ``require``/``import()`` of one: the candidates
-#: :func:`_unjudged_whole_uses` parses a file for.
+#: :mod:`flag_cleanup.ts_unresolved_modules` asks about.
 _LOAD_QUERIES: dict[str, object] = {}
 
 
@@ -3290,106 +3194,6 @@ def _whole_module_kept(use: Node) -> bool:
         operator = holder.child_by_field_name("operator")
         return operator is not None and _text(operator) in _COMPARISONS and _text(operator) != "instanceof"
     return False
-
-
-#: A quoted string starting at a quote (:func:`_quoted_strings` tries it at
-#: EVERY quote, so one string never swallows the next one's opening quote).
-_ANY_QUOTED = re.compile(r"""(['"`])((?:(?!\1)[^\\\n])+)\1""")
-_QUOTE = re.compile(r"""['"`]""")
-
-
-def _quoted_strings(text: str):
-    """The text of each quoted string at each quote of ``text``."""
-    for quote in _QUOTE.finditer(text):
-        match = _ANY_QUOTED.match(text, quote.start())
-        if match is not None:
-            yield match.group(2)
-
-
-def _whole_use_candidate(path: str, text: str, repo_dir: str) -> bool:
-    """Whether the file at ``path`` may load a module no scan follows: it
-    spells ``import``, ``require`` or ``export`` and holds a quoted string
-    that may be such a module's specifier: a name no registry package can
-    have, or one :func:`_bare_reach` says may load the checkout's code. A
-    load (or ``export * as``) of such a module spells both; the bindings the
-    parse then finds are asked exactly (:func:`_unjudged_specifier`)."""
-    if "import" not in text and "require" not in text and "export" not in text:
-        return False
-    seen: set[str] = set()
-    for spec in _quoted_strings(text):
-        if spec in seen or spec.startswith((".", "/")):
-            continue
-        seen.add(spec)
-        # A name no registry package can have may be an alias's: only the
-        # parse tells whether it is a specifier, and then it is asked exactly.
-        if _REGISTRY_NAME.match(spec) is None or _bare_reach(spec, repo_dir):
-            return True
-    return False
-
-
-def _file_whole_uses(
-    path: str, text: str, repo_dir: str, root: Node | None = None
-) -> tuple[tuple[int, str, object, bool], ...]:
-    """``(line, text, reach, default)`` of each use in the file at ``path`` of a name
-    bound to a whole module :func:`_unjudged_specifier` says no scan follows,
-    that is not :func:`_whole_module_kept`: ``Object.values(U)``, ``const G =
-    U``; and each load of one whose result goes anywhere but such a name, a
-    member read, a destructuring into names or nowhere
-    (:func:`_unbound_loads`). ``reach`` is that function's answer: a package
-    of the checkout, or True for any file; ``default`` when the name is a
-    default import. Only a file holding ``import`` or ``require`` and a
-    string :func:`_unjudged_specifier` accepts is parsed: a load of such a
-    module spells both."""
-    if root is None:
-        if not _whole_use_candidate(path, text, repo_dir):
-            return ()
-        try:
-            root = ts_syntax._parse(text, _language(path))
-        except Exception:  # noqa: BLE001 - an unparsable file may do anything
-            return ((1, "", True, False),)
-    lines = text.splitlines()
-    found: list[tuple[int, str, object, bool]] = []
-    nodes = _load_nodes(root, _language(path))
-    for node, spec in _unbound_loads(root, nodes):
-        reach = _unjudged_specifier(path, spec, repo_dir)
-        if reach:
-            line = node.start_point[0]
-            found.append((line + 1, lines[line].strip() if line < len(lines) else "", reach, False))
-    named: dict[str, list[Node]] | None = None
-    for name, spec, default in _module_bindings(root, nodes):
-        local = _text(name)
-        reach = _unjudged_specifier(path, spec, repo_dir)
-        if not reach:
-            continue
-        if named is None:
-            named = {}
-            for node in _walk(root):
-                if node.type in _USE_LEAVES:
-                    named.setdefault(_text(node), []).append(node)
-        whole = [
-            node
-            for node in named.get(local, ())
-            if node.id != name.id
-            and _within(node, ("import_statement",)) is None
-            and not _whole_module_kept(node)
-        ]
-        if whole:
-            for node in whole:
-                line = node.start_point[0]
-                found.append((line + 1, lines[line].strip() if line < len(lines) else "", reach, default))
-    return tuple(found)
-
-
-def _unjudged_whole_uses(repo_dir: str, module: str, has_default: bool) -> list[tuple[str, int, str]]:
-    """Every :func:`_file_whole_uses` of the checkout's scripts, ignored
-    build output included, that may reach ``module`` (a default import only
-    when ``module`` exports an owner as its default), as ``(path, line,
-    text)``: :func:`_checkout_scan`'s, once per run."""
-    return [
-        (where, line, text)
-        for where, line, text, reach, default in _checkout_scan(repo_dir)
-        if (reach is True or reach.reaches(module)) and (has_default or not default)
-    ]
 
 
 #: Declaring-file text that may give an owner code a value read runs: an
@@ -5822,6 +5626,45 @@ def _member_loader(node: Node | None) -> bool:
     return name in _MEMBER_LOADERS
 
 
+def _split_load(loader: Node) -> list[Node] | None:
+    """The arguments of a typed loader call the grammar read as comparisons.
+
+    TypeScript's ``jest.requireActual<typeof import("react")>("react")`` parses,
+    with no error, as ``(jest.requireActual < typeof import("react")) >
+    ("react")`` unless something is taken off the call, and as an object
+    property's value even then.
+    Only that shape counts: ``loader`` (or the ``await`` of it) on the left of
+    a ``<`` whose right side is exactly ``typeof import(...)``, on the left of
+    a ``>`` whose right side starts with a parenthesized group, whatever is
+    taken off the call after it. A comparison with ``typeof import(...)`` is
+    no expression anyone writes, a promise's type being always ``"object"``.
+    None for anything else."""
+    left = loader
+    if left.parent is not None and left.parent.type == "await_expression":
+        left = left.parent
+    less = left.parent
+    more = less.parent if less is not None else None
+    for node, operand, sign in ((less, left, "<"), (more, less, ">")):
+        operator = node.child_by_field_name("operator") if node is not None and node.type == "binary_expression" else None
+        if operator is None or _text(operator) != sign or node.child_by_field_name("left") != operand:
+            return None
+    kind = less.child_by_field_name("right")
+    operator = kind.child_by_field_name("operator") if kind is not None and kind.type == "unary_expression" else None
+    named = kind.child_by_field_name("argument") if operator is not None and _text(operator) == "typeof" else None
+    function = named.child_by_field_name("function") if named is not None and named.type == "call_expression" else None
+    if function is None or function.type != "import":
+        return None
+    group = more.child_by_field_name("right")
+    while group is not None and group.type in ("member_expression", "subscript_expression", "call_expression"):
+        group = group.child_by_field_name("function" if group.type == "call_expression" else "object")
+    if group is None or group.type != "parenthesized_expression":
+        return None
+    inner = [c for c in group.named_children if c.type != "comment"]
+    if len(inner) == 1 and inner[0].type == "sequence_expression":
+        return [c for c in inner[0].named_children if c.type != "comment"]
+    return inner
+
+
 def _roots_above(module: str) -> list[Path]:
     """Every directory a root-relative glob (``import.meta.glob("/src/*.ts")``)
     can start in and still reach ``module`` by a path that follows no link:
@@ -6091,6 +5934,201 @@ def enum_escapes(
     enum to code: it is not scanned.
     """
     return _enum_escapes(path, source, entries, repo_dir, _language(path), relays=relays)
+
+
+def _takes_module_as_this(member: Node, name: str, module: str, repo_dir: str) -> bool:
+    """Whether ``member`` (``ns.name``, ``ns["name"]``) may hand the module
+    object to a function as ``this``, as a call and a decorator do, and the
+    function uses it or, called or decorating here, cannot be read.
+
+    One seen to use ``this`` counts wherever ``member`` stands: the grammar
+    reads some calls as something else (``"a" + ns.f!("x")``, a call with
+    type arguments as two comparisons)."""
+    uses = _export_uses_this(module, name, _stop_for(repo_dir), frozenset())
+    if uses is not None:
+        return uses
+    outer = _outer(member)
+    holder = outer.parent
+    if holder is None:
+        return True
+    if holder.type == "binary_expression":
+        return _text(holder.child_by_field_name("operator")) == "<"
+    return holder.type == "decorator" or (
+        holder.type == "call_expression" and holder.child_by_field_name("function") == outer
+    )
+
+
+def _any_uses(answers: Iterable[bool | None]) -> bool | None:
+    """True when one is, else None (unknown) when one is."""
+    every = list(answers)
+    return True if True in every else None if None in every else False
+
+
+def _export_uses_this(module: str, name: str, stop: Path, seen: frozenset[tuple[str, str]]) -> bool | None:
+    """Whether the function ``module`` exports as ``name`` uses ``this``
+    (:func:`_function_uses_this`); None when it cannot be found by following
+    export clauses, imports and ``export *``. False when no module
+    on the way exports the name: the call throws."""
+    if (module, name) in seen:
+        return False
+    if len(seen) >= ts_barrels.MAX_HOPS:
+        return None
+    seen |= {(module, name)}
+    parsed = ts_barrels.read(module)
+    if parsed is None:
+        return None  # CommonJS, unreadable or unparsable
+    root = parsed[0]
+
+    def follow(source: Node | None, original: str) -> bool | None:
+        spec = _literal(source)
+        target = _resolve(module, spec, stop, workspace=True) if spec is not None else None
+        if target is not None:
+            return _export_uses_this(str(Path(target).resolve()), original, stop, seen)
+        from flag_cleanup import ts_unresolved_modules
+
+        # A package's function is not asked: README's limit.
+        reach = True if spec is None else ts_unresolved_modules.place(module, spec, str(stop))
+        return None if reach is True or reach and not ts_unresolved_modules._BARE.fullmatch(spec) else False
+
+    stars: list[Node] = []
+    for statement in root.named_children:
+        if statement.type != "export_statement":
+            continue
+        source = statement.child_by_field_name("source")
+        clause = next((c for c in statement.named_children if c.type == "export_clause"), None)
+        declaration = statement.child_by_field_name("declaration")
+        if any(c.type == "=" for c in statement.children):
+            return None  # `export = x`
+        if clause is not None:
+            for specifier in clause.named_children:
+                if specifier.type != "export_specifier":
+                    continue
+                original = specifier.child_by_field_name("name")
+                exported = specifier.child_by_field_name("alias") or original
+                if original is None or _text(exported).strip("'\"") != name:
+                    continue
+                if source is not None:
+                    return follow(source, _text(original))
+                return _local_uses_this(root, _text(original), follow)
+        elif source is not None:
+            space = next((c for c in statement.named_children if c.type == "namespace_export"), None)
+            if space is None:
+                stars.append(source)
+            elif _text(space.named_children[0]).strip("'\"") == name:
+                return False  # a module object: calling it throws
+        elif any(c.type == "default" for c in statement.children):
+            if name == "default":
+                value = declaration or statement.child_by_field_name("value")
+                if value is not None and value.type == "identifier":
+                    return _local_uses_this(root, _text(value), follow)
+                return _function_uses_this(value)
+        elif name in _text(statement):
+            try:
+                bound = ts_barrels._bound_names(declaration) if declaration is not None else None
+            except ts_barrels._Unknown:
+                bound = None
+            if bound is None:
+                return False  # a pattern: a value something else made
+            if name in bound:
+                return _local_uses_this(root, name, follow)
+    if name == "default":
+        return False  # `export *` hands no default on
+    return _any_uses(follow(source, name) for source in stars)
+
+
+def _local_uses_this(
+    root: Node, name: str, follow: Callable[[Node | None, str], bool | None], seen: frozenset[str] = frozenset()
+) -> bool | None:
+    """:func:`_export_uses_this` for the module's own top-level ``name``: a
+    function declaration, a variable holding a function or another name of
+    the file, also by a later plain write, or an import (``follow``ed).
+    False for what something else made (``memoize(...)``, a pattern)."""
+    if name in seen:
+        return False
+
+    def held(value: Node | None) -> bool | None:
+        while value is not None and value.type in ("parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"):
+            value = value.named_children[0] if value.named_children else None
+        if value is not None and value.type == "identifier":
+            return _local_uses_this(root, _text(value), follow, seen | {name})
+        return _function_uses_this(value)
+
+    found: list[bool | None] = []
+    for statement in root.named_children:
+        if statement.type == "import_statement":
+            for local, original in _imported_names(statement):
+                if local == name:
+                    found.append(False if original is None else follow(statement.child_by_field_name("source"), original))
+            continue
+        declaration = statement.child_by_field_name("declaration") if statement.type == "export_statement" else statement
+        if declaration is None:
+            continue
+        if declaration.type in ("lexical_declaration", "variable_declaration"):
+            for declarator in declaration.named_children:
+                bound = declarator.child_by_field_name("name") if declarator.type == "variable_declarator" else None
+                if bound is not None and _text(bound) == name:
+                    found.append(held(declarator.child_by_field_name("value")))
+        elif declaration.type in ("function_declaration", "generator_function_declaration"):
+            if _text(declaration.child_by_field_name("name")) == name:
+                found.append(_function_uses_this(declaration))
+    for node in _walk(root):
+        if node.type == "assignment_expression":
+            left = _unwrap(node.child_by_field_name("left"))
+            if left is not None and left.type == "identifier" and _text(left) == name:
+                found.append(held(node.child_by_field_name("right")))
+    return _any_uses(found)
+
+
+def _imported_names(statement: Node) -> list[tuple[str, str | None]]:
+    """``(local name, the export it holds)`` of an import statement, None for
+    a namespace."""
+    clause = next((c for c in statement.named_children if c.type == "import_clause"), None)
+    names: list[tuple[str, str | None]] = []
+    for part in clause.named_children if clause is not None else ():
+        if part.type == "identifier":
+            names.append((_text(part), "default"))
+        elif part.type == "namespace_import":
+            names += [(_text(c), None) for c in part.named_children]
+        elif part.type == "named_imports":
+            for specifier in part.named_children:
+                if specifier.type == "import_specifier":
+                    original = specifier.child_by_field_name("name")
+                    names.append((_text(specifier.child_by_field_name("alias") or original), _text(original).strip("'\"")))
+    return names
+
+
+#: Functions with a ``this`` of their own.
+_OWN_THIS = frozenset({
+    "function_declaration", "function_expression", "function", "generator_function",
+    "generator_function_declaration", "method_definition",
+})
+
+
+def _function_uses_this(function: Node | None) -> bool:
+    """Whether ``function`` may read the ``this`` it is called with: its
+    parameters or body say ``this`` or run code from a string, nested
+    functions and class bodies aside. An arrow function has none (a module's
+    is ``undefined``), and what is not written as a function is not asked."""
+    while function is not None and function.type in ("parenthesized_expression", "as_expression", "satisfies_expression"):
+        function = function.named_children[0] if function.named_children else None
+    if function is None:
+        return False
+    if function.type == "arrow_function" or function.type in ("class", "class_declaration"):
+        return False  # calling a class throws
+    if function.type not in _OWN_THIS or function.child_by_field_name("body") is None:
+        return False
+    stack = [c for c in (function.child_by_field_name("parameters"), function.child_by_field_name("body")) if c is not None]
+    while stack:
+        node = stack.pop()
+        if node.type == "this" or (node.type == "identifier" and _text(node) == "eval"):
+            return True
+        if node.type in _OWN_THIS:
+            continue
+        if node.type == "class_body":
+            stack += [c for member in node.named_children for c in member.named_children if c.type == "computed_property_name"]
+            continue
+        stack += node.children
+    return False
 
 
 def _enum_escapes(
@@ -6380,7 +6418,7 @@ def _enum_escapes(
                 # owner it may be, never as a read of the module.
                 key = _literal(above.child_by_field_name("index"))
                 if key is not None and key not in owners:
-                    if key in _OBJECT_MEMBERS:
+                    if key in _OBJECT_MEMBERS or _takes_module_as_this(above, key, module, repo_dir):
                         escape(above, every(module))
                     continue  # another export
                 taken_decls = owners[key] if key is not None else every(module)
@@ -6406,7 +6444,11 @@ def _enum_escapes(
                 escape(member, every(module))  # `m.valueOf()` hands the module itself on
                 continue
             if owner not in owners:
-                continue  # another export: never the enum, which only escapes in its file
+                # Another export: never the enum, which only escapes in its
+                # file, unless a call hands its function the module as `this`.
+                if _takes_module_as_this(member, owner, module, repo_dir):
+                    escape(member, every(module))
+                continue
             judge(member)
             taken = _taken_member(member)
             if taken is None or not _hands_on_member(taken) or read(taken, owners[owner]):
@@ -7407,7 +7449,18 @@ def _enum_escapes(
                     parent, node = parent.parent, parent
             called = parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == node
             if not called and not _in_type(node):
-                reached(node, [(None, True)])  # `const r = module.require`
+                split = _split_load(node) if language != "js" else None
+                if split is None:
+                    reached(node, [(None, True)])  # `const r = module.require`
+                elif (
+                    len(split) != 1
+                    or (spec := _literal(split[0])) is None
+                    or glob_named(spec)
+                    # `#flags` is a name of the package's own `imports`, which
+                    # this scan does not read, unless an alias resolves it.
+                    or (spec.startswith("#") and module_named(spec) is None and resolved.get(spec) is None)
+                ):
+                    reached(node, [(None, True)])  # a typed load of a file only the run knows
         elif node.type in ("string", "template_string"):
             judge_specifier(node)
             # A string naming a package of the checkout whose entry is not
@@ -7473,8 +7526,10 @@ def _enum_escapes(
         # a module the run cannot follow and hand it on whole
         # (`import * as U from "~f"; Object.values(U)`): that module may be
         # this one, and what is done with it is never judged.
-        for where, line, text in _unjudged_whole_uses(repo_dir, here, "default" in by_module[here]):
-            found += [xk.Refusal(where, line, xk.UNSUPPORTED_FORM, text, d.entry) for d in every(here)]
+        from flag_cleanup import ts_unresolved_modules
+
+        for where, line, text in ts_unresolved_modules.takers(repo_dir, here, "default" in by_module[here]):
+            found += [xk.Refusal(where, line, xk.UNKNOWN_MODULE, text, d.entry) for d in every(here)]
     return found
 
 
@@ -7627,23 +7682,48 @@ def constant_module_escapes(path: str, repo_dir: str) -> list[xk.Refusal]:
     return [
         xk.Refusal(where, line, xk.UNSUPPORTED_FORM, text)
         for where, line, text in wrapper_ts.handed_on(repo_dir, path, named=True, holders=True)
-    ] + _default_takers(path, repo_dir) + _published(path)
+    ] + _default_takers(path, repo_dir) + _published(path) + _unknown_takers(path, repo_dir)
 
 
 def _published(path: str) -> list[xk.Refusal]:
     """The module's first export, when a published package holds it
     (:func:`flag_cleanup.ts_barrels.public_entry`): its consumers import it
     by path, by name or through an entry this run cannot see, so its
-    declarations stay (their reads in the checkout still fold)."""
+    declarations stay (their reads in the checkout still fold, those of a
+    constructed holder too: no file of the checkout changes it here, which is
+    what ``harmless`` says)."""
     if not ts_barrels.public_entry(path):
         return []
     try:
         source = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return [xk.Refusal(path, 1, xk.UNSUPPORTED_FORM, "")]
+        return [xk.Refusal(path, 1, xk.UNSUPPORTED_FORM, "", harmless=True)]
     root = ts_syntax._parse(source, _language(path))
     first = next((s for s in root.named_children if s.type == "export_statement"), None)
-    return [xk.refusal(path, first if first is not None else root, xk.UNSUPPORTED_FORM, source)]
+    found = xk.refusal(path, first if first is not None else root, xk.UNSUPPORTED_FORM, source)
+    return [replace(found, harmless=True)]
+
+
+def _unknown_takers(path: str, repo_dir: str) -> list[xk.Refusal]:
+    """Each place that may take the module at ``path``, or a barrel of it,
+    whole through a specifier the run cannot follow
+    (:mod:`flag_cleanup.ts_unresolved_modules`)."""
+    from flag_cleanup import ts_unresolved_modules, wrapper_ts
+
+    try:
+        source = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        source = "export default"
+    has_default = _MAY_DEFAULT.search(source) is not None
+    return [
+        xk.Refusal(where, line, xk.UNKNOWN_MODULE, text)
+        for module in sorted(wrapper_ts.barrels_of(repo_dir, path))
+        for where, line, text in ts_unresolved_modules.takers(repo_dir, module, has_default)
+    ]
+
+
+#: A module whose default import hands something of it over.
+_MAY_DEFAULT = re.compile(r"\bdefault\b|\bmodule\s*\.\s*exports\b|\bexports\s*\.|\bexport\s*=")
 
 
 def _default_barrels(modules: set[str], repo_dir: str) -> set[str]:

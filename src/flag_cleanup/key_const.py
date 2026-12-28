@@ -51,14 +51,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable
 
 from tree_sitter import Node
 
-from flag_cleanup import dead_branches, kotlin_sentinel, rule_synthesis, ts_defaults_tables, ts_flag_maps, ts_prototype, ts_saga_calls, ts_syntax
+from flag_cleanup import dead_branches, kotlin_sentinel, own_file_keys, rule_synthesis, ts_defaults_tables, ts_flag_maps, ts_prototype, ts_saga_calls, ts_syntax
 from flag_cleanup.tree_walk import preorder
 
 __all__ = ["KeyConst", "path_is_safe", "removable_reads", "supported_languages", "key_consts", "withheld_reason"]
@@ -342,6 +342,13 @@ def withheld_reason(
             None,
         )
         if other is not None:
+            access, unproven = own_file_keys.judge(other, language, _GO_FILE.get())
+            is_argument = _KEY_ARGUMENTS.get(language)
+            if unproven is not None and is_argument is not None and is_argument(access.value, accessor_names):
+                return (
+                    f"key constant {const.name} is read as `{_text(access.value, source_bytes)}` at line "
+                    f"{other.start_point[0] + 1}, and {unproven}"
+                )
             return (
                 f"key constant {const.name} is also used at line {other.start_point[0] + 1}, "
                 "outside a flag read the run removes"
@@ -443,23 +450,23 @@ def dead_reference_survived(
     accessors: tuple[str, ...] | frozenset[str],
     treatment: bool,
 ) -> bool:
-    """Whether a name :func:`path_is_safe` let go with a deleted block is
-    still referenced in ``rewritten`` while its declaration is gone. The
-    check that makes leaving it out safe."""
-    if not dead_branches.supported(language) or flag_key not in original:
+    """Whether a name :func:`path_is_safe` let go with a deleted block, or
+    counted as read through its owner in its own file, is still referenced in
+    ``rewritten`` while its declaration is gone. The check that makes leaving
+    it out safe."""
+    if flag_key not in original or language not in _PROFILES:
         return False
     from flag_cleanup import syntax
 
     parse = ts_syntax._parse if language in ("ts", "tsx", "js") else syntax._parse
-    left_out = dead_references(
-        parse(original, language), original.encode("utf-8"), language, flag_key,
-        accessors, treatment,
-    )
+    root, before = parse(original, language), original.encode("utf-8")
+    left_out = set(dead_references(root, before, language, flag_key, accessors, treatment))
+    left_out |= {read.member for read in owner_reads(root, before, language, flag_key, accessors)}
     if not left_out:
         return False
     data = rewritten.encode("utf-8")
     return bool(
-        dangling_names(parse(rewritten, language), data, language, flag_key, set(left_out))
+        dangling_names(parse(rewritten, language), data, language, flag_key, left_out)
     )
 
 
@@ -532,6 +539,42 @@ def _first_argument_of(identifier: Node, argument_type: str, list_type: str) -> 
     if not argument_list.named_children or argument_list.named_children[0].id != node.id:
         return None
     return argument_list.parent
+
+
+def _own_owner_read(
+    name: Node,
+    accessors: frozenset[str],
+    language: str,
+    is_argument: Callable[[Node, frozenset[str]], bool],
+) -> bool:
+    """Whether the mention ``name`` is a read the rules remove: bare, or the
+    member of an ``Owner.NAME`` proven to be this file's own constant
+    (:mod:`flag_cleanup.own_file_keys`), which a clone of the reader rules
+    folds."""
+    access = own_file_keys.access_of(name, language)
+    if access is None:
+        return is_argument(name, accessors)
+    # The proof last: it may read the checkout.
+    return is_argument(access.value, accessors) and own_file_keys.judge(name, language, _GO_FILE.get())[1] is None
+
+
+#: Per language, whether an expression is the key argument of a read.
+_KEY_ARGUMENTS: dict[str, Callable[[Node, frozenset[str]], bool]] = {}
+
+
+def owner_reads(
+    root: Node, source_bytes: bytes, language: str, flag_key: str, accessors: Iterable[str] = ()
+) -> list[own_file_keys.Read]:
+    """The reads of the file's own key constants written ``Owner.NAME``, each
+    with why it is not proven, if it is not."""
+    is_argument = _KEY_ARGUMENTS.get(language)
+    if is_argument is None:
+        return []
+    names = frozenset(accessors)
+    consts = key_consts(root, source_bytes, language, flag_key)
+    return own_file_keys.reads(
+        root, language, {c.name for c in consts}, lambda value: is_argument(value, names), _GO_FILE.get()
+    )
 
 
 # ===========================================================================
@@ -1570,7 +1613,11 @@ def _java_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bool
     the const rules are cloned for each of them, so a wrapper's read is one
     this file removes. See :func:`path_is_safe`.
     """
-    call = _first_argument_of(identifier, "identifier", "argument_list")
+    return _own_owner_read(identifier, accessors, "java", _java_is_removable_argument)
+
+
+def _java_is_removable_argument(value: Node, accessors: frozenset[str]) -> bool:
+    call = _first_argument_of(value, value.type, "argument_list")
     if call is None or call.type != "method_invocation":
         return False
     name = call.child_by_field_name("name")
@@ -2696,6 +2743,16 @@ def _php_is_binding(node: Node) -> bool:
     return first is not None and first.id == node.id
 
 
+def _php_is_own_removable_read(name_node: Node, accessors: frozenset[str]) -> bool:
+    """:func:`_php_is_removable_read`, of a constant THIS file declares:
+    ``Other::NAME`` and ``parent::NAME`` have the same shape and the const
+    rules match them, but they hold another class's value."""
+    return (
+        _php_is_removable_read(name_node, accessors)
+        and own_file_keys.judge(name_node, "php", _GO_FILE.get())[1] is None
+    )
+
+
 def _php_is_removable_read(name_node: Node, accessors: frozenset[str]) -> bool:
     """First argument of a ``boolVariation`` call -- what ``php_const.toml`` removes.
 
@@ -2876,12 +2933,21 @@ def _ruby_is_removable_read(constant: Node, accessors: frozenset[str]) -> bool:
     the const rules are cloned for each of them, so a wrapper's read is one
     this file removes. See :func:`path_is_safe`.
     """
-    call = _first_argument_of(constant, "constant", "argument_list")
+    return _own_owner_read(constant, accessors, "ruby", _ruby_is_removable_argument)
+
+
+def _ruby_is_removable_argument(value: Node, accessors: frozenset[str]) -> bool:
+    call = _first_argument_of(value, value.type, "argument_list")
     if call is None or call.type != "call":
         return False
     method = call.child_by_field_name("method")
     if method is None:
         return False
+    if value.type != "constant" and call.child_by_field_name("receiver") is not None:
+        # `recv&.read(A::KEY)`: the reader rules, which fold a qualified key,
+        # match a plain `.` only.
+        if _text_of(call.child_by_field_name("operator") or call) != ".":
+            return False
     callee = method.text.decode("utf-8")
     return callee in _RUBY_FLAG_READ_CALLEES or callee in accessors
 
@@ -3101,7 +3167,13 @@ def _dart_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bool
     `argument_part`, and the callee is the identifier of the PRECEDING
     selector.
     """
-    argument = identifier.parent
+    return _own_owner_read(identifier, accessors, "dart", _dart_is_removable_argument)
+
+
+def _dart_is_removable_argument(value: Node, accessors: frozenset[str]) -> bool:
+    """``value`` is the key: an identifier, or the whole ``argument`` an
+    ``Owner.NAME`` fills (this grammar has no node for the member access)."""
+    argument = value if value.type == "argument" else value.parent
     if argument is None or argument.type != "argument":
         return False
     arguments = argument.parent
@@ -3128,6 +3200,8 @@ def _dart_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bool
         previous = child
     if previous is None:
         return False
+    if value.type == "argument" and _text_of(previous).startswith("?"):
+        return False  # `client?.boolVariation(A.key)`: no reader rule folds it
     if previous.type == "selector":
         previous = next(
             (
@@ -3186,6 +3260,21 @@ _PYTHON_BINDING_PARENTS = (
 )
 
 
+def python_key_literal(value: Node | None) -> Node | None:
+    """The string literal a key constant's ``value`` is, or None.
+
+    One definition with the ``right:`` of ``python_const*.toml``: a string, or
+    one pair of parentheses around it (``X = (\\n    "key"\\n)``, a formatter's
+    layout) with any comment or line continuation inside, and neither bytes nor
+    a template (``b"key"`` and ``t"key"`` never equal the key)."""
+    if value is not None and value.type == "parenthesized_expression":
+        inner = [c for c in value.named_children if not c.is_extra]
+        value = inner[0] if len(inner) == 1 else None
+    if value is None or value.type != "string" or not value.children:
+        return None
+    return None if re.search(rb"[bBtT]", value.children[0].text) else value
+
+
 def _python_key_consts(root: Node, source_bytes: bytes, flag_key: str) -> list[KeyConst]:
     """Every MODULE-LEVEL assignment whose value is ``flag_key``."""
     found: list[KeyConst] = []
@@ -3202,7 +3291,8 @@ def _python_key_consts(root: Node, source_bytes: bytes, flag_key: str) -> list[K
         right = assignment.child_by_field_name("right")
         if left is None or right is None or left.type != "identifier":
             continue
-        if right.type != "string":
+        right = python_key_literal(right)
+        if right is None:
             continue
         content = next(
             (c for c in right.named_children if c.type == "string_content"), None
@@ -3743,6 +3833,8 @@ def _swift_withholds(root: Node, source_bytes: bytes, consts: list[KeyConst]) ->
         for node in _walk(root):
             if node.id == declared.id or not _swift_is_reference(node, source_bytes, const.name):
                 continue
+            if own_file_keys.access_of(node, "swift") is not None:
+                continue  # `Owner.NAME`: no unqualified lookup, judged as a reference
             current = node.parent
             member: Node | None = None
             nested = False
@@ -3779,7 +3871,11 @@ def _swift_is_removable_read(identifier: Node, accessors: frozenset[str]) -> boo
     other language here does, so `_first_argument_of` returns the SUFFIX and the
     call is one level further up.
     """
-    suffix = _first_argument_of(identifier, "value_argument", "value_arguments")
+    return _own_owner_read(identifier, accessors, "swift", _swift_is_removable_argument)
+
+
+def _swift_is_removable_argument(value: Node, accessors: frozenset[str]) -> bool:
+    suffix = _first_argument_of(value, "value_argument", "value_arguments")
     if suffix is None or suffix.type != "call_suffix":
         return False
     call = suffix.parent
@@ -3807,7 +3903,10 @@ def _swift_is_removable_read(identifier: Node, accessors: frozenset[str]) -> boo
     if callee is None or callee.type != "simple_identifier":
         return False
     # A backticked key is never removed: the rules compare it as written.
-    if identifier.text.startswith(b"`"):
+    if b"`" in value.text:
+        return False
+    # The reader rules fold a qualified key, and none through `client?.`.
+    if value.type != "simple_identifier" and b"?" in call.named_children[0].text:
         return False
     name = callee.text.decode("utf-8")
     return name in _SWIFT_FLAG_READ_CALLEES or name in accessors
@@ -3854,7 +3953,13 @@ def _kotlin_is_removable_read(identifier: Node, accessors: frozenset[str]) -> bo
     the only thing withholding a wrapper's read of a hoisted key. No rule clone
     was needed on the Kotlin side. See :func:`path_is_safe`.
     """
-    call = _first_argument_of(identifier, "value_argument", "value_arguments")
+    return _own_owner_read(identifier, accessors, "kt", _kotlin_is_removable_argument)
+
+
+def _kotlin_is_removable_argument(value: Node, accessors: frozenset[str]) -> bool:
+    if value.type != "identifier" and len(value.parent.named_children) != 1:
+        return False  # `key = Keys.NAME`: the pre-pass resolves a proven owner unlabelled only
+    call = _first_argument_of(value, "value_argument", "value_arguments")
     if call is None or call.type != "call_expression":
         return False
     callee = call.named_children[0] if call.named_children else None
@@ -3961,7 +4066,7 @@ _PROFILES.update(
             key_consts=_php_key_consts,
             is_reference=lambda n, b, name: _is_named_identifier(n, b, name, ("name",)),
             is_binding=_php_is_binding,
-            is_removable_read=_php_is_removable_read,
+            is_removable_read=_php_is_own_removable_read,
         ),
         "java": _Profile(
             key_consts=_java_key_consts,
@@ -3971,6 +4076,17 @@ _PROFILES.update(
             fold_only_withholds=_java_fold_only_withholds,
             local_scope=_java_local_scope,
         ),
+    }
+)
+
+_KEY_ARGUMENTS.update(
+    {
+        "swift": _swift_is_removable_argument,
+        "java": _java_is_removable_argument,
+        "kt": _kotlin_is_removable_argument,
+        "dart": _dart_is_removable_argument,
+        "php": _php_is_removable_argument,
+        "ruby": _ruby_is_removable_argument,
     }
 )
 

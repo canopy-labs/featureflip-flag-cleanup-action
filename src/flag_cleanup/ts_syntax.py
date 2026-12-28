@@ -51,6 +51,7 @@ import bisect
 import difflib
 import re
 from collections import Counter
+from collections.abc import Sequence
 from functools import lru_cache
 
 import tree_sitter_typescript
@@ -156,6 +157,9 @@ def _parser(language: str) -> Parser:
     return Parser(Language(grammar()))
 
 
+#: The comment :mod:`flag_cleanup.ts_new` puts in a file while a run edits it.
+NEW_MARK = re.compile(rb"/\*_ff_new_\d+_\s*\*/")
+
 #: The `not_contains` filters the key-constant rule templates carry, by the
 #: name of what they decline. The Gate 2 predicates (`key_const._ts_is_removable_read`,
 #: `cross_file_ts._is_read`) must decline exactly these, so a reference counts
@@ -164,7 +168,8 @@ def _parser(language: str) -> Parser:
 CONST_RULE_FILTERS = {
     "optional_call": '((call_expression "?." arguments: (arguments)) @optional_call)',
     "spread": "((spread_element) @spread)",
-    "comment": "((comment) @comment)",
+    # But for a mark of `ts_new`, which is no comment of the file's.
+    "comment": r'((comment) @comment (#not-match? @comment "^/[*]_ff_new_[0-9]+_[ \t\r\n]*[*]/$"))',
 }
 
 
@@ -174,6 +179,8 @@ def declined_by_const_rules(call: Node, *, positioned: bool) -> bool:
     wanted = {"call_expression"} | ({"spread_element", "comment"} if positioned else set())
     for node in _walk(call):
         if node.type not in wanted:
+            continue
+        if node.type == "comment" and NEW_MARK.fullmatch(node.text):
             continue
         if node.type != "call_expression" or any(c.type == "?." for c in node.children):
             return True
@@ -478,16 +485,67 @@ _STATEMENT_CONTAINERS = frozenset(
 )
 
 
+#: Where ONE statement stands as the whole body of another, braces or not: the field
+#: of its parent, by the parent's type. An `else_clause` holds its body without one.
+_BODY_FIELDS = {
+    "if_statement": "consequence", "for_statement": "body", "for_in_statement": "body",
+    "while_statement": "body", "do_statement": "body", "labeled_statement": "body",
+    "with_statement": "body",
+}
+
+
+def _body(holder: Node) -> Node | None:
+    """The statement that is ``holder``'s whole body, if it takes one."""
+    if holder.type == "else_clause":
+        return next((c for c in reversed(holder.named_children) if c.type != "comment"), None)
+    field = _BODY_FIELDS.get(holder.type)
+    return holder.child_by_field_name(field) if field else None
+
+
 def _statement_count(source: str, language: str) -> int:
-    """How many statements ``source`` contains, at every block depth."""
-    return sum(
-        1
-        for node in _walk(_parse(source, language))
-        if node.is_named
-        and node.parent is not None
-        and node.parent.type in _STATEMENT_CONTAINERS
-        and node.type not in ("empty_statement", "comment")
-    )
+    """How many statements ``source`` contains, at every block depth.
+
+    A body counts as well. A ``;`` between ``if (p)`` and the body on the next line
+    becomes the body, and the real one becomes the statement after the ``if``: one
+    before, one after. Only a statement that was split raises the count.
+    """
+    count = 0
+    for node in _walk(_parse(source, language)):
+        if node.type in _STATEMENT_CONTAINERS:
+            held = node.named_children
+        else:
+            body = _body(node)
+            held = [body] if body is not None else []
+        count += sum(child.type not in ("empty_statement", "comment") for child in held)
+    return count
+
+
+def _changed_lines(before_lines: list[str], after_lines: list[str]) -> list[tuple]:
+    """The line opcodes that turn ``before_lines`` into ``after_lines``."""
+    from flag_cleanup.syntax import _line_opcodes, _SegmentTooLarge
+
+    try:
+        # Anchored on the lines unique to both sides: a bare `SequenceMatcher`
+        # is quadratic on a big file of repeated braces.
+        return _line_opcodes(before_lines, after_lines)
+    except _SegmentTooLarge:
+        return difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False).get_opcodes()
+
+
+def _junctions(opcodes: list[tuple], lines: int) -> set[int]:
+    """The line breaks of the result at the edges of, and within, a changed region.
+
+    A pure deletion has one. A replaced range has those between its own lines as well:
+    a statement deleted between two that were rewritten leaves no edge of its own.
+    Line j-1 is the surviving line that precedes the junction.
+    """
+    return {
+        junction
+        for tag, _i1, _i2, j1, j2 in opcodes
+        if tag != "equal"
+        for junction in range(j1, j2 + 1)
+        if 0 < junction <= lines
+    }
 
 
 def _asi_merged_statements(before: str, after: str, language: str) -> bool:
@@ -535,30 +593,13 @@ def _asi_merged_statements(before: str, after: str, language: str) -> bool:
     probes are expected to either change nothing or add parse errors (and so be
     skipped), not to report a false negative — but this is a net, not a proof.
     """
-    before_lines = before.splitlines(keepends=True)
     after_lines = after.splitlines(keepends=True)
     baseline_statements = _statement_count(after, language)
     baseline_errors = count_syntax_errors(after, language)
-
-    from flag_cleanup.syntax import _line_opcodes, _SegmentTooLarge
-
-    try:
-        # Anchored on the lines unique to both sides: a bare `SequenceMatcher`
-        # is quadratic on a big file of repeated braces.
-        opcodes = _line_opcodes(before_lines, after_lines)
-    except _SegmentTooLarge:
-        opcodes = difflib.SequenceMatcher(
-            None, before_lines, after_lines, autojunk=False
-        ).get_opcodes()
-    junctions: set[int] = set()
-    for tag, _i1, _i2, j1, j2 in opcodes:
-        if tag == "equal":
-            continue
-        # Both edges of a replaced range are junctions; a pure deletion collapses
-        # to one. Line j-1 is the surviving line that precedes the junction.
-        for junction in (j1, j2):
-            if 0 < junction <= len(after_lines):
-                junctions.add(junction)
+    # A `;` over the body of an `if` with an `else` strands the `else`, which the
+    # grammar reads as a name, not as an error.
+    baseline_stranded = _reserved_word_identifiers(after, language)
+    junctions = _junctions(_changed_lines(before.splitlines(keepends=True), after_lines), len(after_lines))
 
     # One probe per junction re-parsed the whole file each time: quadratic in
     # the number of changed regions. Probe them TOGETHER and bisect only when
@@ -575,7 +616,10 @@ def _asi_merged_statements(before: str, after: str, language: str) -> bool:
             previous = junction
         pieces.extend(after_lines[previous:])
         probe = "".join(pieces)
-        if count_syntax_errors(probe, language) > baseline_errors:
+        if (
+            count_syntax_errors(probe, language) > baseline_errors
+            or _reserved_word_identifiers(probe, language) > baseline_stranded
+        ):
             if len(group) == 1:
                 return False
             middle = len(group) // 2
@@ -583,6 +627,200 @@ def _asi_merged_statements(before: str, after: str, language: str) -> bool:
         return _statement_count(probe, language) > baseline_statements
 
     return bool(junctions) and probe_finds_fusion(sorted(junctions))
+
+
+def _leaves(root: Node, first: int, last: int) -> list[Node]:
+    """The tokens of ``root`` on the lines ``first`` up to ``last``, comments left out."""
+    found = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.end_point[0] < first or node.start_point[0] >= last or node.type == "comment":
+            continue
+        if node.child_count:
+            stack.extend(reversed(node.children))
+        elif node.end_byte > node.start_byte:
+            found.append(node)
+    return found
+
+
+def _is_empty_block(body: Node) -> bool:
+    return body.type == "statement_block" and all(c.type == "comment" for c in body.named_children)
+
+
+def _header_of(token: Node, kind: str) -> Node | None:
+    """The nearest ``kind`` that reads ``token`` in its header, not in its body."""
+    node = token.parent
+    while node is not None:
+        if node.type == kind:
+            body = _body(node)
+            return node if body is not None and token.end_byte <= body.start_byte else None
+        node = node.parent
+    return None
+
+
+def _captured_body(before: str, after: str, language: str) -> bool:
+    """Whether a statement became the body of an ``if``, a loop or a label above it.
+
+    A body without braces that is deleted leaves the header, and the header takes the
+    next statement::
+
+        if (ready)
+          if (<flag read>) start()
+        finish()
+
+    becomes ``if (ready)`` over ``finish()``, which now runs only when ready. Every
+    token of a body that starts a changed region must therefore come from the body the
+    same header had. Tokens are matched line by line, and within a changed region by
+    their text. Whatever cannot be matched counts as taken.
+    """
+    after_lines = after.splitlines(keepends=True)
+    opcodes = _changed_lines(before.splitlines(keepends=True), after_lines)
+    junctions = _junctions(opcodes, len(after_lines))
+    if not junctions:
+        return False
+    new_root = _parse(after, language)
+    suspects = []
+    for holder in _walk(new_root):
+        body = _body(holder)
+        # The `while` of a `do` keeps the next statement out, unless another `while` below
+        # closes the `do`: then its own `while` is the body.
+        if body is None or (holder.type == "do_statement" and body.type != "while_statement"):
+            continue
+        if body.type == "empty_statement" or _is_empty_block(body):
+            continue
+        # A comment between the header and the body is above the deletion as often as below.
+        above = body.prev_sibling
+        while above is not None and above.type == "comment":
+            above = above.prev_sibling
+        header_line = above.end_point[0] if above else holder.start_point[0]
+        if any(line in junctions for line in range(header_line + 1, body.start_point[0] + 1)):
+            suspects.append((holder, body))
+    if not suspects:
+        return False
+
+    old_root = _parse(before, language)
+    wanted = [(h.start_point[0], b.end_point[0] + 1) for h, b in suspects]
+    for changes in (opcodes, _joined_changes(opcodes)):
+        regions = [
+            # A token over several lines is met in each region it touches.
+            (tag == "equal", _leaves(old_root, i1, i2), _leaves(new_root, j1, j2))
+            for tag, i1, i2, j1, j2 in changes
+            if any(first < max(j2, j1 + 1) and j1 < last for first, last in wanted)
+        ]
+        for pairing in (_longest_runs, _first_seen):
+            if not _takes_a_body(suspects, regions, old_root, pairing):
+                return False
+    return True
+
+
+def _joined_changes(opcodes: list[tuple]) -> list[tuple]:
+    """``opcodes`` with the changes at most three lines apart as one. A line that reads the
+    same on both sides, a blank one or a repeated call, need not be the same line."""
+    joined: list[tuple] = []
+    for op in opcodes:
+        tag, i1, i2, j1, j2 = op
+        if tag == "equal":
+            joined.append(op)
+            continue
+        if len(joined) > 1 and joined[-1][2] - joined[-1][1] <= 3:
+            joined.pop()
+            _, i1, _, j1, _ = joined.pop()
+        joined.append(("replace", i1, i2, j1, j2))
+    return joined
+
+
+def _longest_runs(old: list[Node], new: list[Node]) -> list[tuple[Node, Node]]:
+    """The tokens of ``new`` in ``old``, the longest run of equal ones first."""
+    matcher = difflib.SequenceMatcher(None, [n.text for n in old], [n.text for n in new], autojunk=False)
+    return [(old[a + k], new[b + k]) for a, b, size in matcher.get_matching_blocks() for k in range(size)]
+
+
+def _first_seen(old: list[Node], new: list[Node]) -> list[tuple[Node, Node]]:
+    """Each token of ``new`` at its first place in ``old`` below the one before it."""
+    pairs = []
+    at = 0
+    for token in new:
+        found = next((k for k in range(at, len(old)) if old[k].text == token.text), None)
+        if found is not None:
+            pairs.append((old[found], token))
+            at = found + 1
+    return pairs
+
+
+def _reads_as(statement: list[Node], left: list[bytes | None]) -> bool:
+    """Whether ``left`` can be what a removal left of ``statement``: its tokens in order,
+    and for each ``None``, a value the fold wrote, something with a name to replace."""
+    at = 0
+    for text in left:
+        if text is None:
+            at = next((k + 1 for k in range(at, len(statement)) if "identifier" in statement[k].type), None)
+        else:
+            at = next((k + 1 for k in range(at, len(statement)) if statement[k].text == text), None)
+        if at is None:
+            return False
+    return True
+
+
+def _takes_a_body(suspects: list, regions: list, old_root: Node, pairing) -> bool:
+    """Whether a body of ``suspects`` comes from elsewhere, with the tokens of a changed
+    region paired by ``pairing``. Two statements may read alike, and a pairing that has
+    them the wrong way round finds a body that never moved. Each pairing uses a token
+    once and keeps the order, so one that explains every body is enough."""
+    origins: dict[int, Node] = {}
+    dropped: set[int] = set()
+    for equal, old, new in regions:
+        pairs = list(zip(old, new, strict=True)) if equal and len(old) == len(new) else pairing(old, new)
+        if not equal:
+            dropped |= {o.start_byte for o in old} - {o.start_byte for o, _ in pairs}
+        for o, n in pairs:
+            origins.setdefault(n.start_byte, o)
+
+    def header_before(holder: Node, body: Node) -> Node | None:
+        # `if (<deleted>) a()` over `if (<deleted> && ready) b()`: the text pairs the kept
+        # `if` with the first one. What its header still reads says which one it is.
+        held = {
+            old.start_byte: old
+            for token in _leaves(holder, holder.start_point[0], body.start_point[0] + 1)
+            if token.is_named and token.end_byte <= body.start_byte and token.start_byte in origins
+            for old in [_header_of(origins[token.start_byte], holder.type)]
+            if old is not None
+        }
+        if len(held) == 1:
+            return next(iter(held.values()))
+        node = origins.get(holder.start_byte)
+        while node is not None and node.type != holder.type:
+            node = node.parent
+        return node
+
+    for holder, body in suspects:
+        old_holder = header_before(holder, body)
+        old_body = _body(old_holder) if old_holder is not None else None
+        if old_body is None:
+            return True
+        tokens = _leaves(body, body.start_point[0], body.end_point[0] + 1)
+        # A bracket or a `;` may be paired with the statement below; a name says more.
+        found = [(t, origins[t.start_byte]) for t in tokens if t.start_byte in origins]
+        sources = [o for t, o in found if t.is_named] or [o for _, o in found]
+        if not sources or not all(
+            old_body.start_byte <= o.start_byte and o.end_byte <= old_body.end_byte for o in sources
+        ):
+            return True
+        # A `;` may be there or not, and a value the fold wrote has no source.
+        left = [
+            t.text if t.start_byte in origins else None
+            for t in tokens
+            if t.type != ";" and (t.start_byte in origins or t.is_named)
+        ]
+        if not _reads_as(_leaves(old_body, old_body.start_point[0], old_body.end_point[0] + 1), left):
+            return True
+        # The same text deleted below the old body: either may be the one left.
+        for other in _walk(old_root):
+            if other.type == body.type and other.start_byte >= old_body.end_byte:
+                gone = _leaves(other, other.start_point[0], other.end_point[0] + 1)
+                if _reads_as([o for o in gone if o.start_byte in dropped], left):
+                    return True
+    return False
 
 
 #: The text an expression statement may not start with, because in statement
@@ -1024,7 +1262,8 @@ def transform_broke_syntax(before: str, after: str, language: str) -> bool:
        that strips a statement out from under its keyword, leaving that keyword
        stranded as an expression;
     4. two surviving statements fused by Automatic Semicolon Insertion — see
-       :func:`_asi_merged_statements`;
+       :func:`_asi_merged_statements` — or one that became the body of the header
+       above it — see :func:`_captured_body`;
     5. more expression statements starting with `function`, `class`, `{`,
        `async function` or `let [` — see ``RESTRICTED_STATEMENT_START``.
     6. more commas ending an empty slot outside an array (`{ , b: 1 }`) — see
@@ -1054,8 +1293,14 @@ def transform_broke_syntax(before: str, after: str, language: str) -> bool:
     return refusal_reason(before, after, language) is not None
 
 
-def refusal_reason(before: str, after: str, language: str) -> str | None:
+def refusal_reason(
+    before: str, after: str, language: str, served: bool | None = None, read_markers: Sequence[str] = ()
+) -> str | None:
     """Which of :func:`transform_broke_syntax`'s checks refused; ``None`` if none.
+
+    ``served`` is the value the flag was removed at, if the caller knows it, and
+    ``read_markers`` what a read of it spells: with them, check 4 lets a rewrite pass
+    that has exactly the statements the original has at that value.
 
     The same seven checks in the same order, each worded for the person reading
     the run's output — a refusal that names no cause sends them looking for a
@@ -1069,8 +1314,16 @@ def refusal_reason(before: str, after: str, language: str) -> str | None:
         before, language
     ):
         return "a keyword was left stranded where an expression is read"
+    moved = None
     if _asi_merged_statements(before, after, language):
-        return "two statements would run together without a semicolon"
+        moved = "two statements would run together without a semicolon"
+    elif _captured_body(before, after, language):
+        moved = "a statement would become the body of the `if`, loop or label above it"
+    if moved is not None:
+        from flag_cleanup import ts_expected_fold
+
+        if served is None or not ts_expected_fold.proves(before, after, language, served, read_markers):
+            return moved
     if _restricted_statements(after, language) > _restricted_statements(before, language):
         return (
             "a statement would start with `function`, `class` or `{`, which "

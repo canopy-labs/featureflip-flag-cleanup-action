@@ -21,7 +21,7 @@ from collections.abc import Callable
 
 from tree_sitter import Node
 
-from flag_cleanup import ts_syntax
+from flag_cleanup import ts_new, ts_syntax
 
 _WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 _VALUE_MATCHERS = frozenset({"toBe", "toEqual", "toStrictEqual"})
@@ -291,5 +291,5 @@ def called_with_key(
             if _assertion_root(node) is not None:
                 hit = _records(node, records) and _spells_key(node, key, names)
         if hit:
-            found.append(" ".join(_text(node).split())[:160])
+            found.append(ts_new.plain(" ".join(_text(node).split()))[:160])
     return found

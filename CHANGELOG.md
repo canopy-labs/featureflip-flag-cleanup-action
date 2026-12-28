@@ -8,6 +8,164 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.32.0
+
+### Added
+
+- **A key constant read through its own type is folded in the file that declares
+  it.** `Self.checkoutKey` in Swift, `Keys.CHECKOUT` or `this.CHECKOUT` in Java
+  and Kotlin, `Keys.checkout` in Dart, and `Keys::CHECKOUT` in Ruby and PHP.
+  Until now only the bare name was, or a read from another file, and such a file
+  came back unchanged, often with no reason given. The constant is removed when
+  nothing else uses it; a Swift instance constant (`let key`), and a Swift one
+  whose name another file still spells, is kept. A read whose owner could mean something else stays, and
+  the log names its line and why.
+- **Python: a key constant in parentheses is resolved**, the way `ruff` and
+  `black` lay out a long line (`CHECKOUT = (` / `"old-checkout"` / `)`), in its
+  own file and from another.
+
+### Changed
+
+- **A typed test loader is read as the call it is.** `jest.requireActual<typeof import("react")>("react")` inside a mock used to count as a loader that could load any file, and kept every key held in an enum or a constant. It now counts only when it can load the key's file.
+- **A key held in `new Feature("key", false)` folds in a package that may be published.** Its reads now fold and its declaration stays, listed, as it already worked for a plain string constant.
+- TypeScript and JavaScript: a run now also refuses a flag when two statements would run together in the middle of a rewritten passage, and when a statement would become the body of the `if`, loop or label above it. The second has a message of its own.
+
+Check removals already merged in TypeScript and JavaScript: look for an `if`, `else`, loop or label without braces whose body a pull request removed. If the statement below it became its body, put an empty block or the right statement back.
+
+ESLint's `no-empty` can report the new `{ }`. It is safe to remove the whole `if` when its condition does no work.
+
+### Fixed
+
+- C#: the type of a call into .NET is read where it's always the same: the members of `string`, the common number types, `DateTime`, `DateTimeOffset`, `DateOnly`, `TimeOnly`, `TimeSpan`, `Guid`, `Path` and `Task`, `Math.Min`/`Math.Max`, and LINQ's `Count`, `Max`, `Min` and `Sum`. `var x = <read> ? decimal.Parse(s) : 0` silently became `var x = 0`, an `int`; it now becomes `var x = 0m`. Where the kept branch is `default` or `null` beside such a call, the flag is removed instead of refused.
+- C#: a value given to `Add`, `Insert` or `TryAdd` of a `List<T>`, a `HashSet<T>` or a `Dictionary<K, V>` gets the type of that parameter, so a kept `null` or `default` there is no reason to refuse the flag any more.
+
+Check removals already merged in C#: look for a conditional on a removed flag that had
+a number on the kept side and a call such as `decimal.Parse(s)`, `short.Parse(s)`
+or `items.Sum(…)` on the other, and whose value went into a `var`, a calculation,
+or an argument of a method with several overloads.
+- C#: a kept branch of a conditional on the flag keeps the conditional's type in more places. In `foreach (var n in numbers) { var x = <read> ? 2.5 : n; … }` the type of `n` wasn't read, so `x` silently became an `int`; it now becomes `var x = (double)n`. The same goes for a lambda's parameter, `t.Item1`, `v.Value`, `xs[i]`, `a ?? b`, a sum, a variable declared in both parts of an `#if`, and a `List<T>` or an exception beside a wider type. Types from other calls into .NET or a package still can't be read; the README says what happens then.
+- C#: `h?.Part.Size` is read as the nullable value it is, and the type parameter of a generic base class is no longer taken for a type of the class that derives from it.
+- C#: a kept product of two names (`<read> ? price : count * size`) gets the conditional's type too.
+
+Check removals already merged in C#: look for a conditional on a removed flag whose
+branches had different number types, or one of them nullable, where the kept
+branch was a loop variable, a lambda's parameter, part of a tuple, an element of
+a list or a calculation, and whose value went into a `var`, a calculation, or an
+argument of a method with several overloads.
+- Java: a flag used directly as the result of an arrow case now folds. Before,
+  the run refused the flag, or wrote code that does not compile:
+
+  ```java
+  return switch (k) {
+    case 1, 2 -> client.boolVariation("new-checkout", ctx, false);
+    default -> legacy;
+  };
+  ```
+
+  became `case 1, 2 -> default -> legacy;`. It now becomes `case 1, 2 -> true;`.
+  In a `switch` statement, where the read's value is not used, the flag is now
+  always refused. An assertion that the removal made always true stays when it
+  is the whole body of an arrow case.
+
+  To check removals you have already merged: nothing to do if your Java code
+  has compiled since. The wrong result never compiles.
+- Java: a file in which an arrow case lost its body is now refused, whatever
+  removed it.
+- **Java: only the flag's own variable is replaced by its value.** With a method, a member or a label of the same name nearby (`boolean active = <read>;` and `user.active()`), the flag was refused.
+- **Java: a removed variable no longer leaves a use behind.** When another block of the method declared the same name, the flag's declaration went but `use(active)` stayed, and the build failed. The same happened to a private field read in another field's initializer.
+- **Java: a field that a class inherits is no longer taken for the flag's variable.** With `boolean active = <read>;` around `new Listener() { void run() { use(active); } }`, where `Listener` in the same file has a field `active`, the field's read got the flag's value. It compiled.
+- Java: `active ^= <read>` keeps the variable when the flag is served as **true**. The write was deleted, although it changes the value.
+- Java: a variable keeps its declaration, now with the constant, where the value cannot stand in for it, as in `active.hashCode()` on a `Boolean`.
+- Java: a null check of a `Boolean` that holds the flag folds with it: `if (active != null && active)`. Served **true**, it refused the flag.
+
+Check removals already merged in Java: the build fails where a name lost its declaration. Where a field has the same name as the removed variable, the code still builds but reads the field instead. Look also for a constant inside a class body whose superclass or interface has a field of the variable's name.
+- Kotlin: removing a flag could change which statement belongs to a branch or a loop, without a warning. With a comment before a branch (`when { on() -> /* c */ load() }`), with a loop whose body stands on the next line, and where a branch lost its only statement, a live statement was deleted, left the loop, or ran only under the condition above it. A branch or a loop body now still holds exactly one statement after the removal; an emptied one becomes `{ }`. Some layouts without braces that the removal cannot place safely are refused.
+- Go, Kotlin, Python, Ruby and Swift: a deleted comment no longer takes the `;` before it along.
+
+Check removals already merged in Kotlin: look at a loop or an `if` without braces and
+at `when` branches with a comment beside the removed flag.
+- Python and Ruby: the local holding the flag stays (`show_new = True`), and so
+  do the locals assigned from it, when the
+  function hands out its locals by name: `locals()`, `vars()`, `dir()`, `eval`,
+  `exec` or the frame in Python, `binding`, `local_variables`, `eval` or
+  `instance_eval` with a string in Ruby. It was deleted, so a template rendered with `locals()`
+  or `binding` lost the variable. Conditions on the local still fold.
+- Ruby: where that local cannot be kept (`show_new = <flag> && begin; go; end and log`),
+  the file is left alone and reported.
+- Ruby, Python, Go and Swift: a line that starts with `[` after `show_new = true`
+  is no longer taken for an index of it, which refused the removal.
+- Python: `f"{show_new=}"` keeps the local and its name. It became
+  `f"{True=}"`, which prints `True=True`.
+
+Check removals already merged in Python and Ruby: look for `locals()` or `binding` in a function
+whose flag was held in a local.
+- Python: a constant holding bytes (`CHECKOUT = b"old-checkout"`) is no longer
+  taken for the flag's key, which bytes never equal.
+- PHP: `Other::FLAG` and `parent::FLAG`, naming another class's constant, are no
+  longer folded as this file's constant `FLAG`, nor is `static::FLAG` when a
+  class that extends this one declares `FLAG` again. The constant they read could hold
+  another key, so a removal could keep the wrong branch. To check removals you
+  have already merged, look in their diffs for a removed read of this form:
+
+  ```sh
+  git show <commit> -- '*.php' | grep -nE '^-.*\b(parent|static|[A-Z]\w*)::[A-Z_]+\b'
+  ```
+- PHP: a key constant the same file also looks up by a string
+  (`constant('Flags::CHECKOUT')`, `defined('self::CHECKOUT')`) keeps its
+  declaration. It was deleted, and the lookup then threw.
+- Python: `a() if <read> else b()` with a comment or a line-ending `\` inside it folds to the right branch. A comment after `else` used to become the result, `x = (# new)`, which is an empty tuple. With a comment or a `\` before `if` the expression was left as `a() if True else b()`. A comment inside the expression goes with it.
+
+Check removals already merged in Python: look for parentheses that hold only a comment.
+- **Ruby: a kept branch no longer loses statements after a `;`.** When a flag was removed and the `else` branch stayed, everything after the first `;` in that branch was dropped, later lines included.
+- Java and C#: a removal no longer stops at random when a quoted string stands next to the flag (`enabled = <read> || matches("beta");`). The same commit could pass in one run and fail in the next.
+
+Check removals already merged in Ruby: look at the branch a pull request kept. If the original had two statements on one line, separated by `;`, compare it with the original and put back what is missing.
+- Java and Dart: whether a leftover variable or field went no longer changes from run to run. In about one of seven generated files with redundant assignments, one run removed it and the next kept it.
+- **Java and Dart: a declaration with several names keeps the other ones.** `boolean v = <read>, w = ready;` was deleted whole, and `w` with it. Now only the flag's name goes, with its comma and its own comments: `boolean w = ready;`.
+- Dart: `<read> && /* why */ ready` keeps `ready`. The comment used to be kept in its place.
+- Java and Dart: `for (var v = <read>; ready; )` keeps its first part. It was removed together with its `;`, so the Dart file no longer parsed and the Java flag was refused.
+- Dart: a flag assigned to a local of a top-level function, an extension without a name or an extension type no longer stops the run for that file.
+
+Check removals already merged in Java and Dart: the build fails where a name lost its declaration. In Dart, look also for a condition or an argument that became only a comment.
+- A removal no longer strips spaces that belong to your program's text. After
+  folding a flag, the run tidies the spaces it left at the end of lines; on a
+  line it had rewritten or re-indented, that tidy could also cut spaces inside
+  a string and so change its value:
+  - Dart: a multi-line string (`'''` or `"""`, raw or not), and two trailing
+    spaces in a `///` comment (a Markdown line break);
+  - Swift: a raw multi-line string (`#"""`), after a `\#(...)` interpolation;
+  - PHP: the text after a `?>` closing tag, which the page prints.
+
+  Line ends inside strings, heredocs, template text and comments are now left
+  as they were. A file the run cannot parse completely is not tidied at all, so
+  a removal there may leave a trailing space for your formatter.
+
+  To check removals you have already merged, list the lines that ended in a
+  space or tab before the removal:
+
+  ```sh
+  git diff <commit>^ <commit> -- '*.dart' '*.swift' '*.php' | grep -nE '^-.*[[:blank:]]+.?$'
+  ```
+
+  For each hit inside one of the places above, compare it with the line that
+  replaced it and put the spaces back if they are gone.
+- TypeScript and JavaScript: a right removal in code without braces is no longer refused because two of its lines read alike. The check for a statement that slipped under the `if`, loop or label above it compared lines, and could pair the wrong two. Before it refuses, the run now works out what the file should look like with the flag's value filled in, and keeps the rewrite if it is exactly that.
+- JavaScript and TypeScript: code after a `return` that the removal leaves unreachable is deleted, and a `var` in the head of a loop or in a nested block there went with it, although it belongs to the whole function. In `k = 1; return a(); for (var k in items) { … }` the assignment then wrote a variable outside the function. The name now stays declared (`var k;`) where the function uses it.
+- JavaScript and TypeScript: a member that a flag's condition hands to a call is called without its object, and that got lost behind a cast or a second pair of parentheses: `((<read> ? api.load : old) as any)()` became `((api.load) as any)()`, which calls `load` on `api`. It now becomes `((void 0, api.load) as any)()`. The same goes for `delete` and `eval`.
+
+Check removals already merged in JavaScript and TypeScript: look for a function that assigns a variable it no longer
+declares, and for a call of a member in two pairs of parentheses or behind a cast.
+- **TypeScript and JavaScript: a removal keeps `new` and its constructor together where a line break stands between them.** With `throw new` at the end of a line and `Error("no")` on the next, removing the flag around it could delete one half and leave the other: `throw new` without its error, or `Error("no");` as a statement of its own. Such code now folds as a whole and keeps its line break. Where the two can't be read together, for example in a generated file or in `new` / `new` / `A(1)`, the run refuses a flag whose removal would change that file.
+
+Check removals already merged in JavaScript and TypeScript: look near a removed flag for a line that ends with `new`. If the constructor that stood on the next line is missing, put it back. Look for a call whose `new` is gone, too. The file often no longer compiles, but it can: `return new` followed by `use(4)` runs as `return new use(4)`.
+- TypeScript and JavaScript: a large bundle committed to the repository no longer makes a run use gigabytes of memory. For every computed key (`o[k]`) the run scanned the whole file again and kept each result. A 580 KB bundle needed more than 16 GB, which could end the run; it now takes about 200 MB. The removals are the same.
+- **TypeScript and JavaScript: the body of an `if`, `else`, loop or label without braces no longer disappears from under it.** When the whole body was a statement the flag removes (`if (ready) if (<read>) start();`), the next statement became the body and ran only when `ready` was true. An empty block now stays in its place: `if (ready) { }`. The same holds for a test assertion that the flag's value made trivially true (`if (ready) expect(<read>).toBe(true);`).
+- TypeScript and JavaScript: `<read> && start()` without a semicolon is now removed when the flag is served as off. It used to leave a bare `false`, and the run refused the flag. A `;` stays on a line of its own only where the statements around it would otherwise run together.
+- TypeScript and JavaScript: a flag is no longer refused with "two statements would run together without a semicolon" only because the body of an `if`, a loop or an `else` stands on its own line.
+- **TypeScript and JavaScript: a key stays when a script takes a whole module the run cannot place.** `import * as all from "@app/flags"`, where only the bundler knows `@app`, may be the file that declares the flag's enum, constant or key object, and code holding the whole module can change the key. The run saw this for some spellings of the name only. It now treats every name as possibly that file unless it is a Node built-in, a declared or locked package, or a place your `tsconfig.json`, `package.json` or runner config names. The pull request lists the line as `unknown-module` and says which entry to add so the key can be removed.
+- **TypeScript and JavaScript: `imports` entries of `package.json`, `paths` of every `tsconfig*.json` in the checkout, and folder dependencies (`file:`, `link:`, `portal:`) now tell this check where a name leads.** An alias that leads elsewhere no longer keeps a flag's key.
+- **TypeScript and JavaScript: a key stays when a namespace call hands its module to a function that uses `this`.** `ns.setup()` passes the module `ns` to `setup` as `this`, so `setup` can change the enum or key object the namespace holds. A call of a function that does not use `this` still lets the key be removed.
+
 ## 2.31.0
 
 ### Added

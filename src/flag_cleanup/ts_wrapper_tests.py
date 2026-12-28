@@ -76,7 +76,7 @@ from dataclasses import dataclass, field
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, ts_isolation, ts_scope, ts_syntax, ts_tests
+from flag_cleanup import mock_stubs, ts_isolation, ts_new, ts_scope, ts_syntax, ts_tests
 
 logger = logging.getLogger(__name__)
 
@@ -1806,7 +1806,7 @@ def _escaped_identifier(root: Node, names: set[str]) -> bool:
 
 
 def _where(node: Node) -> str:
-    return f"`{_text(node.parent or node)[:60]}` at line {node.start_point[0] + 1}"
+    return f"`{ts_new.plain(_text(node.parent or node))[:60]}` at line {node.start_point[0] + 1}"
 
 
 def _misuses(root: Node) -> bool:

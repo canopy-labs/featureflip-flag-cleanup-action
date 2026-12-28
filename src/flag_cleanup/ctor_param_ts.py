@@ -39,7 +39,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_ts, source_index, ts_scope
+from flag_cleanup import cross_file_ts, source_index, ts_new, ts_scope
 from flag_cleanup.ctor_param_model import IDENT, Refusal, Removal, Site
 from flag_cleanup.unused import _parse
 
@@ -119,7 +119,7 @@ def _site(path: str, arguments: Node | None, index: int, sites: list[Site]) -> s
         return None
     argument = items[index]
     if not _inert(argument):
-        return f"an argument that may do work ({' '.join(_text(argument).split())[:60]})"
+        return f"an argument that may do work ({ts_new.plain(' '.join(_text(argument).split()))[:60]})"
     sites.append(Site(path, argument.start_byte, argument.end_byte))
     return None
 
