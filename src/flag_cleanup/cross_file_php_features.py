@@ -29,7 +29,10 @@ Every other place that names the class is refused and keeps it: ``new``,
 ``Feature::activate`` taking it, ``Owner::class`` held in a variable, and
 text spelling its qualified name, ``Owner::`` or its file's name. A ``use``
 import is not a mention: the fold strands it, and an import of a class that
-no longer exists is never loaded.
+no longer exists is never loaded. A write standing as a statement
+(``Feature::deactivate(Voucher::class);``) is refused like the rest, and marked
+(:func:`cross_file_php.written_key`): in test code the test-double pass
+resolves it, and the class is judged again without it.
 
 The class is the whole point of its file, so once every mention is a proven
 read the run deletes the file (:func:`deletable_alone`), never just the class.
@@ -38,6 +41,7 @@ read the run deletes the file (:func:`deletable_alone`), never just the class.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from tree_sitter import Node
@@ -401,7 +405,10 @@ def references(
                 reads.append(xk.KeyReference(path, verdict.owner, verdict.member))
                 proven.add(verdict.owner or "")
             else:
-                refused.append(xk.refusal(path, node, verdict, source))
+                refusal = xk.refusal(path, node, verdict, source)
+                if verdict == xk.NOT_A_READ:
+                    refusal = replace(refusal, described=cp.written_key(reader, _class_node(node).parent))
+                refused.append(refusal)
     # The reader rules match the owner by TEXT across the whole file: another
     # class spelled like a proven read would be folded with it.
     for node, spelled in skipped:
@@ -409,16 +416,18 @@ def references(
             refused.append(xk.refusal(path, node, xk.UNSUPPORTED_FORM, source))
     pattern = _text_patterns(decl, spellings)
     lines = source.splitlines()
-    # A double-quoted string splits its text around each escape, so the
+    # A string splits its text around each escape, so the
     # qualified name `"App\\Features\\Voucher"` is matched on the whole.
-    quoted = [n for n in xk.walk(reader.root) if n.type in ("encapsed_string", "heredoc")]
+    quoted = [n for n in xk.walk(reader.root) if n.type in ("string", "encapsed_string", "heredoc")]
     for node in [*reader.texts, *quoted]:
         text = cp._text(node)
         hit = pattern.search(text)
         if hit is not None:
             line = node.start_point[0] + text.count("\n", 0, hit.start())
             quoted = lines[line].strip() if line < len(lines) else ""
-            refused.append(xk.Refusal(path, line + 1, xk.UNSUPPORTED_FORM, quoted))
+            found = xk.Refusal(path, line + 1, xk.UNSUPPORTED_FORM, quoted)
+            if found not in refused:  # a string's text is in both lists
+                refused.append(found)
     return reads, refused
 
 

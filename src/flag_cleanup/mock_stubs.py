@@ -74,6 +74,7 @@ keeps the wrapper.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import subprocess
@@ -98,6 +99,9 @@ from flag_cleanup.key_const import (
 
 #: What a removal is reported as. ``test`` carries the test's name.
 STUB, VERIFICATION, TEST = "stub", "verification", "test"
+#: A Python test class deleted whole because it was pinned to the removed
+#: value; carries its name and tests (:class:`python_patches.DeletedClass`).
+TEST_CLASS = "test class"
 #: A C# test that read a keyless wrapper's member through a receiver typed as
 #: a sibling implementation; carries the test's name.
 SIBLING_TEST = "sibling test"
@@ -771,9 +775,46 @@ def _ruby_test(node: Node, data: bytes) -> str | None:
     return _text(title, data).strip("\"'") if title is not None else callee
 
 
+def _php_parent_class(method: Node, data: bytes) -> str:
+    """The short name of what a method's class extends, or ``""``."""
+    owner = method.parent.parent if method.parent is not None else None
+    base = next((c for c in owner.children if c.type == "base_clause"), None) if owner is not None else None
+    return _text(base, data).split()[-1].rsplit("\\", 1)[-1] if base is not None else ""
+
+
+@functools.lru_cache(maxsize=32)
+def _php_spec_classes(data: bytes) -> frozenset[int]:
+    """Where each class of the file extending PhpSpec's ``ObjectBehavior``
+    starts, the name read through the file's imports."""
+    from flag_cleanup import cross_file_php as cp
+
+    if b"objectbehavior" not in data.lower():
+        return frozenset()
+    root = _PROFILES["php"].parse(data.decode("utf-8", "replace"), "php")
+    sections, imports = cp._sections(root), cp._imports(root)
+    return frozenset(
+        node.start_byte
+        for node in _walk(root)
+        if node.type == "class_declaration"
+        for clause in node.children
+        if clause.type == "base_clause"
+        for base in clause.named_children
+        if base.type != "comment" and cp._resolve_class(sections, imports, base) == "phpspec\\objectbehavior"
+    )
+
+
+def _in_php_spec(method: Node, data: bytes) -> bool:
+    """Whether ``method`` belongs to a class extending ``PhpSpec\\ObjectBehavior``
+    itself. Another class of that name, or a base class of the customer's own
+    (its file is not read), is not one."""
+    owner = method.parent.parent if method.parent is not None else None
+    return owner is not None and owner.start_byte in _php_spec_classes(data)
+
+
 def _php_test(node: Node, data: bytes) -> str | None:
-    """A PHPUnit method, by its name, a ``#[Test]`` or a ``@test`` docblock, or
-    a Pest ``it("…", …)`` or ``test("…", …)``."""
+    """A PHPUnit method, by its name, a ``#[Test]`` or a ``@test`` docblock, a
+    PhpSpec example (``it_…``/``its_…`` in a :func:`_in_php_spec` class), or a Pest
+    ``it("…", …)`` or ``test("…", …)``."""
     if node.type == "method_declaration":
         name = _text(node.child_by_field_name("name"), data)
         attributes = [c for c in node.children if c.type == "attribute_list"]
@@ -781,7 +822,8 @@ def _php_test(node: Node, data: bytes) -> str | None:
         marked = any(re.search(r"\bTest\b", _text(a, data)) for a in attributes) or (
             docblock is not None and docblock.type == "comment" and "@test" in _text(docblock, data)
         )
-        return name if name.startswith("test") or marked else None
+        example = name.startswith(("it_", "its_")) and _in_php_spec(node, data)
+        return name if name.startswith("test") or marked or example else None
     if node.type != "expression_statement" or not node.named_children:
         return None
     call = node.named_children[0]
@@ -1684,42 +1726,64 @@ def _resolve_flipper(
     return _apply(source, "ruby", profile, root, data, statements, patterns, treatment, extra)
 
 
-#: The PHPUnit and Pest hooks that run around a test: test code, though no test.
-_PHP_HOOKS = frozenset(
-    {"setUp", "setUpBeforeClass", "tearDown", "tearDownAfterClass", "beforeEach", "beforeAll", "afterEach", "afterAll"}
-)
+#: The hooks that run around a test: test code, though no test. Pest's are
+#: functions, PHPUnit's methods of a test class, PhpSpec's methods of a spec.
+_PEST_HOOKS = frozenset({"beforeEach", "beforeAll", "afterEach", "afterAll"})
+_PHPUNIT_HOOKS = frozenset({"setUp", "setUpBeforeClass", "tearDown", "tearDownAfterClass"})
+_PHPSPEC_HOOKS = frozenset({"let", "letGo"})
+#: The Pest functions a chain holding test code starts with.
+_PEST_CALLS = frozenset({"it", "test", "describe", "uses", "pest"})
+_PHP_AFTER_HOOKS = frozenset({"tearDown", "tearDownAfterClass", "afterEach", "afterAll", "letGo"})
 
 
 def _php_test_code(statement: Node, data: bytes) -> bool:
     """Whether ``statement`` sits in test code: a Pest ``it``/``test``/hook
-    call, or a method of a class extending a ``*TestCase`` (or ``*Test``) that
-    is a test or a PHPUnit hook. A Pennant write anywhere else is the
-    application's own."""
+    call, or a method of a class extending a ``*TestCase`` (or ``*Test``), or of
+    a PhpSpec class, that is a test or a hook. A Pennant write
+    anywhere else is the application's own."""
     ancestor = statement.parent
     while ancestor is not None:
         if ancestor.type == "expression_statement" and ancestor.named_children:
             call = ancestor.named_children[0]
             callee = call.child_by_field_name("function") if call.type == "function_call_expression" else None
-            if callee is not None and _text(callee, data) in (_PHP_HOOKS | {"it", "test"}):
+            if callee is not None and _text(callee, data) in (_PEST_HOOKS | {"it", "test"}):
                 return True
         if ancestor.type == "method_declaration":
             name = _text(ancestor.child_by_field_name("name"), data)
-            owner = ancestor.parent.parent if ancestor.parent is not None else None
-            base = next((c for c in owner.children if c.type == "base_clause"), None) if owner is not None else None
-            extends = _text(base, data).split()[-1].rsplit("\\", 1)[-1] if base is not None else ""
-            if extends.endswith(("TestCase", "Test")) and (name in _PHP_HOOKS or _php_test(ancestor, data) is not None):
+            hooks = (
+                _PHPSPEC_HOOKS if _in_php_spec(ancestor, data)
+                else _PHPUNIT_HOOKS if _php_parent_class(ancestor, data).endswith(("TestCase", "Test"))
+                else None
+            )
+            if hooks is not None and (name in hooks or _php_test(ancestor, data) is not None):
                 return True
         ancestor = ancestor.parent
     return False
 
 
+def php_pest_code(node: Node, data: bytes) -> bool:
+    """Whether ``node`` sits in a closure handed to Pest anywhere in a chain:
+    ``it('…', …)->group('x')``, ``uses(…)->beforeEach(…)``."""
+    child, ancestor = node, node.parent
+    while ancestor is not None:
+        if ancestor.type in ("function_call_expression", "member_call_expression") and child.type == "arguments":
+            root = ancestor
+            while root is not None and root.type == "member_call_expression":
+                root = root.child_by_field_name("object")
+            callee = root.child_by_field_name("function") if root is not None and root.type == "function_call_expression" else None
+            if callee is not None and _text(callee, data).lstrip("\\") in _PEST_HOOKS | _PEST_CALLS:
+                return True
+        child, ancestor = ancestor, ancestor.parent
+    return False
+
+
 #: The hooks that run before each test (or the class): a pin there states the
 #: branch for every test it governs.
-_PHP_BEFORE_HOOKS = frozenset({"setUp", "setUpBeforeClass", "beforeEach", "beforeAll"})
+_PHP_BEFORE_HOOKS = frozenset({"setUp", "setUpBeforeClass", "beforeEach", "beforeAll", "let"})
 
 
-def _php_hook_of(statement: Node, data: bytes) -> Node | None:
-    """The before-hook ``statement`` is pinned in, or ``None``: a Pest
+def _php_hook_of(statement: Node, data: bytes, hooks: frozenset[str] = _PHP_BEFORE_HOOKS) -> Node | None:
+    """The hook of ``hooks`` ``statement`` is pinned in, or ``None``: a Pest
     ``beforeEach``/``beforeAll`` call, or a ``setUp``/``setUpBeforeClass`` of a
     test class, with no test between them."""
     ancestor = statement.parent
@@ -1728,13 +1792,13 @@ def _php_hook_of(statement: Node, data: bytes) -> Node | None:
             call = ancestor.named_children[0]
             callee = call.child_by_field_name("function") if call.type == "function_call_expression" else None
             name = _text(callee, data) if callee is not None else None
-            if name in _PHP_BEFORE_HOOKS:
+            if name in hooks & _PEST_HOOKS:
                 return ancestor
             if name in ("it", "test"):
                 return None
         if ancestor.type == "method_declaration":
             name = _text(ancestor.child_by_field_name("name"), data)
-            if name in _PHP_BEFORE_HOOKS and _php_test_code(statement, data):
+            if name in hooks - _PEST_HOOKS and _php_test_code(statement, data):
                 return ancestor
             return None
         ancestor = ancestor.parent
@@ -1767,20 +1831,25 @@ def _php_governed_tests(hook: Node, data: bytes) -> list[Node]:
 
 
 def _php_pinned_hooks(
-    statements: list[Node], data: bytes, pattern: re.Pattern[str], treatment: bool
+    statements: list[Node],
+    data: bytes,
+    patterns: list[tuple[str, re.Pattern[str]]],
+    treatment: bool,
+    scoped: re.Pattern[str],
+    pin_kept: bool = False,
 ) -> tuple[list[Node], list[tuple[int, int, Removal]]]:
     """``(statements decided here, spans)`` for the pins that sit in a
     before-hook. A pin of the kept value goes, and the hook with it once nothing
     else is left in it. A pin of the removed value means every test the hook
     governs runs the removed branch: those tests go, except ones that pin the
-    kept value themselves, and the pin and the hook with them. A hook pinning
-    both values is left."""
+    kept value themselves (``scoped``: for one user), and the pin and the hook with them. A hook pinning
+    both values is left, and with ``pin_kept`` one pinning the kept value."""
     hooks: dict[int, tuple[Node, list[tuple[Node, bool]]]] = {}
     for statement in statements:
         hook = _php_hook_of(statement, data)
         if hook is None:
             continue
-        kind, value, _ = _recognise(_text(statement, data), [(STUB, pattern)])
+        kind, value, _ = _recognise(_text(statement, data), patterns)
         hooks.setdefault(hook.id, (hook, []))[1].append((statement, value == "true" if kind else None))
     decided: list[Node] = []
     spans: list[tuple[int, int, Removal]] = []
@@ -1792,11 +1861,13 @@ def _php_pinned_hooks(
         if None in values or len(values) != 1 or body is None:
             continue
         removed = values == {not treatment}
+        if pin_kept and not removed:
+            continue
         governed = _php_governed_tests(hook, data) if removed else []
         doomed = []
         for test in governed:
-            if any(
-                _recognise(_text(n, data), [(STUB, pattern)])[1] == ("true" if treatment else "false")
+            if scoped.search(_text(test, data)) or any(
+                _recognise(_text(n, data), patterns[:1])[1] == ("true" if treatment else "false")
                 for n in _walk(test)
                 if n.type == "expression_statement"
             ):
@@ -1824,33 +1895,385 @@ def _php_pinned_hooks(
     return decided, spans
 
 
-def _resolve_pennant(source: str, flag_key: str, treatment: bool) -> tuple[str, list[Removal]]:
-    """:func:`resolve` for Laravel Pennant, which a PHP test states its branch
-    through: ``Feature::activate('k');``. PHP's SDK reads are not stubbed in a
-    form this can read, so this is its only recogniser."""
-    if not re.search(r"\bFeature::(?:de)?activate", source):
+#: Laravel Pennant's facade, as a call on it starts.
+_PENNANT = r"\\?(?:\w+\\)*Feature::"
+#: What makes a `Feature::define` answer a literal through a closure.
+_PHP_ANSWER = r"(?:static\s+)?fn\s*\([^()]*\)\s*(?::\s*\??\w+\s*)?=>\s*"
+
+
+def pennant_lines(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The ``(path, text)`` rows whose text is a Pennant call, not a mock's."""
+    return [row for row in rows if re.match(_PENNANT, row[1])]
+
+
+def _pennant_key(root: Node, data: bytes, flag_key: str, key_texts: Iterable[str]) -> str:
+    """The key as a Pennant statement can spell it. Each of ``key_texts`` is
+    matched whole: ``Keys::X`` is not ``Keys::X->value``."""
+    quoted = _key(flag_key, [k.name for k in key_const.key_consts(root, data, "php", flag_key)])
+    spelled = "|".join(rf"{re.escape(t)}(?![\w\\]|\s*(?:->|::))" for t in sorted(key_texts, key=len, reverse=True))
+    return rf"(?:{quoted}|{spelled})" if spelled else quoted
+
+
+def pennant_pins_left(
+    source: str, flag_key: str, treatment: bool, key_texts: Iterable[str] = ()
+) -> list[tuple[int, str, bool]]:
+    """``(line, call, in a before-hook)`` for each Pennant call in ``source``'s
+    test code that still sets the removed value: a ``define``, a write for one
+    scope (``Feature::for($user)->deactivate('k')``), or a write
+    :func:`_resolve_php` could not decide. Their tests may fail now. One in an
+    after-hook sets nothing for a test and is not told."""
+    if "Feature::" not in source:
+        return []
+    data = source.encode("utf-8")
+    root = _PROFILES["php"].parse(source, "php")
+    key = _pennant_key(root, data, flag_key, key_texts)
+    removed = "false" if treatment else "true"
+    writes = [rf"deactivate(?:ForEveryone)?\(\s*{key}", rf"activate(?:ForEveryone)?\(\s*{key}\s*,\s*false"]
+    if not treatment:
+        writes = [rf"activate(?:ForEveryone)?\(\s*{key}(?:\s*,\s*true)?"]
+    pin = re.compile(
+        rf"{_PENNANT}(?:{_BALANCED}->\s*)?(?:{'|'.join(writes)}|define\(\s*{key}\s*,\s*(?:{_PHP_ANSWER})?{removed})\s*,?\s*\)"
+    )
+    return [
+        (node.start_point[0] + 1, " ".join(_text(node, data).split()), _php_hook_of(node, data) is not None)
+        for node in _walk(root)
+        if node.type in ("scoped_call_expression", "member_call_expression")
+        and pin.fullmatch(_text(node, data)) is not None
+        and _php_test_code(node, data)
+        and _php_hook_of(node, data, _PHP_AFTER_HOOKS) is None
+    ]
+
+
+def _pennant_holder(statement: Node, data: bytes) -> Node | None:
+    """The test ``statement`` sits in, else the before-hook."""
+    node = statement.parent
+    while node is not None and _php_test(node, data) is None:
+        node = node.parent
+    return node if node is not None else _php_hook_of(statement, data)
+
+
+def _resolve_php(
+    source: str,
+    flag_key: str,
+    treatment: bool,
+    key_texts: frozenset[str] = frozenset(),
+    pin_kept: bool = False,
+    accessors: tuple[str, ...] = (),
+) -> tuple[str, list[Removal]]:
+    """:func:`resolve` for PHP. A test states its branch through Laravel
+    Pennant, ``Feature::activate('k');``, or through a mock taking the real
+    call (:func:`_php_mock_patterns`). A ``Feature::define``
+    of the kept value goes too; one of the removed value is left, since it is
+    as often a test's setting for something else as the branch it tests.
+
+    ``key_texts`` are the key's other spellings here: a feature class
+    (``Voucher::class``), a constant or enum case of another file. With
+    ``pin_kept`` a read of the key outlives the run, so a statement setting the
+    kept value stays."""
+    pennant = re.search(r"\bFeature::(?:(?:de)?activate|define)", source) is not None
+    if not pennant and not _php_mocks_a_read(source, accessors):
         return source, []
     profile = _PROFILES["php"]
     data = source.encode("utf-8")
     root = profile.parse(source, "php")
-    key = _key(flag_key, [k.name for k in key_const.key_consts(root, data, "php", flag_key)])
-    mention = re.compile(rf"\bFeature::(?:de)?activate\w*\(\s*{key}")
-    pattern = re.compile(
-        rf"\\?(?:\w+\\)*Feature::(?P<value>activate|deactivate)(?:ForEveryone)?\(\s*{key}(?:\s*,\s*true)?\s*\)"
+    key = _pennant_key(root, data, flag_key, key_texts)
+    define = rf"{_PENNANT}define\(\s*{key}\s*,\s*(?:{_PHP_ANSWER})?(?P<value>{'true' if treatment else 'false'})\s*,?\s*\)"
+    pattern = (
+        STUB,
+        re.compile(rf"{_PENNANT}(?P<value>activate|deactivate)(?:ForEveryone)?\(\s*{key}(?:\s*,\s*true)?\s*,?\s*\)"),
     )
+    patterns = [pattern, (STUB, re.compile(define))]
+    write = re.compile(rf"\bFeature::(?:de)?activate\w*\(\s*{key}")
+    defined = re.compile(rf"{define}\s*;")
+    scoped = re.compile(rf"->\s*{'activate' if treatment else 'deactivate'}\(\s*{key}")
+
+    def states(statement: Node) -> bool:
+        text = _text(statement, data)
+        if write.search(text) is not None:
+            return True
+        if defined.search(text) is None:
+            return False
+        # Beside another write of the key, that one decides the test.
+        holder = _pennant_holder(statement, data)
+        return holder is None or write.search(_text(holder, data)) is None
+
     statements = [
         s
-        for s in _statements(root, data, profile, lambda text: mention.search(text) is not None)
-        if _php_test_code(s, data)
+        for s in _statements(root, data, profile, lambda text: write.search(text) or defined.search(text))
+        if states(s) and _php_test_code(s, data)
     ]
-    decided, extra = _php_pinned_hooks(statements, data, pattern, treatment)
+    mocks = _php_mock_patterns(_reads("php", accessors, source), key)
+    doubles = [
+        s
+        for s in _statements(root, data, profile, lambda text: _php_mocks_a_read(text, accessors))
+        if _recognise(_text(s, data), mocks)[0] is not None
+    ]
+    decided, extra = _php_pinned_hooks(statements, data, patterns, treatment, scoped, pin_kept)
+    if pin_kept:
+        statements = _pennant_removed_only(statements, data, patterns, treatment)
     # What the hooks' tests hold is judged with them, not again.
     gone = [(a, b) for a, b, r in extra if r.kind == TEST]
     held = {s.id for s in decided} | {
         s.id for s in statements if any(a <= s.start_byte and s.end_byte <= b for a, b in gone)
     }
-    statements = [s for s in statements if s.id not in held]
-    return _apply(source, "php", profile, root, data, statements, [(STUB, pattern)], treatment, extra)
+    # A test that also sets the kept value for one scope runs both branches.
+    statements = [s for s in statements if s.id not in held and not _runs_both(s, data, patterns, treatment, scoped)]
+    doubles = [s for s in doubles if not any(a <= s.start_byte and s.end_byte <= b for a, b in gone)]
+    return _apply(source, "php", profile, root, data, statements + doubles, patterns + mocks, treatment, extra)
+
+
+#: What follows a call a PHP mocking library took: Prophecy's (and PhpSpec's)
+#: promises and predictions, Mockery's and Phake's answers and counts.
+_PHP_MOCKED = r"(?:should(?:Not)?(?:Be|HaveBeen)Called\w*|will\w*|thenReturn\w*|thenThrow\w*|thenAnswer\w*|thenCallParent|and[A-Z]\w*)"
+#: A mock in a variable or a property; never ``$this``, the object a PhpSpec
+#: example describes.
+_PHP_HOLDER = r"\$(?:this\s*->\s*|(?!this\b))\w+"
+
+
+def _php_mock_patterns(reads: str, key: str) -> list[tuple[str, re.Pattern[str]]]:
+    """The PHP libraries that stub by taking the REAL call, which the engine
+    would fold: Prophecy, on its own or in PhpSpec
+    (``$m->isOn('k')->shouldBeCalled()->willReturn(true);``), Phake
+    (``Phake::when($m)->isOn('k')->thenReturn(true);``) and Mockery's
+    ``allows()``/``expects()`` (``$m->allows()->isOn('k')->andReturn(true);``)."""
+    read = rf"\s*->\s*(?:{reads})\s*\(\s*{key}\s*{_TAIL}"
+    expected = r"(?:\s*->\s*should(?:Not)?(?:Be|HaveBeen)Called\w*\(\s*\d*\s*\))"
+    counted = r"(?:\s*->\s*(?:once|twice|zeroOrMoreTimes|never|atLeast|atMost|byDefault|ordered)\(\s*\)|\s*->\s*times\(\s*\d+\s*\))"
+    phake = r"\\?(?:\w+\\)*Phake\s*::\s*"
+    # Said not to be called: what it would answer decides nothing.
+    not_called = r"\s*->\s*should(?:Not(?:Be|HaveBeen)Called\(\s*\)|(?:Be|HaveBeen)CalledTimes\(\s*0\s*\))"
+    never = r"\s*->\s*(?:never\(\s*\)|times\(\s*0\s*\))"
+    promised = r"(?:\s*->\s*willReturn\(\s*(?:true|false)\s*\))?"
+    answered = r"(?:\s*->\s*andReturns?\(\s*(?:true|false)\s*\))?"
+    double = rf"{_PHP_HOLDER}\s*->\s*(?:allows|expects)\(\s*\){read}"
+    return [
+        (kind, re.compile(pattern))
+        for kind, pattern in (
+            (VERIFICATION, rf"{_PHP_HOLDER}{read}{promised}{not_called}{promised}"),
+            (VERIFICATION, rf"{double}{counted}*{answered}{never}{counted}*{answered}"),
+            (STUB, rf"{_PHP_HOLDER}{read}{expected}*\s*->\s*willReturn\(\s*{_BOOL}\s*\){expected}*"),
+            (VERIFICATION, rf"{_PHP_HOLDER}{read}{expected}+(?P<called>)"),
+            (STUB, rf"{phake}when\(\s*{_PHP_HOLDER}\s*\){read}\s*->\s*thenReturn\(\s*{_BOOL}\s*\)"),
+            (VERIFICATION, rf"{phake}verify\(\s*{_PHP_HOLDER}\s*,\s*{phake}(?:never\(\s*\)|times\(\s*0\s*\))\s*\){read}"),
+            (VERIFICATION, rf"{phake}verify\(\s*{_PHP_HOLDER}(?:\s*,{_BALANCED})?\s*\){read}(?P<called>)"),
+            (
+                STUB,
+                rf"{double}{counted}*\s*->\s*andReturns?\(\s*{_BOOL}\s*\){counted}*",
+            ),
+            (VERIFICATION, rf"{double}{counted}*(?P<unanswered>)"),
+            (VERIFICATION, rf"{_PHP_HOLDER}\s*->\s*shouldNotHaveReceived\(\s*\){read}{counted}*"),
+            (VERIFICATION, rf"{_PHP_HOLDER}\s*->\s*shouldHaveReceived\(\s*\){read}{counted}*(?P<called>)"),
+        )
+    ]
+
+
+def php_calls_before_reads(source: str, flag_key: str, accessors: tuple[str, ...], key_texts: Iterable[str] = ()) -> set[str]:
+    """The methods ``source`` calls on the way to a read of the flag:
+    ``setUser`` in ``$this->manager->setUser($user)->isOn('k')``."""
+    reads = re.compile(_reads("php", accessors, source))
+    data = source.encode("utf-8")
+    root = _PROFILES["php"].parse(source, "php")
+    key = re.compile(rf"\(\s*{_pennant_key(root, data, flag_key, key_texts)}")
+    found: set[str] = set()
+    for node in _walk(root):
+        name = node.child_by_field_name("name") if node.type == "member_call_expression" else None
+        arguments = node.child_by_field_name("arguments") if name is not None else None
+        if arguments is None or reads.fullmatch(_text(name, data)) is None or key.match(_text(arguments, data)) is None:
+            continue
+        target = node.child_by_field_name("object")
+        while target is not None and target.type == "member_call_expression":
+            found.add(_text(target.child_by_field_name("name"), data))
+            target = target.child_by_field_name("object")
+    return found
+
+
+def php_predictions_left(source: str, removed: Iterable[str], methods: set[str]) -> list[tuple[int, str]]:
+    """``(line, call)`` for each expectation left in ``source`` that one of
+    ``methods`` is called on a mock whose stub or verification of the read is
+    among the ``removed`` statements, or that hands that mock out: with the
+    read gone, nothing may call it. An expectation of no call, or a Mockery
+    stub without a count, cannot fail so."""
+    holders = {"".join(m.group(0).split()) for text in removed if (m := re.search(_PHP_HOLDER, text)) is not None}
+    if not holders or not methods:
+        return []
+    data = source.encode("utf-8")
+    holder, names = rf"(?P<holder>{_PHP_HOLDER})\s*", "|".join(re.escape(m) for m in sorted(methods))
+    named = rf"\(\s*[\"'](?:{names})[\"']"
+    called = rf"->\s*(?:{names})\s*\("
+    counted = r"\).*->\s*(?:once|twice|times|atLeast)\("
+    expected = [
+        re.compile(pattern, re.DOTALL)
+        for pattern in (
+            rf"{holder}{called}{_BALANCED}\).*->\s*should(?:Be|HaveBeen)Called",
+            rf"{holder}->\s*(?:expects|shouldHaveReceived)\(\s*\)\s*{called}",
+            rf"{holder}->\s*(?:expects|shouldHaveReceived){named}",
+            rf"{holder}->\s*allows\(\s*\)\s*{called}{_BALANCED}{counted}",
+            rf"{holder}->\s*(?:allows|shouldReceive){named}{counted}",
+            rf"\\?(?:\w+\\)*Phake\s*::\s*verify\(\s*{holder}(?:,{_BALANCED})?\)\s*{called}",
+        )
+    ]
+    no_call = re.compile(r"(?:\bnever|\bzeroOrMoreTimes)\(\s*\)|[tT]imes\(\s*0\s*\)")
+    given = re.compile(rf"->\s*(?:willReturn|andReturns?)\(\s*(?P<holder>{_PHP_HOLDER})\s*(?:->\s*reveal\(\s*\)\s*)?\)")
+    found = []
+    profile = _PROFILES["php"]
+    for node in _statements(profile.parse(source, "php"), data, profile, lambda text: re.search(rf"\b(?:{names})\b", text) is not None):
+        if node.type != "expression_statement":
+            continue
+        text = _code_only(_text(node, data))
+        match = next((m for p in expected if (m := p.match(text)) is not None), None)
+        if match is None or no_call.search(text) is not None or not _php_test_code(node, data):
+            continue
+        if any("".join(m.group("holder").split()) in holders for m in (match, given.search(text)) if m is not None):
+            found.append((node.start_point[0] + 1, " ".join(_text(node, data).split()).rstrip(";")))
+    return found
+
+
+def _php_holder(statement: Node, data: bytes) -> Node:
+    """The test ``statement`` sits in, else its hook, its method or function,
+    or the file."""
+    holder = _pennant_holder(statement, data) or statement.parent
+    while holder.parent is not None and holder.type not in ("method_declaration", "function_definition", "expression_statement"):
+        holder = holder.parent
+    if holder.type == "expression_statement" and _php_test(holder, data) is None and _php_hook_of(statement, data) != holder:
+        while holder.parent is not None and holder.type not in ("method_declaration", "function_definition"):
+            holder = holder.parent
+    return holder
+
+
+def php_tests_losing_mocks(
+    before: str, after: str, removed: Iterable[str], flag_key: str, treatment: bool, accessors: tuple[str, ...],
+    key_texts: Iterable[str], survivor: str | None,
+) -> list[tuple[int, str, str]]:
+    """``(line in ``after``, removed line, why)``, once for each test, hook or
+    helper still in ``after`` that lost one of the ``removed`` mock lines and
+    may fail for it: ``survivor`` still mentions the flag, so a read may reach
+    the mock; or the mock never answered the read, so what it ran was the off
+    branch."""
+    data = before.encode("utf-8")
+    root = _PROFILES["php"].parse(before, "php")
+    key, reads = _pennant_key(root, data, flag_key, key_texts), _reads("php", accessors, before)
+    patterns, gone = _php_mock_patterns(reads, key), set(removed)
+    other = rf"(?!\s*{key})\s*(?:[\"']|\\?(?:\w+\\)*\w+\s*::\s*\w+\b(?!\s*\())"
+    answers = r"[^;]*->\s*(?:will|then|and[A-Z])\w*\("
+    answer = re.compile(
+        rf"->\s*(?:{reads})\s*\((?!{other}){answers}|[\"'](?:{reads})[\"'](?![^;]*\bwith\({other}){answers}"
+    )
+    tests = [n for n in _walk(root) if _php_test(n, data) is not None]
+    rest = bytearray(data)
+    for test in tests:
+        rest[test.start_byte : test.end_byte] = b" " * (test.end_byte - test.start_byte)
+    shared = answer.search(_code_only(rest.decode("utf-8", "replace"))) is not None
+
+    lost: dict[int, tuple[Node, str, str]] = {}
+    for statement in _statements(root, data, _PROFILES["php"], lambda text: _php_mocks_a_read(text, accessors)):
+        text = " ".join(_text(statement, data).split())
+        kind, _, groups = _recognise(_text(statement, data), patterns)
+        if kind is None or text not in gone:
+            continue
+        holder = _php_holder(statement, data)
+        silent = groups.get("unanswered") is not None or (treatment and groups.get("called") is not None)
+        if silent and not shared and answer.search(_code_only(_text(holder, data))) is None:
+            why = "this line was removed; the mock gave the read no answer, which counted as off"
+        elif survivor is not None:
+            why = f"this line was removed, but {survivor} still names the flag and may need it"
+        else:
+            continue
+        lost.setdefault(holder.id, (holder, text.rstrip(";"), why))
+
+    def name(node: Node, source: bytes) -> str | None:
+        if node.type in ("method_declaration", "function_definition"):
+            return _text(node.child_by_field_name("name"), source)
+        call = node.named_children[0] if node.type == "expression_statement" and node.named_children else None
+        if call is None or call.type != "function_call_expression":
+            return None
+        return _php_test(node, source) or _text(call.child_by_field_name("function"), source)
+
+    now = after.encode("utf-8")
+    left: dict[str | None, list[Node]] = {}
+    for node in _walk(_PROFILES["php"].parse(after, "php")):
+        left.setdefault(name(node, now), []).append(node)
+    was: dict[str | None, list[int]] = {}
+    for node in _walk(root):
+        was.setdefault(name(node, data), []).append(node.id)
+    found = []
+    for holder, text, why in lost.values():
+        called = name(holder, data)
+        same = left.get(called, []) if called is not None else []
+        if not same:
+            if _php_test(holder, data) is None:
+                found.append((1, text, why))  # the file itself, or a hook deleted with it
+            continue
+        index = was[called].index(holder.id) if len(was[called]) == len(same) else 0
+        found.append((same[index].start_point[0] + 1, text, why))
+    return found
+
+
+def _php_mocks_a_read(text: str, accessors: tuple[str, ...]) -> bool:
+    return re.search(
+        rf"->\s*(?:{_reads('php', accessors, text)})\s*\([^;]*->\s*{_PHP_MOCKED}\s*\("
+        rf"|\bPhake\s*::\s*(?:when|verify)\b|->\s*(?:should(?:Not)?HaveReceived|allows|expects)\(\s*\)\s*->",
+        text,
+    ) is not None
+
+
+def php_mocks_left(source: str, flag_key: str, accessors: tuple[str, ...], key_texts: Iterable[str] = ()) -> list[str]:
+    """Each statement of ``source`` that hands a mocking library the read of
+    the flag, or chains a PhpSpec matcher on it (``$this->isOn('k')->shouldBe(true)``):
+    the fold would leave ``true->willReturn(true)``, which is no PHP."""
+    reads = _reads("php", accessors, source)
+    if not re.search(rf"->\s*(?:{reads})\s*\(", source):
+        return []
+    data = source.encode("utf-8")
+    root = _PROFILES["php"].parse(source, "php")
+    key = _pennant_key(root, data, flag_key, key_texts)
+    read = re.compile(rf"(?:{reads})\s*\(\s*{key}\s*{_TAIL}")
+    entry = re.compile(r"\bPhake\s*::\s*(?:when|verify)\w*\(|->\s*(?:allows|expects|shouldHaveReceived|shouldNotHaveReceived)\(\s*\)$")
+    mocked = re.compile(rf"(?:{_PHP_MOCKED}|should\w+)")
+    left: dict[int, str] = {}
+    for node in _walk(root):
+        if node.type != "member_call_expression":
+            continue
+        name, target, outer = node.child_by_field_name("name"), node.child_by_field_name("object"), node.parent
+        if name is None or target is None or read.fullmatch(data[name.start_byte : node.end_byte].decode("utf-8")) is None:
+            continue
+        chained = outer.child_by_field_name("name") if outer is not None and outer.type == "member_call_expression" else None
+        if entry.search(_text(target, data)) or (chained is not None and mocked.fullmatch(_text(chained, data))):
+            while outer is not None and outer.type in ("member_call_expression", "scoped_call_expression"):
+                node, outer = outer, outer.parent
+            left[node.start_byte] = " ".join(_text(node, data).split())
+    return list(left.values())
+
+
+def _runs_both(
+    statement: Node,
+    data: bytes,
+    patterns: list[tuple[str, re.Pattern[str]]],
+    treatment: bool,
+    scoped: re.Pattern[str],
+) -> bool:
+    """Whether ``statement`` sets the removed value in a test that sets the
+    kept one for a scope: ``Feature::for($user)->activate('k')``."""
+    value = _recognise(_text(statement, data), patterns)[1]
+    holder = _pennant_holder(statement, data)
+    return (
+        value == ("false" if treatment else "true")
+        and holder is not None
+        and scoped.search(_text(holder, data)) is not None
+    )
+
+
+def _pennant_removed_only(
+    statements: list[Node], data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool
+) -> list[Node]:
+    """The writes of each test or hook that sets the removed value: where only
+    the kept one is set, the line stays."""
+    removed = "false" if treatment else "true"
+
+    def holder(statement: Node) -> int:
+        return (_pennant_holder(statement, data) or statement).id
+
+    holders = {holder(s) for s in statements if _recognise(_text(s, data), patterns)[1] == removed}
+    return [s for s in statements if holder(s) in holders]
 
 
 def _ruby_emptied_hooks(lines: list[tuple[Node, str]], data: bytes) -> list[tuple[Node, str]]:
@@ -2945,7 +3368,8 @@ def resolve(
     any other receiver, or one this cannot type, is no recognised stub.
 
     ``pin_kept`` (C#, the key's doubles): a stub line that would go stays,
-    answering the kept literal (:func:`_pinned_stub`).
+    answering the kept literal (:func:`_pinned_stub`). PHP: a Pennant statement
+    setting the kept value stays as it is.
 
     ``independent`` (TypeScript and JavaScript): the file is one the customer
     named in ``independent-test-files`` (:func:`ts_isolation.independent`).
@@ -2969,7 +3393,7 @@ def resolve(
     if wrapper is not None and language == "ruby":
         return _resolve_ruby_wrappers(source, language, treatment, wrapper, targets or {})
     if wrapper is None and language == "php":
-        return _resolve_pennant(source, flag_key, treatment)
+        return _resolve_php(source, flag_key, treatment, key_texts, pin_kept, accessors)
     if wrapper is None and language == "ruby":
         return _resolve_flipper(source, flag_key, treatment, accessors, key_texts)
     if wrapper is None and language == "python":

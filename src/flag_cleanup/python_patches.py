@@ -101,6 +101,44 @@ def _value(call: Node) -> bool | None:
     return _LITERALS[answer.type]
 
 
+@dataclass
+class DeletedClass:
+    """What a :data:`mock_stubs.TEST_CLASS` row says of a class deleted whole."""
+
+    name: str
+    #: Its tests, a nested class's as ``Inner.test_x``.
+    tests: list[str] = field(default_factory=list)
+    #: Those of ``tests`` that set the kept value themselves.
+    kept: list[str] = field(default_factory=list)
+    #: Tests a base class defines, as ``Mixin.test_x``.
+    inherited: list[str] = field(default_factory=list)
+    #: Bases whose tests could not be looked up.
+    unread: list[str] = field(default_factory=list)
+
+    def row(self) -> str:
+        groups = {"test": self.tests, "kept": self.kept, "inherited": self.inherited, "unread": self.unread}
+        return "\n".join([self.name, *(f"{kind}\t{name}" for kind, names in groups.items() for name in names)])
+
+    @classmethod
+    def of(cls, row: str) -> DeletedClass:
+        name, *rest = row.split("\n")
+        found: dict[str, list[str]] = {"test": [], "kept": [], "inherited": [], "unread": []}
+        for line in rest:
+            kind, _, text = line.partition("\t")
+            found[kind].append(text)
+        return cls(name, found["test"], found["kept"], found["inherited"], found["unread"])
+
+
+def _label(node: Node, name: str, within: Node | None = None) -> str:
+    """A test's name behind the classes around it (``Outer.Inner.test_x``), up to ``within``."""
+    parts, current = [name], node.parent
+    while current is not None and (within is None or current.id != within.id):
+        if current.type == "class_definition":
+            parts.append(_text(current.child_by_field_name("name")))
+        current = current.parent
+    return ".".join(reversed(parts))
+
+
 def _test_of(node: Node, name: str) -> _Test:
     outer = node.parent if node.parent is not None and node.parent.type == "decorated_definition" else node
     return _Test(node, name, outer)
@@ -339,7 +377,7 @@ def resolve(
             continue
         if values == {not treatment}:
             deleted.append(test)
-            removals.append(Removal(TEST, test.name))
+            removals.append(Removal(TEST, _label(test.node, test.name)))
             continue
         kept = _kept_edits(test, data)
         if kept is not None and not _overlap(kept[0]):

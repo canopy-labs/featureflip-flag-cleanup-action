@@ -23,7 +23,9 @@ wherever the call can see: an assignment, a parameter, a ``def``, a loop or
 ``with`` target at module level, in a function or lambda around the call, or in
 the class body the call sits in directly (a method does not see class-level
 names), an import of the name from elsewhere, or a ``*`` import anywhere in the
-file makes it unresolved. A relative import is never resolved.
+file makes it unresolved. A relative import is never resolved by itself; beside an
+absolute one it must name the same module, unless the call cannot see it. What
+sits under ``if TYPE_CHECKING:`` never runs, when that is ``typing``'s name.
 
 TypeScript and JavaScript entries (``src/lib/features#isOn``) are
 :mod:`flag_cleanup.ts_trusted_reads`'s.
@@ -32,14 +34,20 @@ TypeScript and JavaScript entries (``src/lib/features#isOn``) are
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from tree_sitter import Node
 
-#: Node types whose named children are binding targets wherever they appear.
+#: Node types that pass a target on: what holds one is a target when the node is.
 _TARGET_HOLDERS = frozenset(
-    {"pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern", "parenthesized_list_splat"}
+    {
+        "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern", "parenthesized_list_splat",
+        # The grammar reads a `with` target as an expression, and wraps a `type` statement's name.
+        "as_pattern_target", "tuple", "list", "list_splat", "expression_list", "parenthesized_expression", "type",
+    }
 )
-#: (parent type, field) pairs whose subtree binds the names in it.
+#: (parent type, field) pairs whose subtree is written. The one list of what writes a name
+#: (:func:`_may_bind`) or an attribute (:mod:`flag_cleanup.python_sdk_modules`).
 _BINDING_FIELDS = (
     ("assignment", "left"),
     ("augmented_assignment", "left"),
@@ -71,6 +79,20 @@ def _field_of(node: Node) -> str | None:
     return None
 
 
+def _is_target(node: Node) -> bool:
+    """Whether an expression (a name, ``x.name``) is written or deleted where it stands: a
+    target of an assignment (annotated, augmented, unpacked), a loop, a comprehension, a
+    ``with`` or a ``del``. The object of ``x.name = …`` is only read."""
+    while node.parent is not None:
+        parent = node.parent
+        if parent.type == "delete_statement" or (parent.type, _field_of(node)) in _BINDING_FIELDS:
+            return True
+        if parent.type not in _TARGET_HOLDERS:
+            return False
+        node = parent
+    return False
+
+
 def _may_bind(identifier: Node) -> bool:
     """Whether an identifier occurrence is, or may be, a binding of its name (a superset:
     anything inside a parameter list or an import, say, counts)."""
@@ -81,21 +103,7 @@ def _may_bind(identifier: Node) -> bool:
         if ancestor.type in _BINDING_ANCESTORS and not (ancestor.type == "except_clause" and child.type == "block"):
             return True
         child, ancestor = ancestor, ancestor.parent
-    node = identifier
-    while node.parent is not None:
-        parent = node.parent
-        field = _field_of(node)
-        if (parent.type, field) in _BINDING_FIELDS:
-            return True
-        if parent.type in _TARGET_HOLDERS or (parent.type in ("tuple", "list", "parenthesized_expression", "expression_list") and node.type != "call"):
-            node = parent
-            continue
-        if parent.type == "attribute" and field == "object":
-            return False  # `name.x = …` writes an attribute, not the name
-        if parent.type == "subscript" and field == "value":
-            return False
-        return False
-    return False
+    return _is_target(identifier)
 
 
 def _import_binding(statement: Node, name: str) -> str | None:
@@ -127,6 +135,177 @@ def _import_binding(statement: Node, name: str) -> str | None:
             elif child.type == "dotted_name" and _text(child).split(".")[0] == name:
                 return name
     return None
+
+
+def _relative_binding(statement: Node, name: str) -> tuple[Node, int, list[str]] | None:
+    """For a ``from .a import b as name``: where it binds ``name``, how many dots it starts
+    with and the path after them (``["a", "b"]``); None for any other statement."""
+    from flag_cleanup.wrapper_python import _text
+
+    module = statement.child_by_field_name("module_name")
+    if statement.type != "import_from_statement" or module is None or module.type != "relative_import":
+        return None
+    for child in statement.children_by_field_name("name"):
+        aliased = child.type == "aliased_import"
+        bound, real = (child.child_by_field_name(f) for f in ("alias", "name")) if aliased else (child, child)
+        if bound is not None and real is not None and _text(bound) == name:
+            spelled = "".join(_text(module).split())
+            after = spelled.lstrip(".")
+            return bound, len(spelled) - len(after), [*(after.split(".") if after else ()), _text(real)]
+    return None
+
+
+def _same_module(path: str | None, dots: int, after: list[str], absolute: str) -> bool:
+    """Whether a relative import in the file at ``path`` names what the absolute ``absolute``
+    does: the directory it starts from, followed by ``after``, ends in that dotted path, and
+    what is left is a directory imports may start from (no package, or the project's root)."""
+    from pathlib import Path
+
+    if path is None:
+        return False
+    directory = Path(path).resolve().parent
+    for _ in range(dots - 1):
+        directory = directory.parent
+    spelled, wanted = [*directory.parts, *after], absolute.split(".")
+    # The package a relative import starts from is in the absolute path too: no import starts inside it.
+    if len(wanted) <= len(after) or len(spelled) <= len(wanted) or spelled[-len(wanted):] != wanted:
+        return False
+    root = Path(*spelled[: -len(wanted)])
+    return not (root / "__init__.py").exists() or (root / "manage.py").exists() or (root / ".git").exists()
+
+
+def _package_rebinds(directory: Any, name: str) -> bool:
+    """Whether the package at ``directory`` may bind ``name`` to something other than its module
+    of that name: ``from . import features`` reads the package's attribute first."""
+    from flag_cleanup.wrapper_python import _read, _text, _walk, parse
+
+    init = directory / "__init__.py"
+    if not init.is_file():
+        return False
+    text = _read(str(init))
+    root = None if text is None else parse(text)
+    if root is None or root.has_error:
+        return True
+    module = [*directory.parts, name]
+    for node in _walk(root):
+        if node.type == "wildcard_import":
+            return True
+        if node.type != "identifier" or not _may_bind(node) or _binding_scope(node) is not None and not _global(node):
+            continue
+        if _text(node) == "__getattr__":
+            return True
+        if _text(node) != name:
+            continue
+        statement = node.parent
+        while statement is not None and statement.type not in ("import_statement", "import_from_statement"):
+            statement = statement.parent
+        if statement is None:
+            return True
+        target, relative = _import_binding(statement, name), _relative_binding(statement, name)
+        if target is not None and module[-len(target.split(".")):] != target.split("."):
+            return True
+        if relative is not None and relative[1:] != (1, [name]):
+            return True
+    return False
+
+
+def _global(node: Node) -> bool:
+    return node.parent is not None and node.parent.type == "global_statement"
+
+
+def _same_file(path: str | None, dots: int, after: list[str], absolute: str) -> bool:
+    """Whether a relative import in the file at ``path`` and the absolute ``absolute`` load the
+    same file of the checkout, for an import root :func:`_same_module` does not accept: the
+    file's own directory (``from features import has`` beside ``from .features import has``, a
+    file run as a script or as a module of its package), or one above it that is a package.
+    No other directory an import may start from may hold a file the absolute one could load,
+    and the package a bare ``from . import x`` reads must not bind ``x`` itself."""
+    from pathlib import Path
+
+    from flag_cleanup import python_sdk_modules, source_index
+
+    if path is None:
+        return False
+    file = Path(path).resolve()
+    repo_dir = str(file.parent)
+    top = Path(source_index.checkout_root(repo_dir)).resolve()
+    directory = file.parent
+    for _ in range(dots - 1):
+        directory = directory.parent
+    spelled, wanted = [*directory.parts, *after], absolute.split(".")
+    if len(spelled) <= len(wanted) or spelled[-len(wanted):] != wanted:
+        return False
+    above = {d for d in file.parents if d == top or top in d.parents}
+    root = Path(*spelled[: -len(wanted)])
+    if root not in above or (len(after) == 1 and _package_rebinds(directory, after[0])):
+        return False
+    # The last name is a module, or a name in the module before it.
+    names = [n for n in (wanted, wanted[:-1]) if n]
+
+    def loaded(start: Path) -> set[Path]:
+        places = [start.joinpath(*n) for n in names]
+        return {f for p in places for f in (p.with_name(p.name + ".py"), p / "__init__.py") if f.is_file()}
+
+    modules = python_sdk_modules._modules(repo_dir)
+    ours = loaded(root)
+    others = {Path(f) for n in names for f in modules.find(".".join(n))}
+    others = others.union(*(loaded(d) for d in above | python_sdk_modules._project_roots(repo_dir)))
+    return bool(ours) and others <= ours
+
+
+_TYPE_CHECKING = frozenset({"typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"})
+
+
+def _is_type_checking(condition: Node) -> bool:
+    """Whether an ``if``'s condition is ``typing.TYPE_CHECKING``, which is ``False`` when the
+    code runs: every binding of the name it reads is an import of it (or of ``typing`` or
+    ``typing_extensions``), or a module-level assignment of ``False``."""
+    from flag_cleanup.wrapper_python import _text, _walk
+
+    parts = _dotted(condition)
+    if parts is None or parts[-1] != "TYPE_CHECKING":
+        return False
+    root = condition
+    while root.parent is not None:
+        root = root.parent
+    name, bound = parts[0], False
+    for node in _walk(root):
+        if node.type == "wildcard_import":
+            return False
+        if node.type == "attribute" and _text(node.child_by_field_name("attribute")) == "TYPE_CHECKING" and _is_target(node):
+            return False  # `typing.TYPE_CHECKING = True`
+        if node.type != "identifier" or _text(node) != name or not _may_bind(node) or not _shadows(node, condition):
+            continue
+        statement = node.parent
+        while statement is not None and statement.type not in ("import_statement", "import_from_statement"):
+            statement = statement.parent
+        if statement is None:
+            assignment = node.parent
+            value = assignment.child_by_field_name("right") if assignment.type == "assignment" else None
+            if len(parts) > 1 or value is None or value.type != "false" or _scope(node) is not None:
+                return False
+        else:
+            target = _import_binding(statement, name)
+            if target is None:
+                if _relative_binding(statement, name) is not None:
+                    return False
+                continue  # `from typing import Any` binds no `typing`
+            if ".".join([target, *parts[1:]]) not in _TYPE_CHECKING:
+                return False
+        bound = True
+    return bound
+
+
+def _only_for_types(node: Node) -> bool:
+    """Whether a binding sits in the body of an ``if TYPE_CHECKING:``, which never runs."""
+    child, parent = node, node.parent
+    while parent is not None:
+        if parent.type == "if_statement" and _field_of(child) == "consequence":
+            condition = parent.child_by_field_name("condition")
+            if condition is not None and _is_type_checking(condition):
+                return True
+        child, parent = parent, parent.parent
+    return False
 
 
 _SCOPES = frozenset(
@@ -178,13 +357,15 @@ def _shadows(identifier: Node, call: Node) -> bool:
     return False
 
 
-def _resolved_head(root: Node, name: str, call: Node) -> str | None:
+def _resolved_head(root: Node, name: str, call: Node, path: str | None = None) -> str | None:
     """What ``name`` read at ``call`` is bound to: the path of its one import, or None when
     a binding of the name another way may be what the call reads, the file imports it
-    from two places, or it star-imports anything."""
+    from two places, or it star-imports anything. A relative import the call may read must
+    name, from the file at ``path``, the module the absolute one does."""
     from flag_cleanup.wrapper_python import _text, _walk
 
     bound: set[str] = set()
+    relative: list[tuple[int, list[str]]] = []
     for node in _walk(root):
         if node.type == "wildcard_import":
             return None
@@ -192,15 +373,23 @@ def _resolved_head(root: Node, name: str, call: Node) -> str | None:
             target = _import_binding(node, name)
             if target is not None:
                 bound.add(target)
+            elif (found := _relative_binding(node, name)) is not None:
+                where, dots, after = found
+                if _shadows(where, call) and not _only_for_types(node):
+                    relative.append((dots, after))
             continue
         if node.type == "identifier" and _text(node) == name and _may_bind(node):
             parent = node.parent
             while parent is not None and parent.type not in ("import_statement", "import_from_statement"):
                 parent = parent.parent
-            if parent is None and _shadows(node, call):
+            if parent is None and _shadows(node, call) and not _only_for_types(node):
                 return None  # another binding of the name the call may read
     # `import a.x` and `import a.y` both bind `a` to the package `a`: one binding.
-    return bound.pop() if len(bound) == 1 else None
+    if len(bound) != 1:
+        return None
+    absolute = bound.pop()
+    same = all(_same_module(path, d, after, absolute) or _same_file(path, d, after, absolute) for d, after in relative)
+    return absolute if same else None
 
 
 def _dotted(node: Node) -> list[str] | None:
@@ -221,20 +410,20 @@ def _dotted(node: Node) -> list[str] | None:
     return list(reversed(parts))
 
 
-def python_qualified(call: Node, root: Node, memo: dict[str, str | None]) -> str | None:
+def python_qualified(call: Node, root: Node, path: str | None = None) -> str | None:
     """The qualified name a Python call's callee resolves to through the module's
     imports, or None."""
     function = call.child_by_field_name("function")
-    return None if function is None else _qualified(function, call, root)
+    return None if function is None else _qualified(function, call, root, path)
 
 
-def _qualified(function: Node, call: Node, root: Node) -> str | None:
-    """The qualified name ``function``, read at ``call``, resolves to, or None."""
+def _qualified(function: Node, call: Node, root: Node, path: str | None = None) -> str | None:
+    """The qualified name ``function``, read at ``call`` in the file at ``path``, resolves to, or None."""
     parts = _dotted(function)
     if parts is None:
         return None
     head = parts[0]
-    bound = _resolved_head(root, head, call)
+    bound = _resolved_head(root, head, call, path)
     if bound is None:
         return None
     # `import a.b` binds `a` to the package `a`; `from a import b` binds `b` to `a.b`.
@@ -324,7 +513,6 @@ def python_calls_trusted(
     if root.has_error:
         return False
     names = python_locals.Lazy(path, text)
-    memo: dict[str, str | None] = {}
     seen = False
     for node in _walk(root):
         if node.type != "call":
@@ -343,7 +531,7 @@ def python_calls_trusted(
         ) or any(_hands_key_py(value, key, constants, names) for value in _keyword_values(items))
         if not keyed:
             continue
-        qualified = python_qualified(node, root, memo)
+        qualified = python_qualified(node, root, path)
         if qualified not in trusted or (repo_dir is not None and rebound_elsewhere(repo_dir, qualified)):
             return False
         seen = True
@@ -361,7 +549,7 @@ def python_hand_off_trusted(path: str, spans, trusted: frozenset[str], repo_dir:
     root = parse(text)
     for start, end in spans:
         node = root.descendant_for_point_range(start, end)
-        qualified = _qualified(node, node, root) if node is not None else None
+        qualified = _qualified(node, node, root, path) if node is not None else None
         if qualified not in trusted or rebound_elsewhere(repo_dir, qualified):
             return False
     return True

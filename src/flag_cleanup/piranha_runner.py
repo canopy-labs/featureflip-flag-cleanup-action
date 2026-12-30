@@ -97,6 +97,7 @@ from flag_cleanup import (
     cs_last_yield,
     cs_loose_defaults,
     cs_surviving_reads,
+    php_surviving_reads,
     cs_orphan_usings,
     cs_unread_fields,
     csharp_residue,
@@ -2421,7 +2422,7 @@ def transform_flag(
                     prepass.restore_all()
                 doubles.clear()
                 logger.warning(
-                    "%s still reads flag %r once it is removed, so every test-double stub of the read "
+                    "%s still names flag %r once it is removed, so every test-double stub of the read "
                     "is kept, answering the value the flag keeps",
                     pin.survivor,
                     flag_key,
@@ -2791,7 +2792,7 @@ class _NoReadFolded(Exception):
 
 
 class _PinKeptStubs(Exception):
-    """The run was undone because a C# stub of the kept value went while a
+    """The run was undone because a C# or PHP stub of the kept value went while a
     read of the key survives it: it runs again pinning those stubs."""
 
     def __init__(self, survivor: str) -> None:
@@ -3100,7 +3101,9 @@ def _transform_flag_attempt(
         if go_default.literal == (spec.false_literal if treatment else spec.true_literal):
             go_removed_default = replace(go_default, siblings=go_default.siblings | known_flag_keys)
     deferred_doubles: dict[str, list[str]] = {}
-    if doubles is not None and mock_stubs.covers(language):
+    # PHP's Pennant writes wait for the resolution: one test may spell the key
+    # as a string and as a class, and is judged once, on both.
+    if doubles is not None and mock_stubs.covers(language) and language != "php":
         stub_pass = mock_stubs.Prepass(
             language, flag_key, treatment, accessors, repo_dir=repo_dir if language in ("go", "python", "java", "kt") else None,
             pin_kept=bool(pin_kept) and language == "csharp",
@@ -3365,6 +3368,56 @@ def _transform_flag_attempt(
                     with_const, without_const, treatment=treatment, negated=xconst_negated,
                 )
 
+    # A Pennant test that sets the flag, by the key or through a feature class or
+    # a constant of another file (`Feature::deactivate(Voucher::class);`), which
+    # the resolution has just named. The resolution is then made again: each
+    # such line was a mention keeping the declaration.
+    pennant_texts: dict[str, frozenset[str]] = {}
+    if doubles is not None and language == "php":
+        pennant_texts = _reader_key_texts(resolution, paths)
+        resolved_without = False  # the resolution saw lines gone that are back
+        while True:
+            write_pass = mock_stubs.Prepass(
+                language, flag_key, treatment, accessors, key_texts=pennant_texts, pin_kept=bool(pin_kept)
+            )
+            doubles.append(write_pass)
+            write_pass.apply(paths)
+            if not write_pass.removals and not resolved_without:
+                break
+            # None of these describes a test this has just deleted.
+            declined = contradicting.find_contradicting_entries(paths, language, flag_key, untreated, repo_dir)
+            with rule_synthesis.negating(negated_accessors):
+                with_const, without_const = _partition_by_const_safety(
+                    paths, language, flag_key, gate_accessors, repo_dir=repo_dir,
+                    treatment=treatment, marked=const_marked,
+                )
+            (resolution, reader_paths, reader_const, regained, with_const, without_const) = _resolve_cross_file(
+                repo_dir, language, flag_key, accessors, paths + sibling_readers,
+                with_const, without_const, treatment=treatment, negated=xconst_negated,
+            )
+            if pin_kept or not mock_stubs.pennant_lines(_kept_value_stubs_taken([write_pass], (mock_stubs.STUB,), "php")):
+                break
+            # A mention no fold can reach already says how the question asked
+            # after the engine (:mod:`flag_cleanup.php_surviving_reads`) ends.
+            pin_kept = php_surviving_reads.certain(repo_dir, flag_key, resolution) or ""
+            if not pin_kept:
+                break
+            write_pass.restore_all()
+            doubles.pop()
+            resolved_without = True
+    if language == "php":
+        # A mock taking the real call that is still there would be folded into
+        # `true->willReturn(true)`.
+        reader_texts = _reader_key_texts(resolution, paths)
+        left_mocks = {
+            path: mock_stubs.php_mocks_left(
+                Path(path).read_text(encoding="utf-8", errors="replace"), flag_key,
+                (*accessors, *negated_accessors), reader_texts.get(path, frozenset()),
+            )
+            for path in paths
+        }
+        _refuse_unresolved_doubles({p: texts for p, texts in left_mocks.items() if texts}, spec.display_name, flag_key)
+
     # A test that replaces the module declaring a key constant (`vi.mock` with
     # a factory) reads another key under it: folding the read as this flag's
     # may change what that test exercises. The flag is removed anyway and each
@@ -3546,7 +3599,7 @@ def _transform_flag_attempt(
     # A stub may name the key through a constant of another file, and only
     # the resolution can say that one does. Without this the fold reaches it.
     key_texts = _reader_key_texts(resolution, paths)
-    if doubles is not None and key_texts and mock_stubs.covers(language):
+    if doubles is not None and key_texts and mock_stubs.covers(language) and language != "php":
         stub_pass = mock_stubs.Prepass(
             language, flag_key, treatment, accessors, key_texts=key_texts,
             repo_dir=repo_dir if language in ("go", "python", "java", "kt") else None,
@@ -4873,6 +4926,12 @@ def _transform_flag_attempt(
                 os.path.relpath(summary.path, repo_dir), summary.original_content, summary.content,
                 _grammar_of(summary.path, language),
             ))
+    if doubles is not None and language == "php":
+        bindings = bindings + _pennant_pins_left(
+            summaries, paths, flag_key, treatment, accessors, pennant_texts, repo_dir
+        ) + _php_predictions_left(summaries, doubles, flag_key, accessors, pennant_texts, repo_dir) + _php_mocks_lost(
+            summaries, doubles, flag_key, treatment, accessors, pennant_texts, resolution, repo_dir
+        )
     # A Ruby, PHP or Swift test deleted because those were all it asserted.
     bindings = bindings + removed_state_rows
 
@@ -5312,6 +5371,29 @@ def _transform_flag_attempt(
     # the fold gives every read it took. A stub that cannot be kept so (one
     # spelling no single answer, or the key in a way it cannot respell)
     # refuses.
+    if language == "php" and changed and not reasons and not pin_kept:
+        # The same question of a Pennant line setting the kept value
+        # (:mod:`flag_cleanup.php_surviving_reads`): run again, each stays.
+        if mock_stubs.pennant_lines(_kept_value_stubs_taken(doubles, (mock_stubs.STUB,), "php")):
+            survivor = php_surviving_reads.first(repo_dir, flag_key, resolution)
+            if survivor is not None:
+                _restore(changed)
+                raise _PinKeptStubs(survivor)
+    if language == "php" and changed and not reasons:
+        # A mock's stub cannot stay: the engine folds the call it takes. It
+        # answered this accessor only, so only a call of it left is asked for.
+        taken = _kept_value_stubs_taken(doubles, (mock_stubs.STUB,), "php")
+        mocks = [row for row in taken if row not in mock_stubs.pennant_lines(taken)]
+        survivor = php_surviving_reads.call_left(
+            repo_dir, flag_key, resolution, (*accessors, *negated_accessors)
+        ) if mocks else None
+        if survivor is not None:
+            path, line = mocks[0]
+            reasons[path] = (
+                f"the run would delete `{line}`, a mock's answer of the value the flag keeps, but {survivor} "
+                "still reads the flag through that call: a test reaching it would get no answer. Remove that "
+                "read by hand, then run again"
+            )
     if language == "csharp" and changed and not reasons:
         taken = _kept_value_stubs_taken(doubles, (mock_stubs.STUB,) if pin_kept else _KEPT_VALUE_KINDS)
         if taken:
@@ -8138,18 +8220,143 @@ def _reader_key_texts(
     """Per reader among ``paths``, the argument texts that mean this flag's
     key: ``FlagKeys.NewCheckout``."""
     found: dict[str, frozenset[str]] = {}
-    # C#: a mock setup naming the key (`Setup(x => x.IsEnabled(Keys.X))`) is an
-    # expression tree, no read; the resolution proved what it names all the same.
+    described = _described_key_texts(resolution, paths)
+    for path in paths:
+        resolved = str(Path(path).resolve())
+        spelled = _php_reference_text if path.endswith(".php") else _reference_text
+        texts = {spelled(ref) for ref in resolution.readers.get(resolved, ())} | described.get(path, frozenset())
+        if texts:
+            found[path] = frozenset(texts)
+    return found
+
+
+def _described_key_texts(
+    resolution: cross_file_keys.Resolution, paths: list[str]
+) -> dict[str, frozenset[str]]:
+    """Per file among ``paths``, the key as a test double spells it there. C#: a
+    mock setup naming the key (``Setup(x => x.IsEnabled(Keys.X))``) is an
+    expression tree, no read; PHP: a Pennant write
+    (``Feature::deactivate(Voucher::class)``) is none either. The resolution
+    proved what each names all the same."""
     described: dict[str, set[str]] = {}
     for refusal in resolution.refusals:
         if refusal.described:
             described.setdefault(str(Path(refusal.path).resolve()), set()).add(refusal.described)
-    for path in paths:
-        resolved = str(Path(path).resolve())
-        texts = {_reference_text(ref) for ref in resolution.readers.get(resolved, ())} | described.get(resolved, set())
-        if texts:
-            found[path] = frozenset(texts)
-    return found
+    found = {path: described.get(str(Path(path).resolve())) for path in paths}
+    return {path: frozenset(texts) for path, texts in found.items() if texts}
+
+
+def _pennant_pins_left(
+    summaries,
+    paths: list[str],
+    flag_key: str,
+    treatment: bool,
+    accessors: tuple[str, ...],
+    key_texts: Mapping[str, frozenset[str]],
+    repo_dir: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """A row per line of a kept PHP test that still sets the flag to the
+    removed value (:func:`mock_stubs.pennant_pins_left`), for the customer to
+    run. Only once a read was folded: until then nothing about it changed."""
+    if not any(
+        mock_stubs.folded_a_read(s.original_content, s.content, _grammar_of(s.path, "php"), accessors)
+        for s in summaries
+        if s.original_content != s.content
+    ):
+        return ()
+    texts = {str(Path(path).resolve()): found for path, found in key_texts.items()}
+    held = {str(Path(s.path).resolve()): s for s in summaries}
+    rows = []
+    for path in sorted({str(Path(p).resolve()) for p in paths} | set(held)):
+        summary = held.get(path)
+        if summary is not None and file_deletion.deleted(summary):
+            continue
+        try:
+            source = summary.content if summary is not None else Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line, call, hook in mock_stubs.pennant_pins_left(source, flag_key, treatment, texts.get(path, ())):
+            note = "it sets the removed value" + (" for every test this hook runs before" if hook else "")
+            rows.append((os.path.relpath(path, Path(repo_dir).resolve()), indirect_assertions.TEST_TO_RUN, f"{line}\n{call}\n{note}"))
+    return tuple(rows)
+
+
+def _php_mock_lines(doubles) -> dict[str, list[str]]:
+    """Per file, the stubs and verifications deleted from its PHP tests."""
+    lines: dict[str, list[str]] = {}
+    for p in doubles:
+        if isinstance(p, mock_stubs.Prepass) and p.language == "php":
+            for path, removals in p.removals.items():
+                texts = [r.text for r in removals if r.kind in (mock_stubs.STUB, mock_stubs.VERIFICATION)]
+                if texts:
+                    lines.setdefault(str(Path(path).resolve()), []).extend(texts)
+    return lines
+
+
+def _php_mocks_lost(
+    summaries, doubles, flag_key: str, treatment: bool, accessors: tuple[str, ...],
+    key_texts: Mapping[str, frozenset[str]], resolution: cross_file_keys.Resolution, repo_dir: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """A row per kept PHP test that lost a mock's line and may fail for it
+    (:func:`mock_stubs.php_tests_losing_mocks`). ``call_left`` refused where a
+    call surely needs the mock; any other mention of the flag left may be one."""
+    removed = {
+        path: mocks for path, texts in _php_mock_lines(doubles).items()
+        if (mocks := [t for _, t in {("", t) for t in texts} - set(mock_stubs.pennant_lines([("", t) for t in texts]))])
+    }
+    if not removed:
+        return ()
+    survivor = php_surviving_reads.first(repo_dir, flag_key, resolution)
+    where = survivor.split(" `")[0] if survivor is not None else None
+    texts = {str(Path(path).resolve()): found for path, found in key_texts.items()}
+    now = {str(Path(s.path).resolve()): s for s in summaries}
+    before: dict[str, str] = {}
+    for p in doubles:
+        if isinstance(p, mock_stubs.Prepass) and p.language == "php":
+            for path, source in p.originals.items():
+                before.setdefault(str(Path(path).resolve()), source)
+    rows = []
+    for path, lines in sorted(removed.items()):
+        summary = now.get(path)
+        if summary is not None and file_deletion.deleted(summary):
+            continue
+        try:
+            after = summary.content if summary is not None else Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line, text, why in mock_stubs.php_tests_losing_mocks(
+            before.get(path, after), after, lines, flag_key, treatment, accessors, texts.get(path, ()), where
+        ):
+            rows.append((
+                os.path.relpath(path, Path(repo_dir).resolve()), indirect_assertions.TEST_TO_RUN, f"{line}\n{text}\n{why}"
+            ))
+    return tuple(rows)
+
+
+def _php_predictions_left(
+    summaries, doubles, flag_key: str, accessors: tuple[str, ...], key_texts: Mapping[str, frozenset[str]], repo_dir: str
+) -> tuple[tuple[str, str, str], ...]:
+    """A row per prediction left in a PHP test of a call the application made
+    only on the way to the read (:func:`mock_stubs.php_predictions_left`)."""
+    removed = _php_mock_lines(doubles)
+    if not removed:
+        return ()
+    texts = {str(Path(path).resolve()): found for path, found in key_texts.items()}
+    methods: set[str] = set()
+    for s in summaries:
+        path = str(Path(s.path).resolve())
+        if s.original_content != s.content and path not in removed:
+            kept = mock_stubs.php_calls_before_reads(s.content, flag_key, accessors, texts.get(path, ()))
+            methods |= mock_stubs.php_calls_before_reads(s.original_content, flag_key, accessors, texts.get(path, ())) - kept
+    return tuple(
+        (
+            os.path.relpath(s.path, repo_dir), indirect_assertions.TEST_TO_RUN,
+            f"{line}\n{text}\nit expects a call the code made on the way to the flag's read",
+        )
+        for s in summaries
+        if not file_deletion.deleted(s)
+        for line, text in mock_stubs.php_predictions_left(s.content, removed.get(str(Path(s.path).resolve()), ()), methods)
+    )
 
 
 def _reference_text(ref: cross_file_keys.KeyReference) -> str:
@@ -8157,6 +8364,12 @@ def _reference_text(ref: cross_file_keys.KeyReference) -> str:
     if ref.accessor == "nameof()":
         return f"nameof({ref.owner}.{ref.member})"
     return ".".join(p for p in (ref.owner, ref.member, ref.accessor) if p)
+
+
+def _php_reference_text(ref: cross_file_keys.KeyReference) -> str:
+    """The same in PHP: ``Keys::NOTICE``, ``Key::Notice->value``, ``NOTICE``."""
+    named = f"{ref.owner}::{ref.member}" if ref.owner else ref.member
+    return f"{named}->{ref.accessor}" if ref.accessor else named
 
 
 def _external_keys(
@@ -11054,15 +11267,15 @@ _KEPT_VALUE_KINDS = frozenset(
 )
 
 
-def _kept_value_stubs_taken(doubles, kinds=_KEPT_VALUE_KINDS) -> list[tuple[str, str]]:
-    """``(path, text)`` of each answer of the kept value the C# test-double
+def _kept_value_stubs_taken(doubles, kinds=_KEPT_VALUE_KINDS, language: str = "csharp") -> list[tuple[str, str]]:
+    """``(path, text)`` of each answer of the kept value the ``language`` test-double
     pass of the read itself (not a keyless wrapper's) deleted from a test it
     keeps (:data:`_KEPT_VALUE_KINDS`); with a stub pinned, a stub line that
     still went (``kinds``): the rest only follow a stub that stays."""
     return [
         (path, removal.text)
         for stub_pass in doubles or ()
-        if stub_pass.language == "csharp" and stub_pass.wrapper is None
+        if stub_pass.language == language and stub_pass.wrapper is None
         for path, removals in sorted(stub_pass.removals.items())
         for removal in removals
         if removal.kind in kinds

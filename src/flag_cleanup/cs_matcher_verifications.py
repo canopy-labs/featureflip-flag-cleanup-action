@@ -2257,53 +2257,300 @@ def _statement_of(node: Node) -> Node:
     return found if found.type.endswith("_statement") else node
 
 
+#: A ``class``/``record`` keyword and the word after it, found in the RAW text:
+#: a lookahead, so that one match never takes another's keyword.
+_DECLARATION_HEAD = re.compile(
+    r"\b(?:record\s+struct|class|record)\b(?=(?:\s|/\*(?:(?!\*/).)*\*/|//[^\n]*\n)+(@?\w+))", re.DOTALL
+)
+#: Words that name no class: what follows ``class`` in a constraint or in prose.
+_RESERVED = frozenset(
+    "abstract as base bool break byte case catch char checked class const continue decimal default delegate do "
+    "double else enum event explicit extern false finally fixed float for foreach goto if implicit in int "
+    "interface internal is lock long namespace new null object operator out override params private protected "
+    "public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw true "
+    "try typeof uint ulong unchecked unsafe ushort using virtual void volatile where while".split()
+)
+#: The nodes a head read from its text may not stand in.
+_QUOTING = frozenset(
+    {"comment", "string_literal", "verbatim_string_literal", "raw_string_literal", "interpolated_string_expression"}
+)
+#: What may stand before ``class`` on the line of a head read from its text.
+_HEAD_PREFIX = re.compile(
+    r"\s*(?:\[[^\]\n]*\]\s*)*"
+    r"(?:(?:public|internal|protected|private|abstract|sealed|static|partial|unsafe|new|file|readonly|ref)\s+)*"
+)
+#: ``where T : class`` on one line: the constraint, which heads nothing.
+_CONSTRAINT = re.compile(r"\bwhere[ \t]+@?\w+[ \t]*:[ \t]*\Z")
+_CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|else|endif)\b", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class _Part:
+    """One declaration of a name, as far as its file can be trusted."""
+
+    partial: bool
+    #: The namespace and types around it and its own type parameter count;
+    #: ``None`` where the file does not parse, when it may be any type.
+    space: tuple | None
+    bases: frozenset[str]
+
+    def may_complete(self, other: _Part) -> bool:
+        """Whether this may be another part of the ``partial`` type ``other``."""
+        if self.space is None:
+            return True
+        return self.partial and (other.space is None or self.space == other.space)
+
+
+@dataclass(frozen=True)
+class _Declared:
+    """What the checkout's declarations of one class or record name hold."""
+
+    #: A declaration of it was found, or one may be what does not parse.
+    found: bool = False
+    #: A head is lost or does not parse: what it derives from cannot be told.
+    unreadable: bool = False
+    #: A file declaring it verifies every setup.
+    verifies: bool = False
+    bases: frozenset[str] = frozenset()
+    parts: tuple[_Part, ...] = ()
+
+
 class _BaseChain:
     """Whether a Moq setup's class, or a base class of it, may verify every
     setup: a ``VerifyAll()``, a ``Verifiable()`` with a bare ``Verify()``, a
-    ``MockRepository``. Read off the text; a base the checkout does not
-    declare may, and counts."""
+    ``MockRepository``. Base lists are read off the syntax tree; a base the
+    checkout does not declare may, and so may a declaration whose head does
+    not parse. ``#if`` branches that each open the class can leave the tree
+    with one of its heads only, so a file that does not parse and writes more
+    heads of a name than its tree holds is unreadable for that name. The heads
+    are counted in the raw text, less those the tree itself shows inside a
+    comment or a literal."""
 
     def __init__(self, root: str) -> None:
         self._root = root
         self._texts: list[str] | None = None
+        self._files: dict[str, tuple] = {}
+        self._names: dict[str, _Declared] = {}
 
     def verifies_all(self, text: str, call: Node, data: bytes) -> bool:
         if _VERIFIES_ALL.search(text):
             return True
-        owner = call.parent
+        root = owner = call
+        while root.parent is not None:
+            root = root.parent
+        declarations, lost = self._file(text, root)[:2] if root.has_error else ({}, ())
+        if lost:
+            return True  # any class here, the call's own too, may have lost its head
         while owner is not None and owner.type not in ("class_declaration", "record_declaration", "struct_declaration"):
             owner = owner.parent
         if owner is None:
             return False
-        bases = next((c for c in owner.named_children if c.type == "base_list"), None)
+        bases = self._head_bases(owner, data)
         if bases is None:
-            return False
-        return any(self._base_verifies(name, set()) for name in _base_names(_text(bases, data).lstrip(":")))
+            return True
+        name = owner.child_by_field_name("name")
+        if name is not None:
+            # In a file that does not parse, ``#if`` branches may each write this head.
+            for twin in declarations.get(_text(name, data).lstrip("@"), ()):
+                held = self._head_bases(twin, data)
+                if held is None:
+                    return True
+                bases |= held
+        if name is not None and any(c.type == "modifier" and _text(c, data) == "partial" for c in owner.children):
+            # Another part may hold the base list. What a part's own code
+            # verifies is :mod:`flag_cleanup.cs_moq_reach`'s to say.
+            declared = self._declared(_text(name, data).lstrip("@"))
+            if declared.unreadable:
+                return True
+            mine = self._part(owner, data, self._file(text, root))
+            for part in declared.parts:
+                if part.may_complete(mine):
+                    bases |= part.bases
+        seen: set[str] = set()
+        return any(self._base_verifies(base, seen) for base in sorted(bases))
+
+    def _head_bases(self, declaration: Node, data: bytes) -> set[str] | None:
+        """The names one declaration's head derives from; ``None`` when it does not parse."""
+        head = [c for c in declaration.children if c.type != "declaration_list"]
+        if any(c.is_missing or (c.has_error and c.type != "attribute_list") for c in head):
+            return None
+        names: set[str] = set()
+        for base in (c for c in head if c.type == "base_list"):
+            for entry in base.named_children:
+                if entry.type in ("argument_list", "comment"):
+                    continue  # what a base's constructor is given
+                if entry.type == "primary_constructor_base_type":
+                    entry = entry.named_children[0]
+                names.update(_base_names(_text(entry, data)))
+        return names
 
     def _base_verifies(self, name: str, seen: set[str]) -> bool:
-        if re.fullmatch(r"I[A-Z]\w*", name) or name in seen:
-            return False  # an interface runs nothing; a cycle was judged
+        name = name.rsplit("::", 1)[-1]
+        if name in seen:
+            return False  # judged already
         seen.add(name)
+        declared = self._declared(name)
+        if not declared.found:
+            # An interface runs nothing; a library's base cannot be read.
+            return not re.fullmatch(r"I[A-Z]\w*", name)
+        if declared.unreadable or declared.verifies:
+            return True
+        return any(self._base_verifies(base, seen) for base in sorted(declared.bases))
+
+    def _declared(self, name: str) -> _Declared:
+        """Every declaration of the class or record ``name`` in the checkout."""
+        if name in self._names:
+            return self._names[name]
         if self._texts is None:
             self._texts = []
             for file in source_index.files(self._root, (".cs",), with_ignored=True):
                 try:
-                    self._texts.append(Path(file.path).read_text(encoding="utf-8", errors="replace"))
+                    self._texts.append(Path(file.path).read_text(encoding="utf-8-sig", errors="replace"))
                 except OSError:
                     continue
-        declared = re.compile(rf"\b(?:class|record)\s+{re.escape(name)}\b(?:\s*<[^>]*>)?([^{{;]*)")
-        holders = [(t, m) for t in self._texts for m in declared.finditer(t)]
-        if not holders:
-            return True  # a library's base: what it verifies cannot be read
-        for holder, match in holders:
-            if _VERIFIES_ALL.search(holder):
-                return True
-            rest = match.group(1)
-            if ":" in rest and any(
-                self._base_verifies(n, seen) for n in _base_names(rest.split(":", 1)[1].split(" where ")[0])
-            ):
-                return True
-        return False
+        found = unreadable = verifies = False
+        bases: set[str] = set()
+        every: list[_Part] = []
+        for text in self._texts:
+            if name not in text:
+                continue
+            file = self._file(text)
+            declarations, lost, data, recovered, _namespace = file
+            nodes = declarations.get(name, [])
+            if not nodes and name not in lost:
+                continue  # it only mentions the name
+            found = True
+            verifies = verifies or _VERIFIES_ALL.search(text) is not None
+            if name in recovered:
+                every.append(_Part(False, None, recovered[name]))
+                bases |= recovered[name]
+            elif name in lost:
+                unreadable = True
+            for node in nodes:
+                part = self._part(node, data, file)
+                if part is None:
+                    unreadable = True
+                    continue
+                every.append(part)
+                bases |= part.bases
+        self._names[name] = _Declared(found, unreadable, verifies, frozenset(bases), tuple(every))
+        return self._names[name]
+
+    def _part(self, node: Node, data: bytes, file: tuple) -> _Part | None:
+        """One declaration; ``None`` when its head does not parse."""
+        bases = self._head_bases(node, data)
+        if bases is None:
+            return None
+        partial = any(c.type == "modifier" and _text(c, data) == "partial" for c in node.children)
+        namespace = file[4]
+        space: list = []
+        above: Node | None = node
+        while above is not None:
+            named = above.child_by_field_name("name")
+            if above.type == "namespace_declaration" and named is not None:
+                space[:0] = _namespace_parts(named, data)
+            elif above.type.endswith("_declaration") and named is not None and above.type != "file_scoped_namespace_declaration":
+                listed = next((c for c in above.named_children if c.type == "type_parameter_list"), None)
+                arity = 0 if listed is None else sum(c.type == "type_parameter" for c in listed.named_children)
+                space[:0] = [(_text(named, data).lstrip("@"), arity)]
+            above = above.parent
+        return _Part(partial, None if namespace is None else (*namespace, *space), frozenset(bases))
+
+    def _file(self, text: str, root: Node | None = None) -> tuple:
+        """One file's classes and records by name, the names it writes more
+        heads of than its tree holds, its bytes, the base lists read from the
+        text for a lost head, and its file-scoped namespace (``None`` when the
+        namespace of its declarations cannot be read)."""
+        if text not in self._files:
+            root = root or mock_stubs._PROFILES["csharp"].parse(text, "csharp")
+            data = text.encode("utf-8")
+            declarations: dict[str, list[Node]] = {}
+            scoped: list[Node] = []
+            for node in _descendants(root):
+                if node.type in ("class_declaration", "record_declaration"):
+                    named = node.child_by_field_name("name")
+                    if named is not None:
+                        declarations.setdefault(_text(named, data).lstrip("@"), []).append(node)
+                elif node.type == "file_scoped_namespace_declaration":
+                    scoped.append(node)
+            lost: set[str] = set()
+            recovered: dict[str, frozenset[str]] = {}
+            namespace: tuple | None = None
+            if root.has_error:
+                heads = self._heads(text)
+                lost = {name for name, at in heads.items() if len(at) > len(declarations.get(name, ()))}
+                for name in lost:
+                    if (len(heads[name]) == 1 and not declarations.get(name)
+                            and self._written_as_code(text, root, heads[name][0])):
+                        bases = self._read_head(text, heads[name][0], name)
+                        if bases is not None:
+                            recovered[name] = bases
+            elif not scoped:
+                namespace = ()
+            elif len(scoped) == 1 and scoped[0].parent is not None and scoped[0].parent.parent is None:
+                named = scoped[0].child_by_field_name("name")
+                if named is not None:
+                    namespace = _namespace_parts(named, data)
+            self._files[text] = declarations, frozenset(lost), data, recovered, namespace
+        return self._files[text]
+
+    @staticmethod
+    def _heads(text: str) -> dict[str, list[int]]:
+        """Where each name's heads start in the text, comments and strings
+        included: in a file that does not parse, the tree cannot say which of
+        them are code."""
+        heads: dict[str, list[int]] = {}
+        for match in _DECLARATION_HEAD.finditer(text):
+            name = match.group(1)
+            if name in _RESERVED or _CONSTRAINT.search(text, text.rfind("\n", 0, match.start()) + 1, match.start()):
+                continue
+            heads.setdefault(name.lstrip("@"), []).append(match.start())
+        return heads
+
+    @staticmethod
+    def _written_as_code(text: str, root: Node, start: int) -> bool:
+        """Whether a head may be read from its text: nothing says it stands in
+        a comment or a string, where it declares nothing."""
+        if not _HEAD_PREFIX.fullmatch(text, text.rfind("\n", 0, start) + 1, start):
+            return False
+        if text.rfind("/*", 0, start) > text.rfind("*/", 0, start):
+            return False
+        offset = len(text[:start].encode("utf-8"))
+        node = root.descendant_for_byte_range(offset, offset + 1)
+        while node is not None:
+            if node.type in _QUOTING:
+                return False
+            node = node.parent
+        return True
+
+    def _read_head(self, text: str, start: int, name: str) -> frozenset[str] | None:
+        """The base list of a head the tree lost, read by parsing the head
+        alone; ``None`` when no directive-free text before a ``{`` or ``;``
+        parses as it."""
+        for found, brace in zip(range(8), re.compile(r"[{;]").finditer(text, start)):
+            head = text[start : brace.start()]
+            if _CONDITIONAL_DIRECTIVE.search(head):
+                return None
+            alone = head + "{}"
+            root = mock_stubs._PROFILES["csharp"].parse(alone, "csharp")
+            if root.has_error or len(root.named_children) != 1:
+                continue
+            node = root.named_children[0]
+            named = node.child_by_field_name("name")
+            if node.type not in ("class_declaration", "record_declaration") or named is None:
+                continue
+            data = alone.encode("utf-8")
+            if _text(named, data).lstrip("@") != name:
+                continue
+            bases = self._head_bases(node, data)
+            return None if bases is None else frozenset(bases)
+        return None
+
+
+def _namespace_parts(named: Node, data: bytes) -> tuple[str, ...]:
+    """A namespace's name, one identifier at a time, as written."""
+    found = sorted((n for n in _descendants(named) if n.type == "identifier"), key=lambda n: n.start_byte)
+    return tuple(_text(n, data).lstrip("@") for n in found)
 
 
 def _base_names(text: str) -> list[str]:

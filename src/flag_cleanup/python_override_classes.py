@@ -162,6 +162,31 @@ class _File:
     classes: dict[str, Node]
 
 
+def _loosely_bound(statement: Node) -> set[str]:
+    """The names a module-level statement binds as a loop, ``with``, ``except`` or ``match``
+    target or by a walrus, at any depth outside its functions and classes. Imports and
+    plain assignments are :func:`_module_bindings`'s own."""
+    found: set[str] = set()
+    todo = [(statement, False)]
+    while todo:
+        node, comprehension = todo.pop()
+        if node.type in ("function_definition", "class_definition", "lambda"):
+            continue
+        # A comprehension's loop names are its own; a walrus in one binds outside it.
+        comprehension = comprehension or node.type.endswith("comprehension") or node.type == "generator_expression"
+        target = None
+        if node.type == "named_expression":
+            target = node.child_by_field_name("name")
+        elif node.type == "for_statement":
+            target = node.child_by_field_name("left")
+        elif node.type in ("as_pattern_target", "case_pattern") and not comprehension:
+            target = node
+        if target is not None:
+            found.update(_text(n) for n in mock_stubs._walk(target) if n.type == "identifier")
+        todo += [(child, comprehension) for child in node.children]
+    return found
+
+
 def _module_bindings(root: Node) -> dict[str, str] | None:
     """``name -> dotted`` for the module-level imports; ``None`` when one is
     relative or a name is bound twice (which one wins depends on order)."""
@@ -175,6 +200,8 @@ def _module_bindings(root: Node) -> dict[str, str] | None:
 
     assigned: set[str] = set()
     for node in root.named_children:
+        # A loop, `with` or walrus at module level that binds a name.
+        assigned.update(_loosely_bound(node))
         if node.type in ("try_statement", "if_statement", "with_statement", "for_statement", "while_statement", "match_statement"):
             # An import or a definition that only some runs bind.
             if any(n.type in ("import_statement", "import_from_statement", "class_definition", "function_definition") for n in mock_stubs._walk(node)):
@@ -625,6 +652,117 @@ def _defined_more_than_once(root: Node, name: str) -> bool:
                     bound = _text(child) if node.type == "import_from_statement" else _text(child).split(".", 1)[0]
                     count += bound == name
     return count > 1
+
+
+def defines_its_own(
+    data: bytes, offsets: list[int], path: str, deleted: tuple[str, str], checkout: _Checkout
+) -> bool:
+    """Whether every mention of a test's name at ``offsets`` (characters of
+    ``data``, the text of ``path``) is the name of a ``def`` that has nothing to
+    do with the test of that name in the class ``deleted`` (its resolved file
+    and name): a function outside any class, or a method of a class that does
+    not inherit from it. A mention in a string, a comment, a call or an
+    attribute is not one, nor is any in a file that does not parse."""
+    text = data.decode("utf-8", "replace")
+    if not all(re.search(r"\bdef[ \t]+$", text[max(0, o - 40) : o]) for o in offsets):
+        return False  # a use: no need to parse
+    root = syntax._parse(text, "python")
+    if root.has_error:
+        return False
+    for offset in offsets:
+        at = len(text[:offset].encode("utf-8"))
+        node = root.descendant_for_byte_range(at, at)
+        function = None if node is None else node.parent
+        if function is None or function.type != "function_definition" or function.child_by_field_name("name") != node:
+            return False
+        scope = function.parent
+        while scope is not None and scope.type not in ("class_definition", "function_definition", "lambda", "module"):
+            scope = scope.parent
+        if scope is not None and scope.type == "class_definition" and _may_inherit(scope, path, deleted, checkout):
+            return False
+    return True
+
+
+def _bases(cls: _Class, checkout: _Checkout) -> list[tuple[Node, _Class | str | None]]:
+    """Each base ``cls`` spells and what it names (:func:`_resolve_base`); ``None`` too when
+    its module binds the name more than once: which one the base is depends on order."""
+    superclasses = cls.node.child_by_field_name("superclasses")
+    found: list[tuple[Node, _Class | str | None]] = []
+    for base in [] if superclasses is None else [c for c in superclasses.named_children if c.type != "comment"]:
+        resolved = _resolve_base(base, cls, checkout)
+        if isinstance(resolved, _Class):
+            module, name = checkout.file(resolved.file), _text(resolved.node.child_by_field_name("name"))
+            if module is None or _defined_more_than_once(module.root, name) or any(
+                name in _loosely_bound(s) for s in module.root.named_children
+            ):
+                resolved = None
+        found.append((base, resolved))
+    return found
+
+
+def _may_inherit(definition: Node, path: str, deleted: tuple[str, str], checkout: _Checkout) -> bool:
+    """Whether class ``definition`` of ``path`` may have ``deleted`` (a resolved
+    file and a class name) among its bases. One base that cannot be told is
+    enough."""
+    superclasses = definition.child_by_field_name("superclasses")
+    if superclasses is None or not [c for c in superclasses.named_children if c.type != "comment"]:
+        return False
+    outer = definition.parent if definition.parent is not None and definition.parent.type == "decorated_definition" else definition
+    parsed = checkout.file(path)
+    if parsed is None or outer.parent is None or outer.parent.type != "module":
+        return True  # its bases may be names of the block around it
+    todo = [_Class(definition, outer, path, parsed.bindings, parsed.classes)]
+    seen: set[tuple[str, int]] = set()
+    while todo:
+        cls = todo.pop()
+        file, name = str(Path(cls.file).resolve()), _text(cls.node.child_by_field_name("name"))
+        if (file, name) == deleted:
+            return True
+        if (file, cls.node.start_byte) in seen:
+            continue
+        seen.add((file, cls.node.start_byte))
+        for _, resolved in _bases(cls, checkout):
+            if resolved is None:
+                return True
+            if isinstance(resolved, _Class):
+                todo.append(resolved)
+    return False
+
+
+def inherited_tests(definition: Node, path: str, root: Node, repo_dir: str) -> tuple[list[str], list[str]]:
+    """The tests class ``definition`` of ``path`` inherits, as ``Mixin.test_x``, and the
+    spelling of each base whose tests cannot be looked up. For the report only."""
+    bindings, checkout = _module_bindings(root), _Checkout(repo_dir)
+    tests: list[str] = []
+    unread: list[str] = []
+    if bindings is None:
+        superclasses = definition.child_by_field_name("superclasses")
+        spelled = [] if superclasses is None else [c for c in superclasses.named_children if c.type not in ("comment", "keyword_argument")]
+        return [], [_flat(b) for b in spelled if _flat(b) != "object"]
+    start = _class_of(definition, path, bindings, _module_classes(root))
+    todo, seen, named = [start], set(), set()
+    while todo:
+        cls = todo.pop(0)
+        if (cls.file, cls.node.start_byte) in seen:
+            continue
+        seen.add((cls.file, cls.node.start_byte))
+        body = cls.node.child_by_field_name("body")
+        for statement in [] if body is None else body.named_children:
+            function = _function_name(statement)
+            if function is not None:
+                if cls is not start and function[0].startswith("test") and function[0] not in named:  # identity: one _Class per parse
+                    tests.append(f"{_text(cls.node.child_by_field_name('name'))}.{function[0]}")
+                named.add(function[0])
+            elif statement.type == "expression_statement":  # `test_x = None` takes an inherited test away
+                named.update(
+                    _text(a.child_by_field_name("left")) for a in statement.named_children if a.type == "assignment"
+                )
+        for base, resolved in _bases(cls, checkout):
+            if isinstance(resolved, _Class):
+                todo.append(resolved)
+            elif resolved is None and base.type != "keyword_argument":
+                unread.append(_flat(base))
+    return tests, list(dict.fromkeys(unread))
 
 
 def _function_name(node: Node) -> tuple[str, Node, Node] | None:

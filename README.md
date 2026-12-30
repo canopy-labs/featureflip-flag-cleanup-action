@@ -1556,15 +1556,32 @@ the key to a read:
   right there, `map[string]bool{"x": true}[key]`); or one of your own functions,
   judged the same way. Handing the key, untouched, to a method of the same name
   on another object (`f.client.IsEnabled(key)`, a decorator's
-  `_inner.IsEnabled(key)`) is such a read too.
-- **What refuses**: a call on a package or type (`strings.HasPrefix(key, "x")`,
-  `string.Equals(key, X)`); a call through a function value held in a field or
+  `_inner.IsEnabled(key)`) is such a read too. In Python, so is a flag SDK's
+  own function called through its import: `waffle.switch_is_active(key)`,
+  `waffle.flag_is_active(request, key)`, `waffle.sample_is_active(key)` and
+  `posthog.feature_enabled(key, user_id)`, after `import waffle`, `import waffle
+  as w` or `from waffle import switch_is_active as on`. The name must come from
+  that import alone (not rebound, a parameter, a relative or `*` import), your
+  repository must hold no module of the package's name where an import would find
+  it (a directory that is no package, the repository's root, beside a `manage.py`,
+  in the calling file's directory or one above it), and what is handed beside the
+  key must run no call. Outside tests, your code must also not replace the
+  function: assign to it or to the name it is called through, or hand its name or
+  the package's as a string to code that could (`sys.modules["waffle"] = …`,
+  `mock.patch("waffle.switch_is_active", …)`). Listing it in `INSTALLED_APPS` or
+  `MIDDLEWARE`, a logger's name and the like are fine.
+- **What refuses**: a call on any other package or type
+  (`strings.HasPrefix(key, "x")`, `string.Equals(key, X)`); a call through a function value held in a field or
   a delegate (`chk.Get(key)` with `Get func(string) bool`, `_check.Invoke(key)`);
   a wrapper name your repository also binds to a value (Go `var IsEnabled =
   func…`, a Python lambda or `functools.partial`, a C# `Func` field); a Python
   wrapper with a decorator other than `staticmethod`, `classmethod`,
   `property`, `functools.cache`/`lru_cache`/`wraps`,
-  `typing.overload` or `abc.abstractmethod`; a receiver whose class supplies the
+  `typing.overload` or `abc.abstractmethod`, or a decorator that only registers
+  it for templates and hands it back unchanged (django-jinja's
+  `@library.global_function`, `@library.filter` and `@library.test`, and
+  `@register.simple_tag` and `@register.filter` where the file itself holds
+  `register = template.Library()`); a receiver whose class supplies the
   method dynamically (`__getattr__`, `self.lookup = lambda …`); a variadic key
   slot (`...string`, `*keys`, `params string[]`) that the body indexes; a Go
   `defer` that assigns a named result; an imported Python instance this cannot
@@ -1984,12 +2001,21 @@ can see it: an import of it from elsewhere, a `*` import, or an assignment, a
 parameter, a loop, `with` or `except … as` target at module level, in a function
 or lambda around the call, or in the class body the call sits in directly leaves the call
 judged as any other call (a method does not see its class's attributes, so a
-class attribute of the same name does not). So does a relative import, and so
-does any assignment to the trusted attribute, or `setattr` of it, in a file
-other than its own module and your tests (`features.has = …` in a startup
-module replaces what you vouched for), and any write to that module's
-namespace no attribute name spells (`features.__dict__[…]`, `vars(features)`,
-`setattr(features, name, …)` with a computed name). The key must still be a literal, or a key
+class attribute of the same name does not). A relative import leaves it judged
+too, unless it stands beside an absolute one of the same module (`try: from
+myapp import features`, `except ImportError: from . import features`), a file run
+both as a script and as part of its package included (`from features import has`
+beside `from .features import has`, when no other file of the repository could be
+that `features`, and the package's `__init__.py` binds nothing else to a name
+`from . import features` reads). A relative import or a rebinding under `if TYPE_CHECKING:` never
+runs and does not count, when all that sets the name is an import of it from
+`typing` or `typing_extensions`, or `False`.
+The call is judged as well after any assignment to the trusted attribute, or
+`setattr` of it, in a file other than its own module and your tests
+(`features.has = …` in a startup module replaces what you vouched for), and any
+write to that module's namespace no attribute name spells
+(`features.__dict__[…]`, `vars(features)`, `setattr(features, name, …)` with a
+computed name). The key must still be a literal, or a key
 constant this resolves, at the accessor's key position, and every other check
 (test doubles, the build gates, async reads) still runs. **This is your word, not
 a proof.** If a trusted accessor can return anything but the flag's value for
@@ -2515,7 +2541,11 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    imported as the accessor. A declaration could be
    async unless it has a primitive return type (`boolean`, `string`, `number`,
    `undefined`, `null`, a literal type, or a union of these such as
-   `boolean | undefined`; not `void`, which an async function satisfies) or is a
+   `boolean | undefined`; not `void`, which an async function satisfies), or is a
+   function with an empty body (`isEnabled: function (key) {}`, a mock's no-op:
+   no statement but a bare `return`, no parameter default or pattern, not
+   `async`, no generator, getter or setter, and no type, cast, JSDoc type or
+   decorator declared on it or on what holds it), whose call runs nothing, or is a
    function that is not `async`, declares no other return type (but see
    below), and whose every returned expression, looking through `as`,
    `satisfies` and `!`, is a
@@ -10257,8 +10287,37 @@ with several tests, or any of the conditions above unmet) still refuses.
   application code is not a test double and stays. A pin in `beforeEach`/`setUp`
   governs every test under it: of the removed value it deletes those tests (but
   not ones that pin the kept value), of the kept value only the pin. Declare `active` in `accessors` so the read is
-  folded. `Feature::for($user)->activate(…)`, an array of keys and any value but
-  `true` are left.
+  folded. The key may also be a feature class named by it (`Feature::deactivate(Voucher::class);`),
+  or a constant or enum case of another file. `Feature::define('k', <value>);` goes too when it
+  gives the kept value, as a literal or as `fn () => <value>`; one that gives the
+  removed value is left with its test. `Feature::for($user)->activate(…)`, an array
+  of keys and any other value are left, and a test that sets the kept value for one
+  user this way is not deleted. Each line left that still sets the removed value
+  (`Feature::define('k', false)` or `Feature::for($user)->deactivate('k')` where the
+  flag was served on) is listed in the pull request with its file and line, among the
+  tests that may now fail, so you can run them; a line in `beforeEach`/`setUp` is
+  listed once for all the tests under it. A test spelling the key two ways is judged on
+  both. A line setting the kept value goes only when nothing but test lines like these
+  still names the flag once its reads are folded. It stays when anything else does:
+  a read the run could not fold (`Feature::inactive('k')`, `Feature::value('k')`,
+  `self::class` in the feature class), a mention in the closure of a definition, a
+  route's `features:k`, a view, or the feature class, constant or enum case
+  under any alias. The key a `Feature::define('k', …)` in application code names
+  does not count: it declares the flag. Known limit: `Feature::all()` and a key built
+  at run time name no flag, so a line setting the flag for a test of one of those goes too.
+  Mocks that stub by taking the real call are resolved too: Prophecy and PhpSpec
+  (`$flags->isOn('k')->willReturn(true);`, with any `shouldBeCalled()`), Phake
+  (`Phake::when($flags)->isOn('k')->thenReturn(true);`) and Mockery's `allows()` and
+  `expects()`, with their verifications. In a PhpSpec class, `it_*` and `its_*` methods
+  are tests and `let` is a hook. A stub of any other value, or one that a surviving read
+  still needs, refuses the flag and names the line. An expectation of a call your code made
+  only to reach the read (`$flags->setUser($user)->shouldBeCalled()`) is left and listed
+  among the tests that may now fail. So is a test that lost a stub or verification while
+  something else still names the flag (a read through a variable key, a view), and one whose
+  mock expected the read but gave no answer. Known limits: a test that stubs nothing and
+  relied on the mock answering `null` is not found; a stub spelled `TRUE` or
+  `andReturnTrue()`, or one of the removed value in a class extending your own base class
+  of `ObjectBehavior`, refuses the flag.
 * **Ruby** — Flipper's `Flipper.enable(:k)` and `Flipper.disable(:k)` (also
   with an actor, as `Flipper.enable :k`, or `Flipper[:k].enable`), the key a
   symbol, a string or a key constant; and an RSpec or Mocha stub of a read
@@ -10325,9 +10384,17 @@ with several tests, or any of the conditions above unmet) still refuses.
   `self` or `super()`, may call no other test, register no cleanup and pass
   `self` to nothing. When any of that cannot be shown, the kept test may run
   the removed value's code, so it goes with the class: the class's tests are
-  deleted, not kept, and every one is listed in the pull request. So is a test
+  deleted, not kept. So is a test
   pinning the kept value in a shape this does not read (the pin held as a value
   in a row, or of another kind than the class's), which goes the same way.
+  A class that would take such a test with it is left when another place in
+  the repository names one of its tests, since that may be how the test is run
+  or used: a call, an import, a string, a comment, a CI file. Another
+  function's own `def` of the name is no such use, unless its class may
+  inherit from this one (a base class the tool cannot resolve counts as one
+  that may). The pull request lists a class deleted whole with each of its
+  tests, says which of them set the kept value, and names the tests it
+  inherited from a base class in the repository.
   A test in the class that pins the kept value with a `with` in its body ran
   everything outside that `with` on the class's removed value. A statement
   there runs nothing the flag can reach only when it is one of the runner's
@@ -10386,7 +10453,8 @@ with several tests, or any of the conditions above unmet) still refuses.
   runner (`subprocess`, `os.system`, `pytest`, `unittest`, `call_command`,
   `importlib`, `eval`, `getattr` and the like). Both also need no test that
   goes to be named anywhere else in the repository (a name followed by
-  `.py`, a module file such as `tests/test_checkout.py`, does not count):
+  `.py`, a module file such as `tests/test_checkout.py`, does not count, nor
+  does another function's own `def`, as above):
   then neither can select a test that goes.
   A pin whose `active` is a name, inside a test, is read through what binds
   it: a `for` around the pin over literal rows (`for active, status in
@@ -10460,7 +10528,13 @@ with several tests, or any of the conditions above unmet) still refuses.
   `return_value`), when a kept-value patch's mock is inspected by the test or
   handed to a parameter this cannot place (a decorator injecting its own
   arguments), and when the patch is outside a single test (a fixture, a
-  helper, `setUp`, a class decorator). Only patches the removal can reach are
+  helper, `setUp`, a class decorator). A patch of one SDK function is no patch
+  of another: with `waffle.flag_is_active` patched, a module that reads this
+  flag only by calling `waffle.switch_is_active` is not reached (a read through
+  a wrapper of yours is, and so is any read when you set a waffle model of your
+  own); once one module reads the flag through the patched function, the patch
+  counts for every module that reads the flag. Each name a `patch.multiple`
+  replaces is judged, and one also handed `**names` may replace any. Only patches the removal can reach are
   judged: a module's own name when that module's read was removed, and any
   other patch when its test spells the key outside the patch itself or
   calls something of a module with a removed read that reads the flag. A
@@ -13348,8 +13422,9 @@ with nothing in the class touching `$this->name`. A class that holds the key and
 fails one of these is listed as `feature-unproven` and its reads are left. The
 class is kept, with every read that was proven still folded and the line that
 kept it listed in the pull request, when anything else names it: `new`,
-`extends`, a type, an attribute, a static call, `Feature::define(Voucher::class, …)`
-or `Feature::activate(Voucher::class)` in a test, the class held in a variable,
+`extends`, a type, an attribute, a static call, a `Feature::define(Voucher::class, …)`
+or `Feature::activate(Voucher::class)` in application code (one in a test is
+removed as a test double, see [Tests that mock the flag read](#tests-that-mock-the-flag-read)), the class held in a variable,
 `boolVariation(Voucher::class, …)` (the SDK would be handed the class's name, not
 the key), its qualified name or `Voucher::` in a string, docblock or Blade view,
 its file's name in a string, a Symfony or Twig file naming it, a `composer.json`

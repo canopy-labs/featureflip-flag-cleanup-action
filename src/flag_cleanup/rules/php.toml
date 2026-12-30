@@ -10,7 +10,7 @@
 #   @stale_flag_name -> the flag key (matched against the first string-literal arg)
 #   @treated         -> "true" | "false"
 #
-# --- grammar facts (tree-sitter-php 0.24.x) ---------------------------------
+# --- grammar facts (tree-sitter-php 0.24.2) ---------------------------------
 #
 # Everything here was measured by parsing real SDK call shapes and by running
 # the rules end to end, never read from documentation.

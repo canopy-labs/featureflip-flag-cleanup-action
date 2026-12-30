@@ -252,6 +252,31 @@ PYTHON: tuple[Read, ...] = (
     Read("Featureflip", "FeatureflipClient", ("featureflip", "featureflip.client"), _same(0, "variation"), boolean_argument=2),
 )
 
+@dataclass(frozen=True)
+class ModuleRead:
+    """A boolean read an SDK's package offers as a plain function."""
+
+    sdk: str
+    #: The argument position of the flag's key.
+    position: int
+    #: Settings naming a model of the application's own that the function runs.
+    extended_by: str | None = None
+
+
+#: Python functions, by the qualified name an import gives them. Which repository code can
+#: stand behind such a name is :mod:`flag_cleanup.python_sdk_modules`'s to rule out.
+PYTHON_MODULE_READS: dict[str, ModuleRead] = {
+    # django-waffle: flag_is_active(request, flag_name, read_only=False), switch_is_active(switch_name),
+    # sample_is_active(sample_name). None calls another. https://waffle.readthedocs.io/en/stable/usage/views.html
+    "waffle.flag_is_active": ModuleRead("django-waffle", 1, r"WAFFLE_\w*_MODEL\b"),
+    "waffle.switch_is_active": ModuleRead("django-waffle", 0, r"WAFFLE_\w*_MODEL\b"),
+    "waffle.sample_is_active": ModuleRead("django-waffle", 0, r"WAFFLE_\w*_MODEL\b"),
+    # PostHog: posthog.feature_enabled(key, distinct_id, groups=None, …).
+    # https://posthog.com/docs/libraries/python#feature-flags
+    "posthog.feature_enabled": ModuleRead("PostHog", 0, r"\bdefault_client\b"),
+}
+
+
 #: Python calls that build an SDK's evaluation context (``Context.builder("k").build()``,
 #: ``Context.create("k")``, ``EvaluationContext(targeting_key="k")``), by the class's
 #: simple name and the modules it comes from: an argument they build is no string.

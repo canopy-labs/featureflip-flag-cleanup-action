@@ -1180,8 +1180,12 @@ class KeyProfile:
 
     def declaration_refusal(self, declaration, repo_dir: str) -> str | None:
         """A decorator other than a neutral one may rewrite the key before the body sees it."""
-        for name in _decorator_names(declaration.node):
-            if name not in _NEUTRAL_DECORATORS:
+        from flag_cleanup import python_sdk_modules
+
+        for name, decorator in zip(_decorator_names(declaration.node), _decorator_nodes(declaration.node), strict=True):
+            if name not in _NEUTRAL_DECORATORS and not python_sdk_modules.registers_unchanged(
+                decorator, declaration.path, repo_dir
+            ):
                 return f"is wrapped by `@{name}`, which may change the key before the function sees it"
         return None
 
@@ -1758,6 +1762,25 @@ class KeyProfile:
         imports = _py_binds(root, "logging")
         return len(imports) == 1 and imports[0].type == "import_statement" and re.fullmatch(r"import\s+logging", _text(imports[0]).strip()) is not None
 
+    def sdk_module_read(self, call: Node, position: int, path: str, repo_dir: str) -> bool | str:
+        """Whether a call in the file at ``path``, handed the key at ``position``, is a known SDK's own function reading
+        it there, through the file's import (:mod:`flag_cleanup.python_sdk_modules`), or why
+        such a call still refuses; False for any other call."""
+        from flag_cleanup import python_sdk_modules, sdk_signatures
+
+        read = python_sdk_modules.read_of(call, path, repo_dir)
+        if read is None or sdk_signatures.PYTHON_MODULE_READS[read].position != position:
+            return False
+        others = [a for i, a in enumerate(self.arguments(call)) if i != position]
+        subscripts = not self.overrides_index(repo_dir, True)
+        for argument in others:
+            if not python_sdk_modules.plain_argument(argument, subscripts):
+                return (
+                    f"hands `{self.callee_name(call)}`, beside the key, `{_text(argument)[:60]}`, "
+                    "which may run code that folding the read would stop"
+                )
+        return True
+
     def typed_sdk_read(self, call: Node, name: str, position: int, declaration, repo_dir: str, extensions: bool = True) -> bool:
         """A known SDK read on a receiver annotated (or constructed) as the SDK's class, which the
         module imports from the SDK, handed besides the key only what :meth:`inert_sibling`
@@ -1898,13 +1921,20 @@ _NEUTRAL_DECORATORS = frozenset(
 )
 
 
+def _decorator_nodes(definition: Node) -> list[Node]:
+    parent = definition.parent
+    if parent is None or parent.type != "decorated_definition":
+        return []
+    return [c for c in parent.named_children if c.type == "decorator"]
+
+
 def _decorator_names(definition: Node) -> list[str]:
     """Each decorator of a function, as written without ``@`` and without its call's arguments."""
     parent = definition.parent
     if parent is None or parent.type != "decorated_definition":
         return []
     names = []
-    for decorator in (c for c in parent.named_children if c.type == "decorator"):
+    for decorator in _decorator_nodes(definition):
         expression = decorator.named_children[0] if decorator.named_children else decorator
         if expression.type == "call":
             expression = expression.child_by_field_name("function") or expression

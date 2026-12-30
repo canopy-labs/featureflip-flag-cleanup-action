@@ -23,6 +23,7 @@ The rules, every one sound by construction rather than by a list of bad shapes:
   key's value into another's: parentheses, casts, ``await``, a literal
   fallback), at least once so, or in a statement whose value nothing reads.
 * The read is ``m[key]``; or a repository function, judged the same way;
+  or a known SDK's own function called through the file's import of it (Python);
   or a call the repository does not declare on a receiver that resolves to a
   parameter, local or property whose declared type (or the class its
   initializer constructs) is no string, pattern, collection or utility type,
@@ -704,6 +705,13 @@ def _use(run: _Run, declaration: Declaration, node: Node, depth: int, stack: tup
         # Its value is never read; :func:`body_refusal` holds the statement to a known
         # logging call or a pure call of the repository's own functions.
         return None, place
+    module_read = getattr(profile, "sdk_module_read", None)
+    verdict = module_read(call, position, declaration.path, run.repo_dir) if module_read is not None else False
+    if verdict is not False:
+        # A known SDK's own function, reached through the module's import of it (Python:
+        # :mod:`flag_cleanup.python_sdk_modules`): no declaration of the repository's runs,
+        # whatever it is named, and what the function does with every argument is known.
+        return (None, place) if verdict is True else (_finding(declaration, verdict), "")
     count = len(profile.arguments(call))
     # A call of a function value the declaration was handed (Go `get(ctx, key, …)`), on a
     # path that binds it, is a call of the caller's argument, resolved where it is spelled.

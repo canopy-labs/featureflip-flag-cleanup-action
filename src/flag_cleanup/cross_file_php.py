@@ -1139,7 +1139,8 @@ def references(
                 reads.append(replace(verdict, path=path))
                 proven.add(spelling)
             else:
-                refused.append(xk.refusal(path, node, verdict, source, decl.entry))
+                described = _written_mention(reader, node) if verdict == xk.NOT_A_READ else ""
+                refused.append(replace(xk.refusal(path, node, verdict, source, decl.entry), described=described))
         # The reader rules match by TEXT across the whole file, not per
         # namespace section: a skipped read spelled like a proven one would be
         # folded with it.
@@ -1171,6 +1172,51 @@ def references(
     if refused:
         return [], refused
     return reads, refused
+
+
+#: Laravel Pennant's writes that state the flag's value for everyone.
+_PENNANT_WRITES = frozenset(
+    {"activate", "deactivate", "activateForEveryone", "deactivateForEveryone", "define"}
+)
+
+
+def written_key(reader: _Reader, value: Node) -> str:
+    """``value``'s text when it is the key of a Pennant write standing as a
+    statement or an arrow function's body, ``Feature::deactivate(Voucher::class);`` or, for one scope,
+    ``Feature::for($user)->deactivate(Voucher::class);``, else ``""``.
+
+    Such a write is no read, so it still keeps the declaration; in test code
+    the test-double pass resolves it by this text, as it does a string key's.
+    Only in a file with one namespace, where one spelling means one thing."""
+    argument = value.parent
+    arguments = argument.parent if argument is not None and argument.type == "argument" else None
+    call = arguments.parent if arguments is not None else None
+    if (
+        call is None
+        or call.type not in ("scoped_call_expression", "member_call_expression")
+        or arguments.named_children[0].id != argument.id
+        or len(argument.named_children) != 1
+        or call.parent is None
+        or call.parent.type not in ("expression_statement", "arrow_function")
+        or len(reader.sections) != 1
+    ):
+        return ""
+    name, scope = call.child_by_field_name("name"), call
+    while scope is not None and scope.type == "member_call_expression":
+        scope = scope.child_by_field_name("object")
+    scope = scope.child_by_field_name("scope") if scope is not None and scope.type == "scoped_call_expression" else None
+    if scope is None or name is None or _text(name) not in _PENNANT_WRITES:
+        return ""
+    return _text(value) if _text(scope).rsplit("\\", 1)[-1] == "Feature" else ""
+
+
+def _written_mention(reader: _Reader, node: Node) -> str:
+    """:func:`written_key` for the constant or enum case ``node`` names."""
+    value = node.parent if _position(node) == "member" else node
+    outer = value.parent
+    if outer is not None and outer.type == "member_access_expression":
+        value = outer  # a backed enum's `Owner::NAME->value`
+    return written_key(reader, value)
 
 
 #: Static calls on a backed enum that reach its cases by value or as a list.

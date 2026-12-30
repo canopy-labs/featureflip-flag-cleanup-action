@@ -2674,6 +2674,10 @@ def _transform_plan(
     the same superset the snapshot covers, and handing the engine a file that
     no longer mentions the key matches no rule.
     """
+    passes = [(directory, language) for directory in config.directories for language in config.languages]
+    # PHP last: its pass keeps a test's line setting the flag while a view or a
+    # script still names it (:mod:`flag_cleanup.php_surviving_reads`).
+    passes.sort(key=lambda each: each[1] == "php")
     return [
         (
             directory,
@@ -2690,8 +2694,7 @@ def _transform_plan(
                 ),
             ),
         )
-        for directory in config.directories
-        for language in config.languages
+        for directory, language in passes
     ]
 
 

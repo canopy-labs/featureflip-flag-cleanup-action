@@ -54,7 +54,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, python_overrides, python_patches, rule_synthesis, source_index, syntax
+from flag_cleanup import mock_stubs, python_overrides, python_patches, python_sdk_modules, rule_synthesis, source_index, syntax
 from flag_cleanup.mock_stubs import STUB, TEST, VERIFICATION, Removal
 
 #: Calls patching a dotted string: ``patch("a.b.has", ...)``.
@@ -107,6 +107,8 @@ class Patch:
 
     #: The test may answer the mock again (see :class:`_Configured`).
     reconfigured: bool = True
+    #: The call also replaces names it does not spell (``patch.multiple(…, **fakes)``).
+    unnamed: bool = False
 
     def answer_for(self, key: str) -> bool | None:
         """What this patch answers a read of ``key``; ``None`` when that
@@ -262,21 +264,20 @@ def _constant_string(name: Node, root: Node) -> str | None:
     return None
 
 
-def _target(
+def _targets(
     call: Node, callee: str, names: frozenset[str], bindings: Mapping[str, str], root: Node
-) -> tuple[str, str | None, bool] | None:
-    """``(accessor, namespace, decidable)`` when ``call`` patches one of
-    ``names``. Not decidable: a shape this reads only to refuse
-    (``patch.multiple``, an f-string target)."""
+) -> list[tuple[str, str | None, bool]]:
+    """``(accessor, namespace, decidable)`` for each of ``names`` that ``call``
+    patches: one, but for ``patch.multiple``. Not decidable: a shape this
+    reads only to refuse (``patch.multiple``, an f-string target)."""
     positional, keywords = python_patches._arguments(call)
     if callee in _MULTIPLE:
         target = python_patches._string(positional[0]) if positional else None
-        name = next((k for k in keywords if k in names), None)
-        return None if name is None else (name, target, False)
+        return [(name, target, False) for name in keywords if name in names]
     if callee in _STRING_PATCHES or (callee in _SETATTR and len(positional) == 2):
         argument = positional[0] if positional else keywords.get("target")
         if argument is None:
-            return None
+            return []
         target = python_patches._string(argument)
         if target is None and argument.type == "identifier":
             target = _constant_string(argument, root)
@@ -284,19 +285,19 @@ def _target(
             # `f"{MODULE}.has"`: the accessor, on something this cannot name.
             text = _text(argument).rstrip("\"'")
             name = text.rsplit(".", 1)[-1]
-            return (name, None, False) if argument.type == "string" and "." in text and name in names else None
+            return [(name, None, False)] if argument.type == "string" and "." in text and name in names else []
         if "." not in target:
-            return None
+            return []
         namespace, _, name = target.rpartition(".")
-        return (name, namespace, True) if name in names else None
+        return [(name, namespace, True)] if name in names else []
     if callee in _OBJECT_PATCHES or (callee in _SETATTR and len(positional) == 3):
         if len(positional) < 2:
-            return None
+            return []
         name = python_patches._string(positional[1])
         if name not in names:
-            return None
-        return name, _object_namespace(positional[0], bindings), True
-    return None
+            return []
+        return [(name, _object_namespace(positional[0], bindings), True)]
+    return []
 
 
 def _answer(node: Node | None, flag_key: str) -> bool | None:
@@ -414,16 +415,15 @@ def _binds(node: Node) -> bool:
     return False
 
 
-def _stated(call: Node, callee: str, flag_key: str) -> tuple[bool | None, bool]:
+def _stated(call: Node, callee: str, name: str, flag_key: str) -> tuple[bool | None, bool]:
     """``(answer for flag_key, states one)``: what the call itself says the
-    patch answers, and whether it says anything at all (``return_value``,
+    patch of ``name`` answers, and whether it says anything at all (``return_value``,
     ``side_effect``, ``new``, a replacement)."""
     positional, keywords = python_patches._arguments(call)
     if callee in _SETATTR:
         return (_answer(positional[-1], flag_key) if positional else None), True
     if callee in _MULTIPLE:
-        name = next((k for k in keywords if k not in ("target",)), None)
-        return _answer(keywords.get(name), flag_key) if name else None, True
+        return _answer(keywords.get(name), flag_key), True
     wanted = 2 if callee in _OBJECT_PATCHES else 1
     says = bool(set(keywords) - {"autospec"}) or len(positional) != wanted
     if len(positional) != wanted:
@@ -436,14 +436,20 @@ def _stated(call: Node, callee: str, flag_key: str) -> tuple[bool | None, bool]:
     return _LITERALS.get(answer.type), True
 
 
-def _answer_node(call: Node, callee: str) -> Node | None:
-    """The callable the call itself answers with, if any."""
+def _answer_node(call: Node, callee: str, name: str) -> Node | None:
+    """The callable the call itself answers a read through ``name`` with, if any."""
     positional, keywords = python_patches._arguments(call)
     if callee in _SETATTR:
         return positional[-1] if positional else None
     if callee in _MULTIPLE:
-        return next((v for k, v in keywords.items() if k != "target"), None)
+        return keywords.get(name)
     return keywords.get("side_effect")
+
+
+def _splats(call: Node) -> bool:
+    """Whether a call is handed keywords it does not spell (``**fakes``)."""
+    arguments = call.child_by_field_name("arguments")
+    return arguments is not None and any(c.type == "dictionary_splat" for c in arguments.named_children)
 
 
 def _injects(call: Node, callee: str) -> bool:
@@ -611,10 +617,9 @@ def patches(source: str, names: frozenset[str], flag_key: str, path: str | None 
         if call.type != "call":
             continue
         callee = _canonical(call, bindings)
-        target = _target(call, callee, names, bindings, root)
-        if target is None:
+        targets = _targets(call, callee, names, bindings, root)
+        if not targets:
             continue
-        name, namespace, decidable = target
         test = _owning_test(call, tests)
         parent = call.parent
         node, binding, injects = call, None, False
@@ -647,25 +652,27 @@ def patches(source: str, names: frozenset[str], flag_key: str, path: str | None 
             # `patcher = patch(...)` on an attribute, `patch(...).start()`, an
             # argument: the mock goes where this does not follow.
             injects = True
-        value, says = _stated(call, callee, flag_key)
         configured = _configured(test, binding, flag_key)
-        answer = _answer_node(call, callee)
-        if configured.count:
-            # The body answers too: one answer, and only when the call states
-            # none, is read; anything else may answer both values.
-            value = configured.value if configured.count == 1 and not says else None
-            answer = configured.answer if configured.count == 1 and not says else None
         # A mock handed to code this cannot follow (a class's methods, a
         # fixture's caller) may be inspected anywhere.
         unknown = injects and (binding is None or test is None)
-        found.append(
-            Patch(
-                node, call, name, namespace, value, None if unknown else configured.inspected, test, binding,
-                decidable, answer if value is not None and answer is not None and answer.type == "lambda" else None,
-                value if value is not None and (answer is None or answer.type != "lambda") else None,
-                unknown or configured.reconfigured,
+        unnamed = callee in _MULTIPLE and _splats(call)
+        for name, namespace, decidable in targets:
+            value, says = _stated(call, callee, name, flag_key)
+            answer = _answer_node(call, callee, name)
+            if configured.count:
+                # The body answers too: one answer, and only when the call states
+                # none, is read; anything else may answer both values.
+                value = configured.value if configured.count == 1 and not says else None
+                answer = configured.answer if configured.count == 1 and not says else None
+            found.append(
+                Patch(
+                    node, call, name, namespace, value, None if unknown else configured.inspected, test, binding,
+                    decidable, answer if value is not None and answer is not None and answer.type == "lambda" else None,
+                    value if value is not None and (answer is None or answer.type != "lambda") else None,
+                    unknown or configured.reconfigured, unnamed,
+                )
             )
-        )
     return found
 
 
@@ -961,6 +968,7 @@ class Context:
         default_factory=dict
     )
     _receivers: dict[str, list[tuple[str, str]]] | None = None
+    _without: dict[tuple[str, str], bool] = field(default_factory=dict)
 
     @property
     def modules(self) -> Modules:
@@ -991,6 +999,48 @@ class Context:
 
     def scope(self, patch: Patch) -> tuple[Scope, _Binding | None]:
         return scope(patch, self.modules, self.before, self.sources, self.flag_key, self.texts)
+
+    def reads_without(self, module: str, name: str) -> bool:
+        """Whether every read of the flag in ``module`` answers the same with ``name``
+        patched: each place its text spells the key (a literal, or a constant's name of
+        :attr:`key_texts`) is an argument of a known SDK read that does not run ``name``
+        (:func:`python_sdk_modules.runs_without`). A read through anything else, a wrapper
+        of the repository's included, may reach the patch."""
+        key = (module, name)
+        if key not in self._without:
+            self._without[key] = self._reads_without(module, name)
+        return self._without[key]
+
+    def _reads_without(self, module: str, name: str) -> bool:
+        text = self.before(module)
+        if text is None:
+            return False
+        root = syntax._parse(text, "python")
+        if root.has_error:
+            return False
+        texts = self.texts(module)
+        seen = False
+        for node in mock_stubs._walk(root):
+            if node.type in ("identifier", "attribute"):
+                if _text(node) not in texts:
+                    continue
+                parent = node.parent
+                while parent is not None and parent.type not in ("import_from_statement", "import_statement"):
+                    parent = parent.parent
+                if parent is not None:
+                    continue  # the import that brings the constant in
+            elif node.type != "string" or self.flag_key not in _text(node) or python_patches._string(node) not in (self.flag_key, None):
+                continue
+            holder = node.parent
+            if holder is not None and holder.type == "keyword_argument":
+                holder = holder.parent
+            call = holder.parent if holder is not None and holder.type == "argument_list" else None
+            if call is None or call.type != "call" or not python_sdk_modules.runs_without(
+                call, name, module, self.repo_dir
+            ):
+                return False
+            seen = True
+        return seen
 
     def parsed(self, module: str) -> tuple[Node, dict[str, Node], dict[str, list[tuple[str, str | None]]]] | None:
         """``(root, top-level definitions, imported names)`` of a module's
@@ -1708,11 +1758,11 @@ def resolve(
                     continue
                 evidence.append((test.name, _assertion_names(test), frozenset(reach.modules)))
                 deleted.append(test)
-                removals.append(Removal(TEST, test.name))
+                removals.append(Removal(TEST, python_patches._label(test.node, test.name)))
                 relied.update(reach.modules)
                 continue
             deleted.append(test)
-            removals.append(Removal(TEST, test.name))
+            removals.append(Removal(TEST, python_patches._label(test.node, test.name)))
             relied.update(reads.modules if any(s.kind == GLOBAL for _, s, _ in this) else ())
             relied.update(modules)
             continue
@@ -1821,9 +1871,13 @@ def refusal_reason(source: str, path: str, context: Context, folded: frozenset[s
     spans = [(p.call.start_byte, p.call.end_byte) for p in found]
     imported: dict[str, list[tuple[str, str | None]]] | None = None
     for patch in found:
+        # A patched `flag_is_active` changes no answer of `waffle.switch_is_active`. Asked of
+        # every folded module: one may call another's read, whatever the test names.
+        if folded and not patch.unnamed and all(context.reads_without(m, patch.name) for m in folded):
+            continue
         scoped, binding = context.scope(patch)
         if scoped.kind == MODULE:
-            if scoped.module not in folded or binding is None or binding.keyed == 0:
+            if scoped.module not in folded or binding is None or (binding.keyed == 0 and not patch.unnamed):
                 continue
         elif resolved not in folded:
             if imported is None:

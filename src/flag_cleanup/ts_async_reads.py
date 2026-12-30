@@ -822,6 +822,75 @@ def _returned_expressions(subject: Node) -> list[Node | None]:
     return returns
 
 
+#: A doc tag that declares what a function gives back, or the type it is held as.
+_JSDOC_DECLARES = re.compile(r"@(?:returns?|type|satisfies|overload|async)\b")
+
+
+def _does_nothing(function: Node) -> bool:
+    """A function whose call runs no code: an empty body (comments, or a lone
+    bare ``return``), as a mock's no-op ``isOn: function (k) {}`` has. Any
+    statement counts as an answer: a callback called, a Promise settled later,
+    a guard that throws. So does a parameter's default or pattern, which runs
+    too. ``async``, a generator, a getter or setter, and text the parser could
+    not read are something else, and a declared type or a decorator
+    (:func:`_declared_or_decorated`) decides by itself."""
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block" or function.has_error:
+        return False
+    held = [c for c in body.named_children if c.type != "comment"]
+    if len(held) > 1 or any(
+        c.type != "return_statement" or any(v.type != "comment" for v in c.named_children) for c in held
+    ):
+        return False
+    if function.type.startswith("generator") or any(c.type in ("async", "*", "get", "set") for c in function.children):
+        return False
+    parameters = function.child_by_field_name("parameters")
+    for parameter in parameters.named_children if parameters is not None else ():
+        pattern = parameter.child_by_field_name("pattern") or parameter
+        if parameter.child_by_field_name("value") is not None or pattern.type in (
+            "assignment_pattern", "object_pattern", "array_pattern"
+        ):
+            return False
+    return not _declared_or_decorated(function)
+
+
+def _declared_or_decorated(function: Node) -> bool:
+    """Whether ``function``, or anything it is written in up to its statement
+    (the member, object, class, call or declaration holding it, and a function
+    that returns it), carries a declared type, a cast, a decorator or a doc
+    tag declaring one: what is declared may name a Promise the body does not
+    show."""
+    from flag_cleanup import cross_file_keys
+
+    node: Node | None = function
+    while node is not None:
+        if node.type in ("as_expression", "satisfies_expression", "type_assertion"):
+            return True
+        if any(node.child_by_field_name(f) is not None for f in ("type", "return_type", "type_arguments")):
+            return True
+        if any(c.type == "decorator" for c in node.children):
+            return True
+        target = node.child_by_field_name("left") if node.type == "assignment_expression" else None
+        if target is not None and any(
+            n.type in ("as_expression", "satisfies_expression", "type_assertion") for n in cross_file_keys.walk(target)
+        ):
+            return True
+        before = node.prev_sibling
+        while before is not None and before.type in ("comment", "decorator"):
+            if before.type == "decorator" or _JSDOC_DECLARES.search(_text(before)):
+                return True
+            before = before.prev_sibling
+        if node.type == "return_statement":
+            while node is not None and node.type not in _FUNCTION_NODES:
+                node = node.parent
+            continue
+        parent = node.parent
+        if node.type.endswith(("_statement", "_declaration")) and (parent is None or parent.type != "export_statement"):
+            return False
+        node = parent
+    return False
+
+
 def _returns_only_booleans(
     subject: Node,
     sync_call: Callable[[Node], bool] | None = None,
@@ -2149,6 +2218,8 @@ def _written_value_possibly_async(
     if value.type in _FUNCTION_VALUES:
         if _has_async_token(value):
             return True
+        if _does_nothing(value):
+            return None
         rtype = value.child_by_field_name("return_type")
         if rtype is not None:
             return not _primitive_return(rtype)
@@ -6404,6 +6475,9 @@ def _possibly_async(
     an alias or a returned local, or a ternary or ``&&`` with such an arm, all
     count as possibly async.
 
+    A function with an empty body says nothing (:func:`_does_nothing`): its
+    call runs no code and gives ``undefined``.
+
     A ``const`` whose value cannot be a function says nothing, since no read
     calls it and nothing can replace it: one ``not_callable`` proves
     (:func:`_not_callable`), or one whose declared type is a primitive
@@ -6476,6 +6550,8 @@ def _possibly_async(
         subject = node
     if _has_async_token(subject) or _jsdoc_promise(node):
         return True
+    if _does_nothing(subject):
+        return None
     rtype = subject.child_by_field_name("return_type")
     if rtype is not None and (_proven_primitive(rtype) or not _body_decides(node, rtype)):
         return not _proven_primitive(rtype)

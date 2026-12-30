@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch the forked wheels this tool pins into wheels/.
 
-FIVE packages here exist only as GitHub-release wheels, and for the SAME
+SIX packages here exist only as GitHub-release wheels, and for the SAME
 underlying reason -- each is a canopy-labs fork whose PyPI name belongs to
 upstream:
 
@@ -29,6 +29,10 @@ upstream:
   binary operators, calls and casts Swift's precedence; PyPI's 0.7.4 reports a
   MISSING node on the empty tuple `()` as an expression, and parses
   `a == b || c` as `a == (b || c)`.
+* **tree-sitter-php**, Gate 1's PHP grammar, for the same reason. The engine
+  bundles 0.24.2 plus two patches, so a nowdoc closed by `PROMPT.$x` and
+  `clone($x, ['a' => 1])` parse; the stock grammar reads the first as text to
+  the end of the file.
 
 Every `pip install` of this tool therefore needs `--find-links wheels`, and
 every Docker build bind-mounts the same directory; this script is the one
@@ -146,6 +150,12 @@ _WHEEL_SOURCES = (
         distribution="tree-sitter-swift",
         repo="canopy-labs/tree-sitter-swift",
         pattern=r"^tree_sitter_swift-{version}-cp38-abi3-manylinux.*\.whl$",
+    ),
+    #: abi3 `cp310`, one wheel per architecture, like the C# grammar.
+    _WheelSource(
+        distribution="tree-sitter-php",
+        repo="canopy-labs/tree-sitter-php",
+        pattern=r"^tree_sitter_php-{version}-cp310-abi3-manylinux.*\.whl$",
     ),
 )
 

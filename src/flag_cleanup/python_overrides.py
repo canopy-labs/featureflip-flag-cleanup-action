@@ -76,7 +76,7 @@ from flag_cleanup import (
     source_index,
     syntax,
 )
-from flag_cleanup.mock_stubs import STUB, TEST, Removal
+from flag_cleanup.mock_stubs import STUB, TEST, TEST_CLASS, Removal
 
 #: The pins ``waffle.testutils`` provides, all ``(name, active)``.
 _PINS = frozenset({"override_flag", "override_switch", "override_sample"})
@@ -102,9 +102,8 @@ class _Test:
     #: The whole statement, decorators included.
     outer: Node
     pins: list[_Pin] = field(default_factory=list)
-    #: Kept-value tests a class deletion took with it because they may reach
-    #: the read, named in the report beside the class.
-    listed: list[str] = field(default_factory=list)
+    #: For a class deleted whole: what the report says of it.
+    whole: python_patches.DeletedClass | None = None
 
 
 def _text(node: Node | None) -> str:
@@ -404,12 +403,15 @@ def _spelled_elsewhere(
 
 
 def _names_spelled_elsewhere(
-    repo_dir: str, names: set[str], path: str, spans: list[tuple[int, int]]
+    repo_dir: str, names: set[str], path: str, spans: list[tuple[int, int]], cls: str
 ) -> bool:
-    """Whether any of ``names`` (tests this removal deletes) is spelled in the
-    checkout outside ``spans`` of ``path`` (their own code): in any Python
-    file's text (an identifier, a string, a comment) or any other text file.
-    A file that cannot be read counts as one. A spelling followed by ``.py``
+    """Whether any of ``names`` (tests this removal deletes from class ``cls``)
+    is spelled in the checkout outside ``spans`` of ``path`` (their own code):
+    in any Python file's text (an identifier, a string, a comment) or any other
+    text file. A file that cannot be read counts as one. The name of a ``def``
+    is another function's, not a use of the deleted test, unless the class
+    around it may inherit from ``cls``
+    (:func:`flag_cleanup.python_override_classes.defines_its_own`). A spelling followed by ``.py``
     (``tests/test_v2_pages.py``, a module file) names a module, which cannot
     select a method, so it is not counted; ``Cls.test_x``, ``::test_x`` and
     ``-k test_x`` are."""
@@ -419,6 +421,7 @@ def _names_spelled_elsewhere(
         r"(?<![\w])(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")(?![\w])(?!\.py\b)"
     )
     own = str(Path(path).resolve())
+    checkout = python_override_classes._Checkout(repo_dir)
     for f in source_index.files(repo_dir, (".py",), with_ignored=True):
         try:
             data = f.path.read_bytes()
@@ -426,10 +429,13 @@ def _names_spelled_elsewhere(
             continue
         except OSError:
             return True
-        if str(f.path.resolve()) == own:
+        file = str(f.path.resolve())
+        if file == own:
             for start, end in sorted(spans, reverse=True):
-                data = data[:start] + data[end:]
-        if word.search(data.decode("utf-8", "replace")):
+                # Blanked, not cut: what is left has to parse.
+                data = data[:start] + re.sub(rb"[^\r\n]", b" ", data[start:end]) + data[end:]
+        found = [m.start() for m in word.finditer(data.decode("utf-8", "replace"))]
+        if found and not python_override_classes.defines_its_own(data, found, file, (own, cls), checkout):
             return True
     for file in _other_text_files(repo_dir):
         try:
@@ -566,11 +572,11 @@ def _removed_value_class(
         # test this deletes is spelled anywhere else: a runner handed one
         # would then fail.
         if _names_spelled_elsewhere(
-            repo_dir, {t.name for t in own if t.name}, path, [(t.outer.start_byte, t.outer.end_byte) for t in own]
+            repo_dir, {t.name for t in own if t.name}, path, [(t.outer.start_byte, t.outer.end_byte) for t in own], name
         ):
             kept_data = None
     elif reached and _names_spelled_elsewhere(
-        repo_dir, {t.name for t in inside if t.name}, path, [(outer.start_byte, outer.end_byte)]
+        repo_dir, {t.name for t in inside if t.name}, path, [(outer.start_byte, outer.end_byte)], name
     ):
         # A kept-value test the class takes with it, named by a runner elsewhere.
         return None
@@ -593,10 +599,30 @@ def _removed_value_class(
     ):
         return None
     whole = _Test(definition, name, outer)
-    if reached:  # the class goes whole: every test of it is named
-        body = definition.child_by_field_name("body")
-        whole.listed = [t.name for t in inside if t.name]  # nested classes' tests too
+    # The class goes whole: every test of it is named, nested classes' too. A
+    # `test*` function inside a function is part of that one.
+    collected = [t for t in inside if _collected(t, definition)]
+
+    def labels(some: list[_Test]) -> list[str]:
+        return list(dict.fromkeys(python_patches._label(t.node, t.name, definition) for t in some))
+
+    inherited, unread = python_override_classes.inherited_tests(definition, path, root, repo_dir)
+    whole.whole = python_patches.DeletedClass(
+        python_patches._label(definition, name), labels(collected),
+        labels([t for t in collected if any(t is r for r in reached)]),  # identity: the _Test records themselves
+        inherited, unread,
+    )
     return whole
+
+
+def _collected(test: _Test, definition: Node) -> bool:
+    """Whether a test of class ``definition`` is a method, not a function inside one."""
+    current = test.node.parent
+    while current is not None and current.id != definition.id:
+        if current.type in ("function_definition", "lambda"):
+            return False
+        current = current.parent
+    return True
 
 
 #: Decorators a helper may carry and still be called only for what it does.
@@ -810,10 +836,21 @@ def resolve(
     # No stub edit may touch a line a deleted test takes: the two would cut the same text.
     if python_patches._overlap([*edits, *((a, b, b"") for a, b in gone)]):
         return source, []
-    removals = [
-        Removal(STUB, f"def {t.name}") if any(h.outer.id == t.outer.id for h in helpers) else Removal(TEST, t.name)
-        for t in deleted
-    ] + [Removal(TEST, f"{t.name}.{name}") for t in deleted for name in t.listed] + [removal for i, (_, removal) in enumerate(stubs) if not removal.text.startswith("the rows of ") or removal not in [r for _, r in stubs[:i]]]
+    removals: list[Removal] = []
+    for test in deleted:
+        if test.whole is not None:
+            removals.append(Removal(TEST_CLASS, test.whole.row()))
+        elif any(h.outer.id == test.outer.id for h in helpers):
+            removals.append(Removal(STUB, f"def {test.name}"))
+        else:
+            removal = Removal(TEST, python_patches._label(test.node, test.name))
+            # One defined twice (in two arms of an `if`) is one test.
+            removals += [] if removal in removals else [removal]
+    removals += [
+        removal
+        for i, (_, removal) in enumerate(stubs)
+        if not removal.text.startswith("the rows of ") or removal not in [r for _, r in stubs[:i]]
+    ]
     if not removals:
         return source, []
     result = source

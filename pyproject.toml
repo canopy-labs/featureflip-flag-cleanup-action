@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.32.0"
+version = "2.33.0"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -942,7 +942,13 @@ dependencies = [
     # Kotlin: a branch or a loop body still holds exactly one statement after an
     # edit. Go, Kotlin, Python, Ruby, Swift: a deleted comment no longer takes the
     # `;` before it. No grammar rev moved.
-    "polyglot-piranha==0.80.0",
+    #
+    # 0.81.0. C#: a folded `ref` conditional keeps the surviving operand without
+    # the arm's own `ref` (`ref (<read> ? ref a : ref b)` is `ref a`, not
+    # `ref (ref a)`). PHP: the grammar moved to canopy-labs/tree-sitter-php
+    # 79f6f77, 0.24.2 plus the two patches named at the tree-sitter-php pin below;
+    # that wheel is the same commit, so the two pins go together.
+    "polyglot-piranha==0.81.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.
@@ -1048,23 +1054,16 @@ dependencies = [
     "tree-sitter-swift==0.7.4+canopy.9",
     "tree-sitter-kotlin>=1.1,<2",
     "tree-sitter-python>=0.23,<0.26",
-    # PHP. Capped on minor like the others. NOT pinned exactly to what the
-    # engine bundles, and it cannot be: the engine pins tree-sitter-php 0.24.2
-    # while PyPI tops out at 0.24.1, so an `==` pin would be unresolvable.
-    #
-    # The version gap is not the thing that matters — the NODE NAMES are, and
-    # they were verified to agree rather than assumed: every node this tool's
-    # rules and Gate 1 profile name (`member_call_expression`,
-    # `function_call_expression`, `name`, `string`, `encapsed_string`,
-    # `string_content`, `arguments`, `argument`, `boolean`, `else_if_clause`,
-    # `parenthesized_expression`, `compound_statement`) was read off the 0.24.1
-    # wheel's parse tree and then compiled and matched INSIDE the 0.6.0 engine.
-    # A query naming a node the engine's grammar lacks fails loudly at
-    # query-compile time (`QueryError { kind: NodeType }`), which is how the
-    # `(false)`-vs-`(boolean)` difference was caught — so this skew cannot rot
-    # silently the way the TypeScript one did (see the grammar-parity section
-    # in CLAUDE.md; that one diverged in error RECOVERY, which no query names).
-    "tree-sitter-php>=0.24.1,<0.25",
+    # PHP. A canopy-labs/tree-sitter-php wheel, built from the commit the engine
+    # bundles: Gate 1 and the engine have to read a file the same way. Move both
+    # together. It is upstream 0.24.2 plus two changes:
+    #   - a nowdoc or heredoc ends before any character that cannot continue its
+    #     closing word (`PROMPT.$x`, `PROMPT . 'y'`); stock 0.24 swallows the
+    #     rest of the file, and the file was refused.
+    #   - `clone($x, ['a' => 1])` (PHP 8.5).
+    # Not a newer upstream: 0.25.2 to 0.26.0 refuse functions named like a cast
+    # type (`string('x')`, `object(Foo::class)`), and 0.25.1 a class called `Binary`.
+    "tree-sitter-php==0.24.2+canopy.1",
     # Ruby. Pinned EXACTLY, like tree-sitter-c-sharp and unlike the PHP entry
     # above: the engine's `crates/core/Cargo.toml` reads `tree-sitter-ruby =
     # "0.23.1"` and PyPI's top version is the same, so there is no skew to

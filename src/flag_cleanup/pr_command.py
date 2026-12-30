@@ -75,13 +75,14 @@ from flag_cleanup.github_ops import GitHubApi, GitHubEnv, flag_key_from_branch
 from flag_cleanup.pr_event import PullRequestComment, commented_pull_request
 from flag_cleanup.run_context import github_env_from
 from flag_cleanup.residue import Residue
+from flag_cleanup.python_patches import DeletedClass
 from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
-from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, PINNED_STUB
+from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, PINNED_STUB, TEST_CLASS
 from flag_cleanup.ts_tests import (
     IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
     VACUOUS_ASSERTION,
@@ -1206,6 +1207,7 @@ def _dry_run_caveats(
             "the flag to the branch being removed"
         )
     removed_tests = sum(1 for _, kind, _ in test_doubles if kind in ("test", "setter test"))
+    classes = [DeletedClass.of(text) for _, kind, text in test_doubles if kind == TEST_CLASS]
     sibling_tests = sum(1 for _, kind, _ in test_doubles if kind == "sibling test")
     pinned = sum(1 for _, kind, _ in test_doubles if kind == "pinned parameter")
     pinned_stubs = sum(1 for _, kind, _ in test_doubles if kind == PINNED_STUB)
@@ -1256,6 +1258,11 @@ def _dry_run_caveats(
             f"{removed_tests} test(s) whose mock returns the removed value "
             "would be deleted"
         )
+    if classes:
+        notes.append(
+            f"{len(classes)} test class(es) pinned to the removed value would be deleted, "
+            f"with {sum(len(c.tests) for c in classes)} test(s)"
+        )
     if sibling_tests:
         notes.append(
             f"{sibling_tests} test(s) reading through a deleted sibling "
@@ -1270,7 +1277,7 @@ def _dry_run_caveats(
     if flag_value:
         notes.append(f"{flag_value} assertion(s) of the flag's own value would be deleted")
     mock_lines = (
-        len(test_doubles) - removed_tests - sibling_tests - pinned - pinned_stubs - phases - flag_value
+        len(test_doubles) - removed_tests - len(classes) - sibling_tests - pinned - pinned_stubs - phases - flag_value
         - false_titles - facts - renamed_methods - renamed_for_gate - gate_named - duplicates - folded - rows - rebuilt
         - unset_default
     )
