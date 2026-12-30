@@ -8,9 +8,12 @@ and its module the enclosing namespace, both lowercased: PHP resolves class
 and namespace names case-insensitively. A namespace constant has no owner.
 Constant names keep their case, as PHP compares them.
 
-A trait's constant is never offered: PHP rejects ``Trait::NAME``, so no read
-of one could be proven, and the in-file rules already handle one that no
-other file mentions.
+A trait's constant (PHP 8.2) is read through the classes using the trait:
+``Keys::NAME``, and ``self::``/``static::``/``parent::`` in a class or trait
+that gets it from there. Such a read is proven when every class it may mean
+finds that declaration and no other (:func:`_judge_through_trait`). A private
+one is offered too, since the using class reads it as its own. ``Trait::NAME``
+itself is an error in PHP, and keeps the declaration.
 
 A class constant can also be read without its name being spelled, from the
 class taken whole: ``Keys::class`` handed to reflection or ``constant()``, a
@@ -46,8 +49,10 @@ Repository classes come from an index over every PHP file except Composer's
 from __future__ import annotations
 
 import functools
+import os
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -61,11 +66,9 @@ from flag_cleanup import key_const, key_const_visibility, syntax
 #: two equal.
 PHP_EXTENSIONS: tuple[str, ...] = (".php", ".phtml", ".inc", ".module")
 
-#: Class-likes whose constants another file can name as ``Owner::NAME``.
-_OWNERS = frozenset({"class_declaration", "interface_declaration", "enum_declaration"})
-#: Every class-like: what can compete with an owner, or stand between a
-#: reader's class and it.
-_CLASS_LIKES = _OWNERS | {"trait_declaration"}
+#: Class-likes a constant can be declared in, and what can compete with an
+#: owner or stand between a reader's class and it.
+_CLASS_LIKES = frozenset({"class_declaration", "interface_declaration", "enum_declaration", "trait_declaration"})
 _BODIES = frozenset({"declaration_list", "enum_declaration_list"})
 #: The ways a class name is written.
 _CLASS_NAMES = frozenset({"name", "qualified_name", "relative_name"})
@@ -400,14 +403,14 @@ def declarations(path: str, source: str, flag_key: str) -> list[xk.KeyDeclaratio
     found: list[xk.KeyDeclaration] = []
     for const in key_const.key_consts(root, source.encode("utf-8"), "php", flag_key):
         if not key_const_visibility.visible_key_consts([const], "php"):
-            continue  # private, or local: no other file can name it
+            continue  # private outside a trait, or local: no other file can name it
         node = const.declaration
         body = node.parent
         if body is not None and body.type in _BODIES:
             owner = body.parent
             name = owner.child_by_field_name("name") if owner is not None else None
-            if owner is None or owner.type not in _OWNERS or name is None or not _top_level(owner):
-                continue  # a trait, an anonymous class, or one declared conditionally
+            if owner is None or owner.type not in _CLASS_LIKES or name is None or not _top_level(owner):
+                continue  # an anonymous class, or one declared conditionally
             owner_name: str | None = _text(name).lower()
         elif _top_level(node):
             owner_name = None
@@ -415,7 +418,9 @@ def declarations(path: str, source: str, flag_key: str) -> list[xk.KeyDeclaratio
             continue
         section = _section_at(sections, node.start_byte)
         if section is not None:
-            found.append(xk.KeyDeclaration(path, const.name, owner_name, section.namespace))
+            found.append(
+                xk.KeyDeclaration(path, const.name, owner_name, section.namespace, enclosed=_enclosed(const))
+            )
     from flag_cleanup import cross_file_php_features as features
 
     entries, _refused = _enum_entries(path, root, source, flag_key)
@@ -423,6 +428,42 @@ def declarations(path: str, source: str, flag_key: str) -> list[xk.KeyDeclaratio
     if vendored(Path(path).resolve()):
         return [replace(d, third_party=True) for d in found + entries]
     return found + entries
+
+
+def only_in_traits(source: str, flag_key: str) -> bool:
+    """Whether every key constant ``source`` declares is a trait's."""
+    consts = key_const.key_consts(syntax._parse(source, "php"), source.encode("utf-8"), "php", flag_key)
+    return bool(consts) and all(key_const_visibility._in_php_trait(c.declaration) for c in consts)
+
+
+def _enclosed(const: key_const.KeyConst) -> bool:
+    """Whether ``const`` is a trait's private constant: read in the trait, the
+    classes using it and the other traits those use, and nowhere else."""
+    return key_const_visibility._in_php_trait(const.declaration) and any(
+        c.type == "visibility_modifier" and _text(c).lower() == "private" for c in const.declaration.children
+    )
+
+
+def enclosed_in(repo_dir: str, paths: Iterable[str], flag_key: str) -> frozenset[str] | None:
+    """:func:`enclosed_readers` for the key constants ``paths`` declare, or
+    None when another file may read one of them from anywhere."""
+    found: list[xk.KeyDeclaration] = []
+    for path in paths:
+        try:
+            source = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        declared = declarations(str(Path(path).resolve()), source, flag_key)
+        root = syntax._parse(source, "php")
+        visible = [
+            c
+            for c in key_const.key_consts(root, source.encode("utf-8"), "php", flag_key)
+            if key_const_visibility.visible_key_consts([c], "php")
+        ]
+        if len(declared) != len(visible) or not all(d.enclosed for d in declared):
+            return None  # an enum case, a feature class, or a conditional declaration too
+        found += declared
+    return enclosed_readers(tuple(found), repo_dir) if found else None
 
 
 def _class_likes(
@@ -610,7 +651,15 @@ def vendored(path: Path) -> bool:
     """Whether ``path`` sits in a Composer ``vendor/`` directory: one beside a
     ``composer.json``. A dependency's code cannot name the application's own
     constants without a dependency cycle, and parsing it dominates the cost."""
-    return any(p.name == "vendor" and (p.parent / "composer.json").is_file() for p in path.parents)
+    # Asked of every file each time the class index is consulted, so text
+    # first: nearly every path has no such directory.
+    text = str(path)
+    at = 0 if text.startswith("vendor/") else text.find("/vendor/") + 1 or -1
+    while at >= 0:
+        if os.path.isfile(f"{text[:at]}composer.json"):
+            return True
+        at = text.find("/vendor/", at) + 1 or -1
+    return False
 
 
 @dataclass(frozen=True)
@@ -634,6 +683,11 @@ class _Share:
     aliases: frozenset[str] = frozenset()
     #: The anonymous classes, which no name reaches.
     anonymous: tuple[_ClassInfo, ...] = ()
+    #: Of a file that did not parse whole, the names it declares a class-like
+    #: under and every word in it, lowercased: what the parse may have missed.
+    broken: tuple[frozenset[str], frozenset[str]] | None = None
+    #: A ``class_alias()`` here makes a name that cannot be read an alias.
+    any_alias: bool = False
 
 
 def _links(
@@ -660,6 +714,23 @@ def _class_info(fqn: str, node: Node, sections: list[_Section], imports: list[_I
     )
 
 
+#: What PHP allows between two tokens.
+_GAP = r"(?:\s|/\*.*?\*/|(?://|\#)[^\n]*\n)"
+#: A PHP name, in lowercased text.
+_NAME = r"[a-z_\x80-\U0010ffff][0-9a-z_\x80-\U0010ffff]*"
+_WORD = re.compile(_NAME)
+
+
+def _declaring(keywords: str) -> re.Pattern[str]:
+    """The names lowercased text declares with one of ``keywords``. A keyword
+    may be the last word of a comment above the declaration (``// Its trait``),
+    so each match takes the keyword alone and only looks at what follows."""
+    return re.compile(rf"\b(?:{keywords})(?={_GAP}+({_NAME}))", re.DOTALL)
+
+
+_DECLARED = _declaring("class|trait|enum|interface")
+
+
 def _share(text: str) -> tuple[_Share, bool]:
     root = syntax._parse(text, "php")
     sections, imports = _sections(root), _imports(root)
@@ -675,8 +746,12 @@ def _share(text: str) -> tuple[_Share, bool]:
             _join(namespace, [name]) for namespace, name in _runtime_names(root, sections, imports)[1]
         )
     except xk.DeclarationsUnreadable:
-        return _Share(classes, anonymous=anonymous), False  # an alias of anything, under any name
-    return _Share(classes, aliases, anonymous), not root.has_error
+        aliases = None  # an alias of anything, under any name
+    broken = None
+    if root.has_error:
+        lowered = text.lower()
+        broken = frozenset(_DECLARED.findall(lowered)), frozenset(_WORD.findall(lowered))
+    return _Share(classes, aliases or frozenset(), anonymous, broken, aliases is None), aliases is not None and broken is None
 
 
 @dataclass(frozen=True)
@@ -690,6 +765,13 @@ class _Index:
     aliases: frozenset[str] = frozenset()
     #: Every anonymous class, for what it inherits and redeclares.
     anonymous: tuple[_ClassInfo, ...] = ()
+    #: The path of every file with a :attr:`_Share.broken`, and that.
+    broken: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = ()
+    any_alias: bool = False
+    #: Some file could not be read at all.
+    unreadable: bool = False
+    #: Every class-like, the anonymous ones too, with its file.
+    placed: tuple[tuple[_ClassInfo, str], ...] = ()
 
     def reaches(self, fqn: str, owner: str) -> bool:
         """Whether the class ``fqn`` may be, or inherit from, ``owner``.
@@ -739,7 +821,7 @@ class _Index:
         return fqn != owner and fqn in self.by_fqn and not self.reaches(fqn, owner)
 
 
-def _combine(shares: list[tuple[str, _Share]], incomplete: bool, _unreadable: bool) -> _Index:
+def _combine(shares: list[tuple[str, _Share]], incomplete: bool, unreadable: bool) -> _Index:
     by_fqn: dict[str, list[_ClassInfo]] = defaultdict(list)
     aliases: set[str] = set()
     anonymous: list[_ClassInfo] = []
@@ -749,7 +831,11 @@ def _combine(shares: list[tuple[str, _Share]], incomplete: bool, _unreadable: bo
         aliases |= share.aliases
         anonymous.extend(share.anonymous)
     return _Index(
-        {k: tuple(v) for k, v in by_fqn.items()}, incomplete, frozenset(aliases), tuple(anonymous)
+        {k: tuple(v) for k, v in by_fqn.items()}, incomplete, frozenset(aliases), tuple(anonymous),
+        tuple((path, *share.broken) for path, share in shares if share.broken is not None),
+        any(share.any_alias for _path, share in shares),
+        unreadable,
+        tuple((info, path) for path, share in shares for info in (*share.classes, *share.anonymous)),
     )
 
 
@@ -897,6 +983,10 @@ def _enclosing_class(node: Node) -> Node | None:
     return None
 
 
+def _is_trait(reader: _Reader, fqn: str) -> bool:
+    return any(info.kind == "trait_declaration" for info in reader.index.by_fqn.get(fqn, ()))
+
+
 def _fqn(decl: xk.KeyDeclaration) -> str:
     return _join(decl.module, [decl.owner or ""])
 
@@ -971,10 +1061,57 @@ def _judge_relative(reader: _Reader, scope: Node, decl: xk.KeyDeclaration) -> st
     return xk.UNSUPPORTED_FORM
 
 
+def _in_closure(node: Node) -> bool:
+    """Whether a closure stands between ``node`` and the class it is written in:
+    ``Closure::bind`` can give it another ``self``."""
+    current = node.parent
+    while current is not None and current.type not in _CLASS_LIKES and current.type != "anonymous_class":
+        if current.type in _SCOPE_BREAKS:
+            return True
+        current = current.parent
+    return False
+
+
+def _judge_through_trait(
+    reader: _Reader, node: Node, scope: Node, decl: xk.KeyDeclaration, accessors: frozenset[str]
+) -> xk.KeyReference | str | None:
+    """``X::NAME`` against a constant declared in a trait: ours when every
+    class ``X`` may be finds that declaration, not ours when none does."""
+    from flag_cleanup import own_file_php
+
+    if scope.type != "relative_scope":
+        written = _segments(scope) if scope.type in _CLASS_NAMES else None
+        if written is None or _text(scope) != _spelled(*written):
+            return xk.UNSUPPORTED_FORM
+        fqn = reader.resolve(scope)
+        if fqn is None or fqn not in reader.index.by_fqn:
+            return xk.IMPORT_UNRESOLVED
+        if fqn == _fqn(decl):
+            return xk.UNSUPPORTED_FORM  # an error in PHP
+    elif _in_closure(scope):
+        return xk.UNSUPPORTED_FORM
+    owner = _fqn(decl)
+    if reader.index.incomplete or len(reader.index.by_fqn.get(owner, ())) != 1:
+        return xk.UNSUPPORTED_FORM
+    classes = own_file_php._Classes(reader.root, reader.path, decl.name, reader.index)
+    found = classes.candidates(scope, owner, False)
+    if not found or any(None in each for each in found):
+        return xk.UNSUPPORTED_FORM
+    if not any(owner in each for each in found):
+        return None
+    if any(each != {owner} for each in found):
+        return xk.UNSUPPORTED_FORM
+    if not _read_call(node, accessors):
+        return xk.NOT_A_READ
+    return xk.KeyReference("", _text(scope), decl.name)
+
+
 def _judge_member(
     reader: _Reader, node: Node, decl: xk.KeyDeclaration, accessors: frozenset[str]
 ) -> xk.KeyReference | str | None:
     scope = node.parent.named_children[0]
+    if decl.kind == xk.CONSTANT and _is_trait(reader, _fqn(decl)):
+        return _judge_through_trait(reader, node, scope, decl, accessors)
     if scope.type == "relative_scope":
         return _judge_relative(reader, scope, decl)
     written = _segments(scope) if scope.type in _CLASS_NAMES else None
@@ -1500,6 +1637,25 @@ def constant_escapes(
             names |= {n for info in index().by_fqn.get(owner, ()) for n in info.constants}
         return names
 
+    traits: list[set[str]] = []
+
+    def by_instance(held: set[str]) -> set[str]:
+        """``held`` without the constants declared in a trait. An instance, or
+        a type receiving one, reaches a constant only by a name built at run
+        time (``$k::{$n}``). Traits are mixed into services, which every
+        constructor names: counting them would keep nearly every such constant."""
+        if held and not traits:
+            index_ = index().by_fqn
+            traits.append(
+                {
+                    p
+                    for owner, paths in owners.items()
+                    if any(info.kind == "trait_declaration" for info in index_.get(owner, ()))
+                    for p in paths
+                }
+            )
+        return held - traits[0] if held else held
+
     found: set[tuple[str, xk.Refusal]] = set()
     # Inline HTML, a Blade view's text included, is no PHP this grammar reads.
     inline: list[tuple[str, int]] = []
@@ -1565,10 +1721,10 @@ def constant_escapes(
                 held = relative(node, "static") | relative(node, "parent")
         elif node.type in ("object_creation_expression", "named_type"):
             # An instance: `new Keys()`, `new static()`, or a type receiving one.
-            held = instance_of(next(iter(node.named_children), None))
+            held = by_instance(instance_of(next(iter(node.named_children), None)))
         elif node.type == "variable_name" and _text(node) == "$this" and not _used_in_place(node):
             # The instance handed on: `register($this)`, `return $this`.
-            held = relative(node, "static")
+            held = by_instance(relative(node, "static"))
         for holder in held:
             found.add((holder, xk.refusal(path, node, xk.UNSUPPORTED_FORM, source)))
     found |= _text_fetches(path, source, inline, owners, index)
@@ -1768,6 +1924,71 @@ def constant_module_pattern(constants: tuple[xk.KeyDeclaration, ...], repo_dir: 
     return re.compile(f"(?i:{xk.mention_pattern(names).pattern})|{_NUMERIC_ESCAPE.pattern}")
 
 
+def enclosed_readers(constants: tuple[xk.KeyDeclaration, ...], repo_dir: str) -> frozenset[str] | None:
+    """Every file with a class-like whose body may read one of ``constants``,
+    each a trait's private one: the trait, whatever uses it through any chain,
+    and the other traits those use. A class using a trait that may be an alias
+    of one, or a file that did not parse whole and spells one of the names,
+    may be on the way. None when a file could not be read at all.
+
+    A class taken whole outside them (``Keys::class``) is not looked for, as
+    for a class's own private constant."""
+    index = php_index(repo_dir)
+    if index.unreadable:
+        return None
+
+    def traits(info: _ClassInfo) -> list[str | None]:
+        return [parent for role, parent, _simple in info.links if role == "uses"]
+
+    users: dict[str, list[tuple[_ClassInfo, str]]] = defaultdict(list)
+    pending: list[tuple[_ClassInfo, str]] = []
+    for info, path in index.placed:
+        for trait in traits(info):
+            if trait is None or trait in index.aliases or (index.any_alias and trait not in index.by_fqn):
+                pending.append((info, path))  # it may be one of them under another name
+            else:
+                users[trait].append((info, path))
+    declared_in: dict[str, set[str]] = defaultdict(set)
+    for info, path in index.placed:
+        if info.fqn:
+            declared_in[info.fqn].add(path)
+    found = {d.path for d in constants}
+    seen: set[str] = set()
+    beside: set[str] = set()
+
+    def follow(fqn: str) -> None:
+        if fqn not in seen:
+            seen.add(fqn)
+            found.update(declared_in.get(fqn, ()))
+            pending.extend(users.get(fqn, ()))
+
+    for decl in constants:
+        follow(_fqn(decl))
+    while True:
+        while pending:
+            info, path = pending.pop()
+            found.add(path)
+            beside.update(t for t in traits(info) if t is not None)
+            if info.fqn:
+                follow(info.fqn)
+        names = {fqn.rsplit("\\", 1)[-1] for fqn in seen | beside}
+        for path, declared, words in index.broken:
+            if path not in found and not names.isdisjoint(words):
+                found.add(path)
+                for fqn in (f for f in {*index.by_fqn, *users} if f.rsplit("\\", 1)[-1] in declared):
+                    follow(fqn)
+        if not pending:
+            break
+    # The other traits those use run in them too, but what else uses one does not.
+    walked: set[str] = set()
+    while beside:
+        fqn = beside.pop()
+        walked.add(fqn)
+        found.update(declared_in.get(fqn, ()))
+        beside.update(t for i in index.by_fqn.get(fqn, ()) for t in traits(i) if t is not None and t not in walked)
+    return frozenset(found)
+
+
 xk.register(
     "php",
     xk.Profile(
@@ -1783,5 +2004,7 @@ xk.register(
         # a string): reflection reaches every constant without spelling one.
         constant_escapes=constant_escapes,
         constant_module_pattern=constant_module_pattern,
+        escapes_match_module_pattern=True,
+        enclosed_readers=enclosed_readers,
     ),
 )

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -26,6 +27,8 @@ from flag_cleanup.config import Config
 from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
 from flag_cleanup.failing_assertions import FLAG_VALUE_ASSERTION
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
+from flag_cleanup.argument_effects import DROPPED_INOUT
+from flag_cleanup.ts_argument_effects import ASSUMED_CONTEXT, DROPPED_CALL
 from flag_cleanup.ts_unread_members import UNREAD_FACTORY_PARAMETER
 from flag_cleanup.constant_args_csharp import KEPT as KEPT_CONSTANT, REMOVED as REMOVED_CONSTANT
 from flag_cleanup.constant_method_csharp import INLINED as INLINED_CONSTANT_METHOD, KEPT as KEPT_CONSTANT_METHOD
@@ -65,8 +68,11 @@ from flag_cleanup.mock_stubs import (
     DEFAULT_TEST,
     DEFAULT_TEST_KEPT,
     SIBLING_TEST,
+    KEPT_VALUE_TEST,
+    OTHER_DEFINITION,
     TEST,
     TEST_CLASS,
+    TEST_DEFINITION,
     TEST_PHASE,
     TEST_ROWS,
     THEORY_FACT,
@@ -288,6 +294,9 @@ REPORTED_BINDING_KINDS = frozenset(
         ENUM_DATA_PATH,
         DISCARDED_CALL,
         HOISTED_CALL,
+        DROPPED_CALL,
+        ASSUMED_CONTEXT,
+        DROPPED_INOUT,
         DECLARED_CALL,
         go_handles.SIDE_EFFECTS,
         INLINED_FORWARDER,
@@ -1207,6 +1216,70 @@ def _hoisted_call_lines(hoisted: list[tuple[str, str]]) -> list[str]:
         "`side-effect-free-calls` has later removals delete such calls themselves:",
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in hoisted[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _assumed_context_lines(assumed: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each value a removed read was handed that was taken
+    for the evaluation context by its name, or nothing."""
+    if not assumed:
+        return []
+    count = len(assumed)
+    return [
+        f"> **{count} {'value' if count == 1 else 'values'} taken for the context of a removed read.** Nothing "
+        "used that read's answer, and such a read is removed only when it was not handed a callback. "
+        f"{'This value was' if count == 1 else 'These values were'} taken for the read's evaluation context by "
+        "name. If one is a function that was given the flag's answer, it is no longer "
+        "called. The lines are those before the removal:",
+        ">",
+        *[f"> - {_md_code(path)} line {line}: {_md_code(value)}"
+          for path, text in assumed[:20] for line, _colon, value in [text.partition(": ")]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _dropped_call_lines(dropped: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each call, and what goes like one, that no longer
+    runs because the flag read it was an argument of is gone, or nothing.
+
+    Most built the evaluation context for that read, which the reviewer can
+    tell and the run cannot.
+    """
+    if not dropped:
+        return []
+    count = len(dropped)
+    # A `return`, `throw` or `print` in an argument is listed here too.
+    noun = "call or expression no longer runs" if count == 1 else "calls or expressions no longer run"
+    named = [(path, *text.partition(": ")[::2]) for path, text in dropped[:20]]
+    return [
+        f"> **{count} {noun}.** {'It was' if count == 1 else 'Each was'} an argument of a "
+        "removed flag read, so it went with the read. That is right for a call that only "
+        "built the read's evaluation context. If it did anything else, put it back as a "
+        "statement of its own. Naming the function in `side-effect-free-calls` stops later "
+        "removals from listing it. The lines are those before the removal:",
+        ">",
+        *[f"> - {_md_code(path)} line {line}: {_md_code(call)}" for path, line, call in named],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _dropped_inout_lines(dropped: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each Swift ``&value`` a removed read was handed, or
+    nothing."""
+    if not dropped:
+        return []
+    count = len(dropped)
+    named = [(path, *text.partition(": ")[::2]) for path, text in dropped[:20]]
+    return [
+        f"> **{count} {'value is' if count == 1 else 'values are'} no longer passed `inout`.** A removed flag "
+        "read was handed `&value`, so it could have changed it. Check that nothing relied on that. The lines "
+        "are those before the removal:",
+        ">",
+        *[f"> - {_md_code(path)} line {line}: {_md_code(value)}" for path, line, value in named],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
         "",
     ]
@@ -2924,6 +2997,15 @@ def pr_body(
     hoisted_calls = [
         (path, text) for path, kind, text in bindings if kind == HOISTED_CALL
     ]
+    dropped_calls = [
+        (path, text) for path, kind, text in bindings if kind == DROPPED_CALL
+    ]
+    assumed_contexts = [
+        (path, text) for path, kind, text in bindings if kind == ASSUMED_CONTEXT
+    ]
+    dropped_inouts = [
+        (path, text) for path, kind, text in bindings if kind == DROPPED_INOUT
+    ]
     declared_calls = [
         (path, text) for path, kind, text in bindings if kind == DECLARED_CALL
     ]
@@ -3039,6 +3121,9 @@ def pr_body(
     lines += _emptied_effect_lines(emptied_effects)
     lines += _discarded_call_lines(discarded_calls)
     lines += _hoisted_call_lines(hoisted_calls)
+    lines += _dropped_call_lines(dropped_calls)
+    lines += _assumed_context_lines(assumed_contexts)
+    lines += _dropped_inout_lines(dropped_inouts)
     lines += _unread_binding_lines(unread_bindings)
     emptied_rows = [b for b in bindings if b[1] in (go_emptied.FUNCTION, go_emptied.CALL)]
     if emptied_rows:
@@ -3214,6 +3299,8 @@ def pr_body(
         ]
     mocked_tests = [(path, text) for path, kind, text in test_doubles if kind == "test"]
     test_classes = [(path, DeletedClass.of(text)) for path, kind, text in test_doubles if kind == TEST_CLASS]
+    kept_value_tests = [(path, text) for path, kind, text in test_doubles if kind == KEPT_VALUE_TEST]
+    definitions = [(path, text) for path, kind, text in test_doubles if kind == TEST_DEFINITION]
     setter_tests = [(path, text) for path, kind, text in test_doubles if kind == SETTER_TEST]
     setup_tests = [(path, text) for path, kind, text in test_doubles if kind == SETUP_TEST]
     reached_tests = [(path, text) for path, kind, text in test_doubles if kind == REACHED_TEST]
@@ -3266,13 +3353,16 @@ def pr_body(
             f"**{deleted}** branch, which this pull request deletes — so its "
             "assertions describe behaviour the code can no longer produce. The "
             "choice was made from the mock's own return value, not the test's "
-            f"name; a test {'outside the classes listed below ' if test_classes else ''}"
+            f"name; a test {'not listed below ' if kept_value_tests else 'outside the classes listed below ' if test_classes else ''}"
             "whose mock returned the kept value stayed, without the mock:",
             ">",
-            *_every_test([(1, f"> - {_md_code(path)} — {_md_code(text)}") for path, text in mocked_tests]),
+            *_every_test([(_OWN, _test_row(path, text)) for path, text in mocked_tests]),
             "",
         ]
-    lines += _test_class_lines(test_classes, "false" if candidate.treatment else "true", deleted)
+    removed_value = "false" if candidate.treatment else "true"
+    lines += _kept_value_test_lines(kept_value_tests, removed_value, deleted)
+    lines += _test_definition_lines(definitions)
+    lines += _test_class_lines(test_classes, removed_value, deleted)
     if reached_tests:
         count = len(reached_tests)
         noun = "test was" if count == 1 else "tests were"
@@ -3842,18 +3932,72 @@ def _fitted(lines: list[str]) -> str:
     )
 
 
-def _every_test(rows: list[tuple[int, str]]) -> list[str]:
-    """Every row of a list of deleted tests, each given with how many tests it names. One
-    too long for a description ends in how many are missing and where they are."""
+#: What a row of a list of deleted tests names (:func:`_every_test`).
+_CLASS, _OWN, _INHERITED, _UNREAD = "class", "test", "inherited test", "base class"
+
+
+def _every_test(rows: list[tuple[str, str]]) -> list[str]:
+    """Every row of a list of deleted tests, each given with what it names. One too long
+    for a description ends in how many of each are missing, and where to find them."""
     size, shown = 0, 0
     for _, row in rows:
         if size + len(row) + 1 > _TEST_LIST_LIMIT:
             break
         size, shown = size + len(row) + 1, shown + 1
-    missing = sum(count for count, _ in rows[shown:])
-    return [row for _, row in rows[:shown]] + (
-        [f"> - ...and {missing} more, too many to list here: the diff shows each one"] if missing else []
-    )
+    missing = Counter(kind for kind, _ in rows[shown:])
+    found = [row for _, row in rows[:shown]]
+    if missing[_OWN] or missing[_CLASS]:
+        whole = f", {missing[_CLASS]} whole class{'' if missing[_CLASS] == 1 else 'es'} among them" if missing[_CLASS] else ""
+        found.append(f"> - ...and {missing[_OWN]} more{whole}, too many to list here: the diff shows each one")
+    if missing[_INHERITED] or missing[_UNREAD]:
+        parts = [
+            f"{missing[kind]} {noun}{'' if missing[kind] == 1 else plural}"
+            for kind, noun, plural in ((_INHERITED, "inherited test", "s"), (_UNREAD, "base class", "es"))
+            if missing[kind]
+        ]
+        found.append(
+            f"> - ...and {' and '.join(parts)} not named here, which the diff does not show: "
+            "look at the bases of the deleted classes"
+        )
+    return found
+
+
+def _test_row(path: str, text: str) -> str:
+    name = text.removesuffix(OTHER_DEFINITION)
+    note = "" if name == text else " (another definition stays; check that it still runs)"
+    return f"> - {_md_code(path)} — {_md_code(name)}{note}"
+
+
+def _kept_value_test_lines(tests: list[tuple[str, str]], removed: str, deleted: str) -> list[str]:
+    """The callout for the kept-value tests a Python class that stays loses."""
+    if not tests:
+        return []
+    count = len(tests)
+    it, was = ("It", "was") if count == 1 else ("Each", "were")
+    return [
+        f"> **⚠️ {count} test{'' if count == 1 else 's'} that set the kept value {was} deleted.** {it} is in a test class "
+        f"pinned to `{removed}` — the **{deleted}** branch, which this pull request deletes — and may run code outside "
+        "its own setting, at the class's value. The class stays, for its tests shown not to. "
+        f"{it} may be worth keeping, so check {'it' if count == 1 else 'each one'}:",
+        ">",
+        *_every_test([(_OWN, _test_row(path, text)) for path, text in tests]),
+        "",
+    ]
+
+
+def _test_definition_lines(definitions: list[tuple[str, str]]) -> list[str]:
+    """The callout for a deleted definition of a test that another definition still runs."""
+    if not definitions:
+        return []
+    count = len(definitions)
+    return [
+        f"> **⚠️ {count} duplicate test definition{' was' if count == 1 else 's were'} deleted.** The file defines "
+        f"{'this test' if count == 1 else 'each of these tests'} more than once, and this pull request leaves "
+        "another definition in place, so a test of that name still runs:",
+        ">",
+        *_every_test([(_OWN, f"> - {_md_code(path)} — {_md_code(text)}") for path, text in definitions]),
+        "",
+    ]
 
 
 def _test_class_lines(classes: list[tuple[str, DeletedClass]], removed: str, deleted: str) -> list[str]:
@@ -3861,18 +4005,20 @@ def _test_class_lines(classes: list[tuple[str, DeletedClass]], removed: str, del
     if not classes:
         return []
     count, tests = len(classes), sum(len(cls.tests) for _, cls in classes)
-    rows: list[tuple[int, str]] = []
+    rows: list[tuple[str, str]] = []
     for path, cls in classes:
-        rows.append((0, f"> - {_md_code(path)} — class {_md_code(cls.name)}, {len(cls.tests)} test{'' if len(cls.tests) == 1 else 's'}:"))
+        rows.append(
+            (_CLASS, f"> - {_md_code(path)} — class {_md_code(cls.name)}, {len(cls.tests)} test{'' if len(cls.tests) == 1 else 's'}:")
+        )
         rows += [
-            (1, f">   - {_md_code(test)}" + (", which set the kept value itself" if test in cls.kept else ""))
+            (_OWN, f">   - {_md_code(test)}" + (", which set the kept value itself" if test in cls.kept else ""))
             for test in cls.tests
         ]
-        rows += [(1, f">   - {_md_code(test)}, inherited: it no longer runs for this class") for test in cls.inherited]
-        if cls.unread:
-            rows.append(
-                (0, f">   - any test inherited from {', '.join(map(_md_code, cls.unread))}, whose code this run could not look up")
-            )
+        rows += [(_INHERITED, f">   - {_md_code(test)}, inherited: it no longer runs for this class") for test in cls.inherited]
+        rows += [
+            (_UNREAD, f">   - any test inherited from {_md_code(base)}, whose code this run could not look up")
+            for base in cls.unread
+        ]
     kept = any(cls.kept for _, cls in classes)
     return [
         f"> **⚠️ {count} test class{'' if count == 1 else 'es'} with {tests} test{'' if tests == 1 else 's'} "
@@ -3916,7 +4062,7 @@ _TRIVIAL_ASSERTION = "assertion"
 _NOT_MOCK_LINES = (
     cs_gate_delete.ACTION, cs_gate_delete.CONTROLLER, cs_gate_delete.TEST, cs_gate_delete.REGISTRATION,
     cs_gate_delete.PRIVATE, cs_gate_delete.UNUSED, cs_gate_delete.STUB,
-    go_store_defaults.UNSET_DEFAULT, TEST, TEST_CLASS, SETTER_TEST, SETUP_TEST, REACHED_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
+    go_store_defaults.UNSET_DEFAULT, TEST, TEST_CLASS, KEPT_VALUE_TEST, TEST_DEFINITION, SETTER_TEST, SETUP_TEST, REACHED_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
     FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, RENAMED_FOR_GATE, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
 )
 

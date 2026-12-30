@@ -35,21 +35,21 @@ query = """(
       arguments: (arguments
         . (argument
             . (class_constant_access_expression
-                . [(name) (qualified_name) (relative_name)] @key_owner
+                . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
                 (name) @key_member .) .)))
    (function_call_expression
       function: (name) @sdk_fn
       arguments: (arguments
         . (argument
             . (class_constant_access_expression
-                . [(name) (qualified_name) (relative_name)] @key_owner
+                . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
                 (name) @key_member .) .)))
    ; accessor-arm: (scoped_call_expression
    ; accessor-arm:    name: (name) @sdk_fn
    ; accessor-arm:    arguments: (arguments
    ; accessor-arm:      . (argument
    ; accessor-arm:          . (class_constant_access_expression
-   ; accessor-arm:              . [(name) (qualified_name) (relative_name)] @key_owner
+   ; accessor-arm:              . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
    ; accessor-arm:              (name) @key_member .) .)))
    ] @call
   (#eq? @sdk_fn "boolVariation")
@@ -117,7 +117,7 @@ query = """(
         . (argument
             . (member_access_expression
                 object: (class_constant_access_expression
-                  . [(name) (qualified_name) (relative_name)] @key_owner
+                  . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
                   (name) @key_member .)
                 name: (name) @key_accessor) .)))
    (function_call_expression
@@ -126,7 +126,7 @@ query = """(
         . (argument
             . (member_access_expression
                 object: (class_constant_access_expression
-                  . [(name) (qualified_name) (relative_name)] @key_owner
+                  . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
                   (name) @key_member .)
                 name: (name) @key_accessor) .)))
    ; accessor-arm: (scoped_call_expression
@@ -135,7 +135,7 @@ query = """(
    ; accessor-arm:      . (argument
    ; accessor-arm:          . (member_access_expression
    ; accessor-arm:              object: (class_constant_access_expression
-   ; accessor-arm:                . [(name) (qualified_name) (relative_name)] @key_owner
+   ; accessor-arm:                . [(name) (qualified_name) (relative_name) (relative_scope)] @key_owner
    ; accessor-arm:                (name) @key_member .)
    ; accessor-arm:              name: (name) @key_accessor) .)))
    ] @call

@@ -32,6 +32,7 @@ import re
 import stat
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -144,6 +145,9 @@ class KeyDeclaration:
     #: name may read the key off a flag map, which no rule rewrites. Not part
     #: of a declaration's identity: every declaration of a run holds one key.
     key: str = field(default="", compare=False)
+    #: Only code inside certain classes can read it, which
+    #: :attr:`Profile.enclosed_readers` finds (PHP's private constant of a trait).
+    enclosed: bool = field(default=False, compare=False)
     #: The owner is a class or an object a file can rewrite at run time
     #: (`static readonly` is TypeScript only): an escape that is not provably
     #: read-only voids every read of the entry.
@@ -348,6 +352,14 @@ class Profile:
     constant_module_pattern: (
         Callable[[tuple[KeyDeclaration, ...], str], re.Pattern[str]] | None
     ) = None
+    #: Whether a file :attr:`constant_module_pattern` does not match can hold
+    #: no escape either, so only the others are asked: most files a common
+    #: constant name finds spell some other class's.
+    escapes_match_module_pattern: bool = False
+    #: ``(enclosed constants, repo_dir)``: every file that can read one, or None
+    #: when that cannot be told. Any other file spelling the name means another,
+    #: so no other is searched.
+    enclosed_readers: Callable[[tuple[KeyDeclaration, ...], str], frozenset[str] | None] | None = None
     #: ``(default exports, repo_dir)``: what a file's text holds when it can
     #: import one of the :data:`DEFAULT_EXPORT` declarations, directly or
     #: through a barrel, without spelling any name of ours. Those files are
@@ -545,6 +557,29 @@ class _Parsed(Generic[_Contribution]):
     complete: bool
 
 
+#: ``{(index, checkout root): what it holds}`` inside :func:`steady_indexes`.
+_STEADY: ContextVar[dict[tuple[int, str], object] | None] = ContextVar("steady_indexes", default=None)
+
+
+@contextmanager
+def steady_indexes(language: str) -> Iterator[None]:
+    """A pass over the checkout that writes no file: each index is brought up
+    to date once and then handed out as it is.
+
+    Asking an index costs a ``stat`` of every file, and a pass over a common
+    constant name asks for each of a thousand files. A block that rewrites
+    anything must not be one of these: its later questions would be answered
+    from the files as they were. PHP only, whose judges ask per file."""
+    if language != "php" or _STEADY.get() is not None:
+        yield
+        return
+    token = _STEADY.set({})
+    try:
+        yield
+    finally:
+        _STEADY.reset(token)
+
+
 class CheckoutIndex(Generic[_Contribution, _Index]):
     """One language's index over the whole checkout, for a profile to consult.
 
@@ -593,6 +628,17 @@ class CheckoutIndex(Generic[_Contribution, _Index]):
         self._built: dict[str, tuple[tuple, _Index]] = {}
 
     def __call__(self, repo_dir: str) -> _Index:
+        steady = _STEADY.get()
+        if steady is None:
+            return self._current(repo_dir)
+        from flag_cleanup import source_index
+
+        key = (id(self), source_index.checkout_root(repo_dir))
+        if key not in steady:
+            steady[key] = self._current(repo_dir)
+        return steady[key]
+
+    def _current(self, repo_dir: str) -> _Index:
         from flag_cleanup import source_index
         from flag_cleanup.cross_file_jvm_guest import walk_suffixes
 
@@ -966,7 +1012,8 @@ def resolve(
     token = RESOLVING.set((repo_dir, frozenset(accessors)))
     removed_as = REMOVED_AS.set(treatment)
     try:
-        return _resolve(repo_dir, language, flag_key, key_files, accessors, treatment=treatment)
+        with steady_indexes(language):
+            return _resolve(repo_dir, language, flag_key, key_files, accessors, treatment=treatment)
     finally:
         REMOVED_AS.reset(removed_as)
         RESOLVING.reset(token)
@@ -1100,6 +1147,7 @@ def _resolve(
     )
     # Or a constant's module, without spelling the constant: `use(keys)`.
     constants_of = tuple(d for d in unique if d.kind == CONSTANT) if profile.constant_escapes else ()
+    whole = None
     if constants_of and profile.constant_module_pattern is not None:
         whole = profile.constant_module_pattern(constants_of, repo_dir)
         also = whole if also is None else re.compile(f"(?:{also.pattern})|(?:{whole.pattern})")
@@ -1117,7 +1165,12 @@ def _resolve(
     # Ignored build output included: a competing declaration there still
     # decides which constant a tracked reader gets. Its own mentions are
     # skipped below.
-    for path in mention_files(
+    enclosing = (
+        profile.enclosed_readers(tuple(declarations), repo_dir)
+        if profile.enclosed_readers is not None and all(d.enclosed for d in declarations)
+        else None
+    )
+    for path in sorted(enclosing) if enclosing is not None else mention_files(
         repo_dir, names | owners, exclude=(), with_ignored=True, also=also, extra_suffixes=unparsed
     ):
         try:
@@ -1336,6 +1389,8 @@ def _resolve(
         for path, source in sorted(sources.items()):
             escapes = _escape_hook(profile, path, family_extensions)
             if source is None or path in ignored or escapes is None:
+                continue
+            if profile.escapes_match_module_pattern and whole is not None and whole.search(source) is None:
                 continue
             # The declaring file included: an owner that reflects over itself
             # (`self::class`, `Keys.class.getFields()`) spells no constant's

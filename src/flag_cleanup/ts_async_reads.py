@@ -823,7 +823,7 @@ def _returned_expressions(subject: Node) -> list[Node | None]:
 
 
 #: A doc tag that declares what a function gives back, or the type it is held as.
-_JSDOC_DECLARES = re.compile(r"@(?:returns?|type|satisfies|overload|async)\b")
+_JSDOC_DECLARES = re.compile(r"@(?:returns?|type|satisfies|overload|async|implements)\b|@(?:extends|augments)\b[^\n]*<")
 
 
 def _does_nothing(function: Node) -> bool:
@@ -857,8 +857,9 @@ def _does_nothing(function: Node) -> bool:
 def _declared_or_decorated(function: Node) -> bool:
     """Whether ``function``, or anything it is written in up to its statement
     (the member, object, class, call or declaration holding it, and a function
-    that returns it), carries a declared type, a cast, a decorator or a doc
-    tag declaring one: what is declared may name a Promise the body does not
+    that returns it), carries a declared type, a cast, a decorator, a class
+    header naming one (``implements Client``, ``extends Base<Client>``) or a
+    doc tag declaring one: what is declared may name a Promise the body does not
     show."""
     from flag_cleanup import cross_file_keys
 
@@ -869,6 +870,11 @@ def _declared_or_decorated(function: Node) -> bool:
         if any(node.child_by_field_name(f) is not None for f in ("type", "return_type", "type_arguments")):
             return True
         if any(c.type == "decorator" for c in node.children):
+            return True
+        if any(
+            clause.type == "implements_clause" or clause.child_by_field_name("type_arguments") is not None
+            for c in node.children if c.type == "class_heritage" for clause in c.named_children
+        ):
             return True
         target = node.child_by_field_name("left") if node.type == "assignment_expression" else None
         if target is not None and any(

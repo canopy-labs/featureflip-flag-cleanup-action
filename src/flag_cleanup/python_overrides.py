@@ -76,7 +76,7 @@ from flag_cleanup import (
     source_index,
     syntax,
 )
-from flag_cleanup.mock_stubs import STUB, TEST, TEST_CLASS, Removal
+from flag_cleanup.mock_stubs import KEPT_VALUE_TEST, STUB, TEST, TEST_CLASS, Removal
 
 #: The pins ``waffle.testutils`` provides, all ``(name, active)``.
 _PINS = frozenset({"override_flag", "override_switch", "override_sample"})
@@ -104,6 +104,8 @@ class _Test:
     pins: list[_Pin] = field(default_factory=list)
     #: For a class deleted whole: what the report says of it.
     whole: python_patches.DeletedClass | None = None
+    #: Whether it goes from a class that stays although it set the kept value.
+    kept_value: bool = False
 
 
 def _text(node: Node | None) -> str:
@@ -590,6 +592,8 @@ def _removed_value_class(
         # test is part of it.
         body = definition.child_by_field_name("body")
         drop = [t for t in inside if t not in kept and body is not None and t.outer.parent is not None and t.outer.parent.id == body.id]
+        for test in drop:
+            test.kept_value = any(test is r for r in reached)  # identity: the _Test records themselves
         return _Partial(drop, pin)
     # A module whose only tests these are is left with none: a runner told to
     # run it by name (a CI job, a label list) would fail.
@@ -601,28 +605,15 @@ def _removed_value_class(
     whole = _Test(definition, name, outer)
     # The class goes whole: every test of it is named, nested classes' too. A
     # `test*` function inside a function is part of that one.
-    collected = [t for t in inside if _collected(t, definition)]
-
-    def labels(some: list[_Test]) -> list[str]:
-        return list(dict.fromkeys(python_patches._label(t.node, t.name, definition) for t in some))
-
+    listed, _ = python_override_classes.class_tests(definition)
+    set_kept = {
+        python_patches._label(t.node, t.name, definition) for t in reached if not python_patches._in_function(t.node, definition)
+    }
     inherited, unread = python_override_classes.inherited_tests(definition, path, root, repo_dir)
     whole.whole = python_patches.DeletedClass(
-        python_patches._label(definition, name), labels(collected),
-        labels([t for t in collected if any(t is r for r in reached)]),  # identity: the _Test records themselves
-        inherited, unread,
+        python_patches._label(definition, name), listed, [t for t in listed if t in set_kept], inherited, unread
     )
     return whole
-
-
-def _collected(test: _Test, definition: Node) -> bool:
-    """Whether a test of class ``definition`` is a method, not a function inside one."""
-    current = test.node.parent
-    while current is not None and current.id != definition.id:
-        if current.type in ("function_definition", "lambda"):
-            return False
-        current = current.parent
-    return True
 
 
 #: Decorators a helper may carry and still be called only for what it does.
@@ -843,9 +834,10 @@ def resolve(
         elif any(h.outer.id == test.outer.id for h in helpers):
             removals.append(Removal(STUB, f"def {test.name}"))
         else:
-            removal = Removal(TEST, python_patches._label(test.node, test.name))
-            # One defined twice (in two arms of an `if`) is one test.
-            removals += [] if removal in removals else [removal]
+            removals.append(
+                Removal(KEPT_VALUE_TEST if test.kept_value else TEST, python_patches._label(test.node, test.name))
+            )
+    removals = python_patches._with_definitions(removals, root, deleted)
     removals += [
         removal
         for i, (_, removal) in enumerate(stubs)

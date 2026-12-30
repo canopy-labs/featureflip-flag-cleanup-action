@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import itertools
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import re
 from functools import lru_cache
@@ -162,34 +162,177 @@ class _File:
     classes: dict[str, Node]
 
 
-def _loosely_bound(statement: Node) -> set[str]:
-    """The names a module-level statement binds as a loop, ``with``, ``except`` or ``match``
-    target or by a walrus, at any depth outside its functions and classes. Imports and
-    plain assignments are :func:`_module_bindings`'s own."""
+def _written(node: Node) -> Iterator[Node]:
+    """What a target or a ``case`` pattern writes: names, attributes and subscripts. A
+    pattern's class, its keywords and a dotted constant are only read."""
+    if node.type in ("identifier", "attribute", "subscript"):
+        yield node
+        return
+    children = [c for c in node.named_children if c.type != "comment"]
+    if node.type == "dotted_name" and len(children) > 1:
+        return  # `case b.Base:` compares
+    if node.type in ("dotted_name", "splat_pattern") and children and _text(children[0]) == "_":
+        return  # `case _:` binds nothing
+    if node.type in ("class_pattern", "keyword_pattern"):
+        children = children[1:]
+    for child in children:
+        yield from _written(child)
+
+
+def _targets(node: Node) -> set[str]:
+    """The names a target binds. An attribute it writes is given as spelled (``b.Base``)
+    and binds no name; a subscript binds none."""
+    return {_flat(n) for n in _written(node) if n.type != "subscript"}
+
+
+def _bound_in(node: Node, definitions: bool = False) -> set[str]:
+    """The names ``node`` binds in its own scope, at any depth: by an assignment, a loop,
+    ``with``, ``except``, ``match`` or a walrus (:func:`_targets`), and with ``definitions``
+    by ``def``, ``class`` and imports too. The body of a function or a class is another
+    scope, its defaults and bases are not."""
     found: set[str] = set()
-    todo = [(statement, False)]
+    todo = [node]
     while todo:
-        node, comprehension = todo.pop()
+        # A comprehension's loop is no `for_statement`: its names are its own, and a
+        # walrus in one binds outside it.
+        node = todo.pop()
+        children = node.children
         if node.type in ("function_definition", "class_definition", "lambda"):
-            continue
-        # A comprehension's loop names are its own; a walrus in one binds outside it.
-        comprehension = comprehension or node.type.endswith("comprehension") or node.type == "generator_expression"
-        target = None
-        if node.type == "named_expression":
-            target = node.child_by_field_name("name")
-        elif node.type == "for_statement":
-            target = node.child_by_field_name("left")
-        elif node.type in ("as_pattern_target", "case_pattern") and not comprehension:
-            target = node
-        if target is not None:
-            found.update(_text(n) for n in mock_stubs._walk(target) if n.type == "identifier")
-        todo += [(child, comprehension) for child in node.children]
+            if definitions and node.type != "lambda":
+                found.add(_text(node.child_by_field_name("name")))
+            fields = (node.child_by_field_name(f) for f in ("parameters", "return_type", "superclasses"))
+            children = [c for c in fields if c is not None]
+        elif node.type == "named_expression":
+            found.add(_text(node.child_by_field_name("name")))
+        elif node.type in ("assignment", "augmented_assignment", "for_statement"):
+            left = node.child_by_field_name("left")
+            # `x: T` alone binds nothing.
+            if left is not None and (node.type != "assignment" or node.child_by_field_name("right") is not None):
+                found |= _targets(left)
+        elif node.type == "as_pattern_target":
+            found |= _targets(node)
+        elif node.type == "case_clause":
+            found.update(*(_targets(c) for c in children if c.type == "case_pattern"))
+            children = [c for c in children if c.type != "case_pattern"]
+        elif definitions and node.type in ("import_statement", "import_from_statement"):
+            found |= _imported(node)
+        todo += children
     return found
 
 
+def _imported(statement: Node) -> set[str]:
+    names = statement.children_by_field_name("name")
+    return {
+        _text(n.child_by_field_name("alias")) if n.type == "aliased_import"
+        else _text(n) if statement.type == "import_from_statement" else _text(n).split(".", 1)[0]
+        for n in names
+    }
+
+
+def _bound_as_global(root: Node) -> set[str]:
+    """The names a function or a class body declares ``global`` and binds."""
+    found: set[str] = set()
+    if b"global" not in root.text:  # root-text-ok: only whether it occurs
+        return found
+    for node in mock_stubs._walk(root):
+        if node.type != "global_statement":
+            continue
+        body = node.parent
+        while body is not None and (body.parent is None or body.parent.type not in ("function_definition", "class_definition")):
+            body = body.parent
+        if body is not None:
+            found |= {_text(n) for n in node.named_children if n.type == "identifier"} & _bound_in(body, definitions=True)
+    return found
+
+
+def _literal(node: Node | None) -> str | None:
+    """The text of a plain string literal."""
+    if node is None or node.type != "string" or _text(node)[:1] not in "'\"":
+        return None
+    parts = [c for c in node.named_children if c.type not in ("string_start", "string_end")]
+    if any(p.type != "string_content" or p.named_children for p in parts):
+        return None
+    return "".join(map(_text, parts))
+
+
+def _is_module(node: Node | None) -> bool:
+    """``sys.modules[…]``: this module, for all that is known of the key."""
+    return node is not None and node.type == "subscript" and _flat(node.child_by_field_name("value")) in ("sys.modules", "modules")
+
+
+def _is_namespace(node: Node | None) -> bool:
+    """``globals()`` or ``sys.modules[…].__dict__``."""
+    if node is None:
+        return False
+    if node.type == "attribute":
+        return _text(node.child_by_field_name("attribute")) == "__dict__" and _is_module(node.child_by_field_name("object"))
+    return node.type == "call" and _flat(node) == "globals()"
+
+
+def _written_through_the_namespace(root: Node) -> set[str] | None:
+    """The module names written as entries of ``globals()`` or attributes of
+    ``sys.modules[…]``, anywhere in the file; ``None`` when one is computed."""
+    found: set[str | None] = set()
+    if b"globals" not in root.text and b"modules" not in root.text:  # root-text-ok: only whether they occur
+        return set()
+
+    def merged(value: Node | None) -> None:  # `update(…)`'s argument
+        if value is None or value.type != "dictionary":
+            found.add(None)
+            return
+        for pair in value.named_children:
+            if pair.type != "comment":
+                found.add(_literal(pair.child_by_field_name("key")) if pair.type == "pair" else None)
+
+    for node in mock_stubs._walk(root):
+        written: list[Node] = []
+        if node.type in ("assignment", "augmented_assignment", "for_statement"):
+            left = node.child_by_field_name("left")
+            written = [] if left is None else list(_written(left))
+            if node.type == "augmented_assignment" and _is_namespace(left):  # `globals() |= …`
+                merged(node.child_by_field_name("right"))
+        elif node.type in ("as_pattern_target", "delete_statement"):
+            written = list(_written(node))
+        elif node.type == "call":
+            callee, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+            given = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+            if _text(callee) in ("setattr", "delattr") and given and _is_module(given[0]):
+                found.add(_literal(given[1]) if len(given) > 1 else None)
+            elif callee is not None and callee.type == "attribute" and _is_namespace(callee.child_by_field_name("object")):
+                method = _text(callee.child_by_field_name("attribute"))
+                if method in ("setdefault", "pop", "__setitem__", "__delitem__"):
+                    found.add(_literal(given[0]) if given else None)
+                elif method in ("clear", "popitem"):
+                    found.add(None)
+                elif method in ("update", "__ior__"):
+                    for argument in given:
+                        if argument.type == "keyword_argument":
+                            found.add(_text(argument.child_by_field_name("name")))
+                        else:
+                            merged(argument)
+        for target in written:
+            if target.type == "subscript" and _is_namespace(target.child_by_field_name("value")):
+                found.add(_literal(target.child_by_field_name("subscript")))
+            elif target.type == "attribute" and _is_module(target.child_by_field_name("object")):
+                found.add(_text(target.child_by_field_name("attribute")))
+    return None if None in found else {name for name in found if name is not None}
+
+
+def _bound_at_a_distance(root: Node) -> set[str] | None:
+    """The module names bound by other than a module-level statement; ``None`` when
+    that cannot be told."""
+    written = _written_through_the_namespace(root)
+    return None if written is None else written | _bound_as_global(root)
+
+
 def _module_bindings(root: Node) -> dict[str, str] | None:
-    """``name -> dotted`` for the module-level imports; ``None`` when one is
-    relative or a name is bound twice (which one wins depends on order)."""
+    """``name -> dotted`` for the module-level imports; ``None`` when a name is
+    bound twice (which one wins depends on order) or the module writes a
+    computed entry of its ``globals()``. An attribute the module writes (``b.Base = …``) is kept
+    under its spelling, so that a lookup through it finds nothing."""
+    assigned = _bound_at_a_distance(root)
+    if assigned is None:
+        return None
     found: dict[str, str] = {}
 
     def bind(name: str, dotted: str) -> bool:
@@ -198,19 +341,12 @@ def _module_bindings(root: Node) -> dict[str, str] | None:
         found[name] = dotted
         return True
 
-    assigned: set[str] = set()
     for node in root.named_children:
-        # A loop, `with` or walrus at module level that binds a name.
-        assigned.update(_loosely_bound(node))
+        assigned |= _bound_in(node)
         if node.type in ("try_statement", "if_statement", "with_statement", "for_statement", "while_statement", "match_statement"):
             # An import or a definition that only some runs bind.
             if any(n.type in ("import_statement", "import_from_statement", "class_definition", "function_definition") for n in mock_stubs._walk(node)):
                 return None
-        if node.type == "expression_statement":
-            for n in mock_stubs._walk(node):
-                if n.type in ("assignment", "augmented_assignment"):
-                    left = n.child_by_field_name("left")
-                    assigned.update(_text(i) for i in mock_stubs._walk(left) if i.type == "identifier") if left is not None else None
         if node.type in ("function_definition", "decorated_definition"):
             inner = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
             if inner is not None and inner.type == "function_definition":
@@ -247,7 +383,7 @@ def _module_bindings(root: Node) -> dict[str, str] | None:
                     return None
     # A name both imported and assigned at module level: which one a class
     # sees depends on order.
-    return None if assigned & set(found) else found
+    return None if assigned & set(found) else {**found, **{a: "\0rebound" for a in assigned if "." in a}}
 
 
 def _module_classes(root: Node) -> dict[str, Node]:
@@ -409,6 +545,8 @@ def _dotted(expression: Node, bindings: dict[str, str]) -> str | None:
     if expression.type == "identifier":
         return bindings.get(_text(expression))
     if expression.type == "attribute":
+        if _flat(expression) in bindings:
+            return bindings[_flat(expression)]
         head = expression.child_by_field_name("object")
         inner = None if head is None else _dotted(head, bindings)
         return None if inner is None else f"{inner}.{_text(expression.child_by_field_name('attribute'))}"
@@ -631,26 +769,19 @@ _FRAMEWORK_NAMES = frozenset({"TestCase", "SimpleTestCase", "TransactionTestCase
 
 
 def _defined_more_than_once(root: Node, name: str) -> bool:
-    """Whether module ``root`` binds ``name`` more than once at top level: a
-    class, a function, an assignment or an import."""
-    count = 0
+    """Whether module ``root`` binds ``name`` more than once: a class, a
+    function, an import, or anything :func:`_bound_in` reads."""
+    distant = _bound_at_a_distance(root)
+    if distant is None:
+        return True
+    count = int(name in distant)
     for node in root.named_children:
+        count += name in _bound_in(node)
         inner = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
         if inner is not None and inner.type in ("class_definition", "function_definition"):
             count += _text(inner.child_by_field_name("name")) == name
-        elif node.type == "expression_statement":
-            for n in mock_stubs._walk(node):
-                if n.type in ("assignment", "augmented_assignment"):
-                    left = n.child_by_field_name("left")
-                    count += any(i.type == "identifier" and _text(i) == name for i in mock_stubs._walk(left)) if left is not None else 0
         elif node.type in ("import_statement", "import_from_statement"):
-            names = node.children_by_field_name("name") if node.type == "import_from_statement" else node.named_children
-            for child in names:
-                if child.type == "aliased_import":
-                    count += _text(child.child_by_field_name("alias")) == name
-                elif child.type == "dotted_name":
-                    bound = _text(child) if node.type == "import_from_statement" else _text(child).split(".", 1)[0]
-                    count += bound == name
+            count += name in _imported(node)
     return count > 1
 
 
@@ -692,9 +823,7 @@ def _bases(cls: _Class, checkout: _Checkout) -> list[tuple[Node, _Class | str | 
         resolved = _resolve_base(base, cls, checkout)
         if isinstance(resolved, _Class):
             module, name = checkout.file(resolved.file), _text(resolved.node.child_by_field_name("name"))
-            if module is None or _defined_more_than_once(module.root, name) or any(
-                name in _loosely_bound(s) for s in module.root.named_children
-            ):
+            if module is None or _defined_more_than_once(module.root, name):
                 resolved = None
         found.append((base, resolved))
     return found
@@ -729,11 +858,120 @@ def _may_inherit(definition: Node, path: str, deleted: tuple[str, str], checkout
     return False
 
 
+def class_tests(definition: Node) -> tuple[list[str], set[str]]:
+    """The tests a class body binds, a nested class's as ``Inner.test_x``, each once, and
+    every name it binds for certain. A test is a ``def``, or a name given a lambda or a
+    function this file defines (``test_b = _check``), under an ``if`` or a ``try`` too. For the
+    report only: what a call returns, an import or an unpacking binds, or a decorator or a
+    loader makes, is not read."""
+    top = definition
+    while top.parent is not None:
+        top = top.parent
+    functions: tuple[set[str], set[str]] | None = None
+    tests: dict[str, None] = {}
+    names: set[str] = set()
+
+    def is_function(value: Node | None, scope: dict[str, bool]) -> bool:
+        nonlocal functions
+        if value is None or value.type not in ("lambda", "identifier", "attribute"):
+            return False
+        if value.type == "lambda":
+            return True
+        if value.type == "identifier" and _text(value) in scope:
+            return scope[_text(value)]
+        if functions is None:
+            every = [n for n in mock_stubs._walk(top) if n.type == "function_definition"]
+            data = {name for statement in top.named_children for name in _bound_in(statement)}
+            functions = (
+                {_text(n.child_by_field_name("name")) for n in every if _in_module_scope(n)} - data,
+                {_text(n.child_by_field_name("name")) for n in every},
+            )
+        module, anywhere = functions
+        return _text(value) in module if value.type == "identifier" else _text(value.child_by_field_name("attribute")) in anywhere
+
+    def read(node: Node, prefix: str, scope: dict[str, bool], certain: bool) -> None:
+        for statement in node.named_children:
+            inner = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+            if inner is None:
+                continue
+            if inner.type in ("function_definition", "class_definition"):
+                name = _text(inner.child_by_field_name("name"))
+                scope[name] = inner.type == "function_definition"
+                if certain and not prefix:
+                    names.add(name)
+                if inner.type == "class_definition":
+                    body = inner.child_by_field_name("body")
+                    if body is not None:
+                        read(body, f"{prefix}{name}.", {}, certain)
+                elif name.startswith("test"):
+                    tests[prefix + name] = None
+            elif inner.type not in ("comment", "lambda"):
+                assignment = inner.named_children[0] if inner.type == "expression_statement" and inner.named_children else None
+                bound, value = set(), assignment
+                while value is not None and value.type == "assignment":  # `a = b = f`
+                    left, value = value.child_by_field_name("left"), value.child_by_field_name("right")
+                    if left is not None and left.type == "identifier" and value is not None:
+                        bound.add(_text(left))
+                function = bool(bound) and is_function(value, scope)
+                scope.update(dict.fromkeys(_bound_in(inner, definitions=True), False))
+                scope.update(dict.fromkeys(bound, function))
+                if certain and not prefix:
+                    names.update(bound)
+                for name in sorted(n for n in bound if n.startswith("test")):
+                    if function:
+                        tests[prefix + name] = None
+                    elif certain and _data(value):  # `test_x = None` takes it away
+                        tests.pop(prefix + name, None)
+                if inner.type != "expression_statement":
+                    read(inner, prefix, scope, False)
+
+    body = definition.child_by_field_name("body")
+    if body is not None:
+        read(body, "", {}, True)
+    return list(tests), names
+
+
+def _in_module_scope(node: Node) -> bool:
+    current = node.parent
+    while current is not None:
+        if current.type in ("function_definition", "class_definition", "lambda"):
+            return False
+        current = current.parent
+    return True
+
+
+def still_bound(outer: Node, name: str, root: Node, gone: list[tuple[int, int]]) -> bool:
+    """Whether the definition ``outer`` of ``name`` is what its module ends up with, once
+    the spans ``gone`` are deleted: it and each class around it are plain statements of
+    their body, and nothing after them binds the name again or deletes it."""
+    distant = _bound_at_a_distance(root)
+    tail = name
+    while True:
+        body = outer.parent
+        if body is None or body.type not in ("module", "block") or (
+            body.type == "block" and (body.parent is None or body.parent.type != "class_definition")
+        ):
+            return False
+        head = tail.split(".", 1)[0]
+        for statement in body.named_children:
+            if statement.start_byte <= outer.start_byte or any(a <= statement.start_byte < b for a, b in gone):
+                continue
+            deleted = {t for n in mock_stubs._walk(statement) if n.type == "delete_statement" for t in _targets(n)}
+            inner = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+            if {head, tail} & (_bound_in(inner, definitions=True) | deleted):
+                return False
+        if body.type == "module":
+            return distant is not None and head not in distant
+        definition = body.parent
+        outer = definition.parent if definition.parent is not None and definition.parent.type == "decorated_definition" else definition
+        tail = f"{_text(definition.child_by_field_name('name'))}.{tail}"
+
+
 def inherited_tests(definition: Node, path: str, root: Node, repo_dir: str) -> tuple[list[str], list[str]]:
     """The tests class ``definition`` of ``path`` inherits, as ``Mixin.test_x``, and the
     spelling of each base whose tests cannot be looked up. For the report only."""
     bindings, checkout = _module_bindings(root), _Checkout(repo_dir)
-    tests: list[str] = []
+    inherited: list[str] = []
     unread: list[str] = []
     if bindings is None:
         superclasses = definition.child_by_field_name("superclasses")
@@ -746,23 +984,17 @@ def inherited_tests(definition: Node, path: str, root: Node, repo_dir: str) -> t
         if (cls.file, cls.node.start_byte) in seen:
             continue
         seen.add((cls.file, cls.node.start_byte))
-        body = cls.node.child_by_field_name("body")
-        for statement in [] if body is None else body.named_children:
-            function = _function_name(statement)
-            if function is not None:
-                if cls is not start and function[0].startswith("test") and function[0] not in named:  # identity: one _Class per parse
-                    tests.append(f"{_text(cls.node.child_by_field_name('name'))}.{function[0]}")
-                named.add(function[0])
-            elif statement.type == "expression_statement":  # `test_x = None` takes an inherited test away
-                named.update(
-                    _text(a.child_by_field_name("left")) for a in statement.named_children if a.type == "assignment"
-                )
+        tests, names = class_tests(cls.node)
+        own = [t for t in tests if "." not in t]
+        if cls is not start:  # identity: one _Class per parse
+            inherited += [f"{_text(cls.node.child_by_field_name('name'))}.{t}" for t in own if t not in named]
+        named |= names | set(own)
         for base, resolved in _bases(cls, checkout):
             if isinstance(resolved, _Class):
                 todo.append(resolved)
             elif resolved is None and base.type != "keyword_argument":
                 unread.append(_flat(base))
-    return tests, list(dict.fromkeys(unread))
+    return inherited, list(dict.fromkeys(unread))
 
 
 def _function_name(node: Node) -> tuple[str, Node, Node] | None:
@@ -824,7 +1056,11 @@ def survivors(
         parsed = checkout.file(cls.file) if cls.file != path else _File(root, bindings, _module_classes(root))
         if parsed is None or _defined_more_than_once(parsed.root, _text(cls.node.child_by_field_name("name"))):
             return None
-    if checkout.rebinds({_text(c.node.child_by_field_name("name")) for c in chain} | _FRAMEWORK_NAMES):
+    names = {_text(c.node.child_by_field_name("name")) for c in chain} | _FRAMEWORK_NAMES
+    if checkout.rebinds(names):
+        return None
+    # The same as a loop's or a `with`'s target, or in an unpacking.
+    if any("." in b and b.split(".")[-2] in names for cls in chain for b in cls.bindings):
         return None
     hooks: dict[str, list[tuple[_Class, Node]]] = {}
     helpers: dict[str, list[tuple[_Class, Node]]] = {}

@@ -86,6 +86,8 @@ else:  # pragma: no cover - project requires >=3.11
 from polyglot_piranha import PiranhaArguments, execute_piranha
 
 from flag_cleanup import (
+    argument_effects,
+    callback_reads,
     blade_directives,
     py_key_survivors,
     swift_removed_members,
@@ -97,6 +99,7 @@ from flag_cleanup import (
     cs_last_yield,
     cs_loose_defaults,
     cs_surviving_reads,
+    php_key_survivors,
     php_surviving_reads,
     cs_orphan_usings,
     cs_unread_fields,
@@ -202,7 +205,10 @@ from flag_cleanup import (
     ts_param_pins,
     ts_readiness_gates,
     ts_unused_options,
+    ts_argument_effects,
     ts_branch_tests,
+    ts_callback_reads,
+    ts_refers,
     ts_tests,
     ts_test_providers,
     wrapper_inline,
@@ -1081,7 +1087,13 @@ def _candidate_files_without_wrappers(
     )
     resolved_root = root.resolve()
     extra: list[str] = []
-    mentions = cross_file_keys.mention_files(repo_dir, names, exclude=found)
+    # A constant only some classes can read is another one everywhere else.
+    enclosed = cross_file_php.enclosed_in(repo_dir, found, flag_key) if language == "php" and names else None
+    mentions = (
+        cross_file_keys.mention_files(repo_dir, names, exclude=found)
+        if enclosed is None
+        else sorted(enclosed - {str(Path(p).resolve()) for p in found})
+    )
     # A default import binds the module's export under a name of its own, so
     # its importers spell none of `names`.
     mentions += [
@@ -1099,6 +1111,8 @@ def _candidate_files_without_wrappers(
             text = Path(mention).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue  # never a reader; the resolution refuses it on its own
+        if enclosed is not None and cross_file_keys.mention_pattern(names).search(text) is None:
+            continue
         if sibling:
             held = _sibling_hold(text, mention, flag_key, *_split_claims(claims, root, siblings, flag_key, accessors, wrappers))
             _SIBLING_HOLDS[(language, flag_key, os.path.realpath(mention))] = held
@@ -3476,6 +3490,14 @@ def _transform_flag_attempt(
             language in _FOLDS_KEPT_CONSTANTS
             and _const_safe_at(p, Path(p).read_text(encoding="utf-8"), language, flag_key, accessors)
         )
+        # A trait's constant, kept because the classes using the trait are
+        # named or read elsewhere: PHP cannot assign a constant, so the
+        # trait's own reads are reads of the flag whatever keeps it.
+        or (
+            language == "php"
+            and cross_file_php.only_in_traits(Path(p).read_text(encoding="utf-8"), flag_key)
+            and _const_safe_at(p, Path(p).read_text(encoding="utf-8"), language, flag_key, accessors)
+        )
         # A mention in a branch the fold keeps (Go, TypeScript, JavaScript, C#,
         # whose key constants are all `const`): the declaration stays with it,
         # and the reads beside it are reads like any other. Asked of Gate 2's
@@ -3497,10 +3519,10 @@ def _transform_flag_attempt(
             p for p in kept_declarations
             if str(Path(p).resolve()) in folding or (p in any_kept and any_kept[p] is None)
         ]
-    elif kept_declarations and language != "go" and _rewrites_constants(repo_dir, language):
-        # A Go constant cannot be assigned: `go build` rejects it.
+    elif kept_declarations and language not in ("go", "php") and _rewrites_constants(repo_dir, language):
+        # A Go constant cannot be assigned: `go build` rejects it. Nor can PHP's.
         kept_declarations = []
-    with rule_synthesis.negating(xconst_negated):
+    with rule_synthesis.negating(xconst_negated), cross_file_keys.steady_indexes(language):
         with_const, kept_declarations, reader_const = own_file_keys.placed(
             with_const, kept_declarations, reader_const, language, flag_key,
             (*accessors, *xconst_negated), keep_constants,
@@ -3910,7 +3932,7 @@ def _transform_flag_attempt(
         own_file_keys.warn_python_attributes(
             [*with_const, *without_const, *kept_declarations], flag_key, accessors
         )
-    with rule_synthesis.negating(xconst_negated):
+    with rule_synthesis.negating(xconst_negated), cross_file_keys.steady_indexes(language):
         own_rules = own_file_keys.rules_by_path(
             [*with_const, *kept_declarations, *reader_const], language, flag_key,
             (*accessors, *xconst_negated), RULES_DIR,
@@ -5186,6 +5208,9 @@ def _transform_flag_attempt(
             changed, repo_dir, flag_key, lambda p: _grammar_of(p, language), file_deletion.deleted
         ).items():
             reasons.setdefault(path, reason)
+    if language == "php" and changed:
+        for path, reason in php_key_survivors.refusals(changed, repo_dir, file_deletion.deleted).items():
+            reasons.setdefault(path, reason)
     # An `expect(<read>)` assertion the fold made one that can only fail
     # (`expect(true).toBeUndefined()`) tests the state this removal deletes.
     # Deleting a test of the removed value is a bigger decision than the run
@@ -5424,6 +5449,60 @@ def _transform_flag_attempt(
                 "does not rewrite and the compiler may still build: remove that read (or the "
                 "generator writing it) by hand, then run again",
             )
+    # A read handed a callback answers through it: folded, the call is gone and
+    # the callback never runs (:mod:`flag_cleanup.ts_callback_reads`). What its
+    # other arguments did stops too (:mod:`flag_cleanup.ts_argument_effects`).
+    # Asked of the finished files, whichever rule or pass removed the read.
+    dropped_calls: list[tuple[str, str, str]] = []
+    if language in ("ts", "tsx", "js"):
+        customers = {path: text for d in reversed(doubles or ()) for path, text in d.originals.items()}
+        spelled = (*gate_accessors, *configured_accessors)
+        read_names: dict[str, int | str] = {
+            # The shipped file: a generated copy is gone by now.
+            **dict.fromkeys(_seed_read_methods(RULES_DIR / f"{base}.toml", language), 0),
+            **{name: 0 for name, _member in ts_member_reads.declared()},
+            **{rule_synthesis.plain_name(a): 0 for a in spelled},
+            **rule_synthesis.positions_of(spelled),
+        }
+        checkout = ts_refers.Checkout(
+            repo_dir,
+            {os.path.realpath(s.path): customers.get(os.path.abspath(s.path), s.original_content) for s in changed},
+        )
+        opposite = frozenset(rule_synthesis.plain_name(a) for a in negated_accessors)
+        for s in changed:
+            before = customers.get(os.path.abspath(s.path), s.original_content)
+            found = ts_callback_reads.gone(s.path, before, s.content, flag_key, read_names, treatment, checkout, opposite)
+            if found is None:
+                continue
+            # The certain reason first: a dropped read's unknown argument only MAY be a callback.
+            why = ts_argument_effects.reason(found) or ts_callback_reads.reason(found)
+            if why is not None:
+                reasons.setdefault(s.path, why)
+            dropped_calls.extend(
+                (os.path.relpath(s.path, repo_dir), ts_argument_effects.DROPPED_CALL, row)
+                for row in ts_argument_effects.dropped(found)
+            )
+            dropped_calls.extend(
+                (os.path.relpath(s.path, repo_dir), ts_argument_effects.ASSUMED_CONTEXT, row)
+                for row in ts_argument_effects.contexts(found)
+            )
+        dropped_calls.sort(key=lambda row: (row[0], int(row[2].partition(":")[0])))
+    # The other languages' reads that are handed a function, the same way
+    # (:mod:`flag_cleanup.callback_reads`), and what their other arguments did
+    # (:mod:`flag_cleanup.argument_effects`).
+    if language in callback_reads.LANGUAGES:
+        customers = {path: text for d in reversed(doubles or ()) for path, text in d.originals.items()}
+        texts = {s.path: (customers.get(os.path.abspath(s.path), s.original_content), s.content) for s in changed}
+        typed = _seed_read_methods(RULES_DIR / f"{base}.toml", language)
+        read_names = {*(rule_synthesis.plain_name(a) for a in (*gate_accessors, *configured_accessors)), *typed}
+        # The certain reason first: an argument of a dropped read only MAY be a callback.
+        if language in argument_effects.LANGUAGES:
+            refusing, rows = argument_effects.check(texts, language, flag_key, treatment, read_names)
+            for path, why in refusing.items():
+                reasons.setdefault(path, why)
+            dropped_calls.extend((os.path.relpath(path, repo_dir), kind, text) for path, kind, text in rows)
+        for path, why in callback_reads.reasons(texts, language, flag_key, treatment, read_names, typed).items():
+            reasons.setdefault(path, why)
     # Everything above read each `new` that ends a line as one expression.
     reasons = ts_new.unmarked({**reasons, **ts_new.refusals(changed)})
     refused = sorted(reasons)
@@ -5466,7 +5545,7 @@ def _transform_flag_attempt(
         diff,
         tuple(unprocessable),
         stranded,
-        bindings,
+        bindings + tuple(dropped_calls),
         entries,
         declined,
         test_doubles,
@@ -11570,40 +11649,45 @@ def _partition_by_const_safety(
     """
     allowed, withheld = [], []
     index: dict[Path, str] | None = None
-    for path in paths:
-        try:
-            source = Path(path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):  # pragma: no cover - filtered earlier
-            withheld.append(path)
-            continue
-        allowed_here = _const_safe_at(path, source, language, flag_key, accessors, treatment, marked=marked)
-        if not allowed_here and language == "go":
-            grouped = key_const.go_positional_key_consts(source, flag_key)
-            if grouped:
-                logger.warning(
-                    "%s: key constant %s is in a `const ( ... )` block whose entries "
-                    "depend on their position (`iota`, or an entry with no value "
-                    "repeating the one above it), so removing it could change the "
-                    "others: it is kept, and so are its reads",
-                    path,
-                    ", ".join(grouped),
-                )
-        if allowed_here and repo_dir is not None:
-            consts = externally_visible_key_consts(source, language, flag_key)
-            if consts:
-                if index is None:
-                    index = _source_index(repo_dir, language)
-                elsewhere = _referenced_elsewhere(index, path, consts, language)
-                if elsewhere:
-                    logger.info(
-                        "%s: key constant %s is referenced from %d file(s), "
-                        "so its declaration is kept",
+    with cross_file_keys.steady_indexes(language):
+        for path in paths:
+            try:
+                source = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):  # pragma: no cover - filtered earlier
+                withheld.append(path)
+                continue
+            allowed_here = _const_safe_at(path, source, language, flag_key, accessors, treatment, marked=marked)
+            if not allowed_here and language == "go":
+                grouped = key_const.go_positional_key_consts(source, flag_key)
+                if grouped:
+                    logger.warning(
+                        "%s: key constant %s is in a `const ( ... )` block whose entries "
+                        "depend on their position (`iota`, or an entry with no value "
+                        "repeating the one above it), so removing it could change the "
+                        "others: it is kept, and so are its reads",
                         path,
-                        ", ".join(c.name for c in consts),
-                        len(elsewhere),
+                        ", ".join(grouped),
                     )
-                    allowed_here = False
-        (allowed if allowed_here else withheld).append(path)
+            if allowed_here and repo_dir is not None:
+                consts = externally_visible_key_consts(source, language, flag_key)
+                if consts:
+                    enclosed = cross_file_php.enclosed_in(repo_dir, [path], flag_key) if language == "php" else None
+                    if enclosed is not None:
+                        # An unreadable file never gets here: it would make this None.
+                        texts = {Path(p): Path(p).read_text(encoding="utf-8") for p in sorted(enclosed)}
+                    else:
+                        texts = index = index if index is not None else _source_index(repo_dir, language)
+                    elsewhere = _referenced_elsewhere(texts, path, consts, language)
+                    if elsewhere:
+                        logger.info(
+                            "%s: key constant %s is referenced from %d file(s), "
+                            "so its declaration is kept",
+                            path,
+                            ", ".join(c.name for c in consts),
+                            len(elsewhere),
+                        )
+                        allowed_here = False
+            (allowed if allowed_here else withheld).append(path)
     return allowed, withheld
 
 

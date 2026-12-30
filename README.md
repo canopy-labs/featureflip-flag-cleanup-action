@@ -818,7 +818,7 @@ entries dropped.
 | `ready-members` | `FEATUREFLIP_READY_MEMBERS` | *(none)* | TypeScript and JavaScript: comma-separated `name.member` items, each naming a member of an accessor's object result that says the value is ready to use, such as `useBooleanFlag.isReady`, for an accessor `accessors` declares with its value member (`useBooleanFlag.value`). A read of it through the removed flag's key folds to `true`. See "A read whose result is used as an object is refused" below. |
 | `inline-wrappers` | `FEATUREFLIP_INLINE_WRAPPERS` | `true` | Kotlin, Java, C#, Go, TypeScript, JavaScript, Python, Dart, PHP, Ruby and Swift: inline a method, Kotlin property getter, Kotlin top-level function, C# get-only `bool` property, Go function, TypeScript or JavaScript function or class method, Python function, method or `@property`, Dart function, method or getter, PHP function or class method, Ruby method, or Swift function, method or computed property whose whole body is one read of the flag at every call its file proves is bound to it, and delete it once nothing calls it. `false` folds the read inside the method and stops there. See [Wrapping the SDK](#wrapping-the-sdk). |
 | `side-effect-free-modules` | `FEATUREFLIP_SIDE_EFFECT_FREE_MODULES` | *(none)* | TypeScript and JavaScript: comma-separated module specifiers whose load does nothing, spelled exactly as your imports spell them (`@/lib/featureflip, ./keys`). An import the removal left with nothing to import is deleted instead of being kept bare for its load, and the pull request names each one deleted this way. See [Supported JS/TS flag-read shapes](#supported-jsts-flag-read-shapes). |
-| `side-effect-free-calls` | `FEATUREFLIP_SIDE_EFFECT_FREE_CALLS` | *(none)* | Every language: comma-separated function or method names whose call does nothing you need, such as a getter that only returns your flag client (`GetClient, getClient`). When a removal leaves a call running only as a discard (`_ = getClient(p)` in Go, a bare `getClient(p);` elsewhere), a call to a listed name is deleted instead of kept, when every argument is a name, a literal or a member read. Plain names only, as for `accessors`, matched by the name the call ends in. The pull request names each call deleted this way. See [Discarded calls](#discarded-calls). In Go, a listed call is also allowed as an argument of a typed flag handle's constructor call (`NewBoolFlag("key", env.IsDevelopment())`), which deleting the handle stops running, and as an argument beside the key of a read or a wrapper call the key passes through (`client.BoolVariationCtx(ctx, key, contextFor(ctx), false)`), which folding the read stops running (see [Wrapping the SDK](#wrapping-the-sdk)). |
+| `side-effect-free-calls` | `FEATUREFLIP_SIDE_EFFECT_FREE_CALLS` | *(none)* | Every language: comma-separated function or method names whose call does nothing you need, such as a getter that only returns your flag client (`GetClient, getClient`). When a removal leaves a call running only as a discard (`_ = getClient(p)` in Go, a bare `getClient(p);` elsewhere), a call to a listed name is deleted instead of kept, when every argument is a name, a literal or a member read. Plain names only, as for `accessors`, matched by the name the call ends in. The pull request names each call deleted this way. See [Discarded calls](#discarded-calls). In Go, a listed call is also allowed as an argument of a typed flag handle's constructor call (`NewBoolFlag("key", env.IsDevelopment())`), which deleting the handle stops running, and as an argument beside the key of a read or a wrapper call the key passes through (`client.BoolVariationCtx(ctx, key, contextFor(ctx), false)`), which folding the read stops running (see [Wrapping the SDK](#wrapping-the-sdk)). In the languages other than Go, a listed call that was an argument of a removed read is not reported. |
 | `test-setters` | `FEATUREFLIP_TEST_SETTERS` | *(none)* | Go only: comma-separated names of the functions your tests set a flag with, such as `Set` for `featureflag.Set(orgID, Flag, true)`. A test that pins the flag being removed to the value that stays loses that line, and a test that pins it to the value that goes is deleted, the same way a mocked read is resolved. A call is touched only when it is proven: the callee is a package-level function of your repository (`Set(...)` in its own package or `pkg.Set(...)` through an import of a package of the repository, never a method; see [Go workspaces](#go-workspaces-and-modules-that-import-each-other) for an import of another module) declared with a `bool` parameter, the call is a statement of its own with exactly one argument spelling the flag's key and one `true` or `false` literal, and every other argument is a name, a member read or a literal. A test that sets the flag both ways, a setter in a `defer`, a method call and any call that is not proven are left in place, and the constant they name stays. Plain names only, as for `accessors`. |
 | `trusted-accessors` | `FEATUREFLIP_TRUSTED_ACCESSORS` | *(none)* | Python, TypeScript and JavaScript: comma-separated names of accessors you declare return the flag's value for the key they are handed. In Python, the qualified name (`myapp.features.has`): a call that resolves through the file's imports to exactly one of them is folded without judging the accessor's body. In TypeScript and JavaScript, the module's path from the repository root, `#` and the export (`src/lib/features#isOn`): a read that resolves to it is not refused because something else of that name is async or may replace it. Every other check still runs. Each must end in a name listed in `accessors`. On your word, not a proof: a wrong declaration produces wrong removals. See [Wrapping the SDK](#wrapping-the-sdk). |
 | `trusted-loggers` | `FEATUREFLIP_TRUSTED_LOGGERS` | *(none)* | Go only, for now: comma-separated logging entry points you declare harmless, each the import path of a package and its logging function joined by a dot (`github.com/acme/app/pkg/logger.L`). When a wrapper is judged, a call rooted at one, through an import of exactly that path (`logger.L().Warn(ctx, "…", zap.String("flag", key))`), counts as a logging call; what it is handed is still judged. On your word, not a proof: a wrong declaration produces wrong removals. See [Wrapping the SDK](#wrapping-the-sdk). |
@@ -2545,7 +2545,8 @@ first match wins. A read that is only tested (an `if`, `while`, `do` or `for` co
    function with an empty body (`isEnabled: function (key) {}`, a mock's no-op:
    no statement but a bare `return`, no parameter default or pattern, not
    `async`, no generator, getter or setter, and no type, cast, JSDoc type or
-   decorator declared on it or on what holds it), whose call runs nothing, or is a
+   decorator declared on it or on what holds it, a class's `implements Client` or
+   `extends Base<Client>` included), whose call runs nothing, or is a
    function that is not `async`, declares no other return type (but see
    below), and whose every returned expression, looking through `as`,
    `satisfies` and `!`, is a
@@ -3228,6 +3229,102 @@ package you depend on is read as synchronous, so an async accessor from a
 package folds to the literal unless the read is returned from an `async` or
 annotated function. An awaited read through a key constant is not folded for an
 accessor that has any un-awaited read decided this way.
+
+**In TypeScript and JavaScript, a read handed a callback refuses the flag.**
+`flags.isEnabled("old-checkout", (on) => show(on))` answers through the function
+it is given: folded, the call goes, and neither arm of the callback runs again
+(`new Promise((resolve) => flags.isEnabled("old-checkout", resolve))` would never
+settle). The refusal names the line. The key is the argument in the accessor's
+key position; a read whose key cannot be resolved counts as a read of the flag.
+
+A function counts wherever the file or your repository shows one, looked up by
+scope: written in place, `f.bind(…)`, `useCallback(…)`, `once(…)` or
+`debounce(…)`, a name bound to a function or assigned one later, a member of an
+object, class or `this`, an import, a state setter, and a parameter with a
+function type (through your own aliases and interfaces too), a function default,
+or one its function calls. In an object, a function counts where a callback goes:
+under a name such as `onResult`, `callback`, `cb`, `next`, `success`, `error`,
+`done`, `handler`, `listener`, `resolve` or `reject`. A context with methods
+(`{ id, hasRole() { … } }`) folds. So does a function that takes nothing and
+only gives a literal (`() => false`, `{ orElse: () => false }`), and a read inside
+the branch that goes, when the whole condition of that `if`, ternary, `&&` or `||`
+is a read of the flag or `!` of one. A read after an early `return`, or under a
+local holding the read, still refuses. An argument that takes too many steps to
+follow refuses.
+
+While something uses the read's value, any other argument is no reason to refuse.
+When nothing does, the answer can only leave through an argument, so every one
+must be shown to be no function, and an object holding a function anywhere
+refuses. Nothing uses the value of a read that is a statement of its own
+(`flags.isEnabled("old-checkout", cb);`, awaited or not), or what `&&`, `||`, `??`,
+a ternary or a comma gives such a statement, one under `void`, a `for`'s first or
+last part, and a `const` nothing reads.
+
+An instance of a class counts there as something that may be called back,
+however it is written: `new Sink()`, a name or a field holding one, or a
+parameter typed as the class. Exceptions are `Date`, `URL`, `URLSearchParams`,
+`RegExp`, the built-in errors, `ArrayBuffer`, `DataView` and the typed arrays, a
+`Map`, `Set`, `Array`, `WeakMap` or `WeakSet` that is handed no function, and a
+class named as the context (`new UserContext(user)`). List any other class in
+[`side-effect-free-calls`](#discarded-calls) to have a `new` of it pass. An object
+with a getter or setter (`{ get cb() { … } }`) refuses there too.
+
+Two kinds pass all the same:
+
+- the context and default of a read proven to be an SDK's own: Featureflip's
+  `boolVariation` and `useFeatureFlag`, OpenFeature's `getBooleanValue` and
+  `useBooleanFlagValue`, `unleash-client`'s `isEnabled`, on a hook or client your
+  code imports, makes, keeps in a field or types from the SDK's package;
+- a value named as an evaluation context (`user`, `ctx`, `context`,
+  `attributes`, `traits`, `id`, `account`, `customer`, `group`, `groups`, `member`,
+  `org`, `organization`, `project`, `team`, `tenant`, `workspace`, or a name ending
+  in one, such as `userId`), an object of such values and literals, or a call or
+  `new` named so (`getUser()`, `new UserContext(user)`), unless it is found to be
+  a function. Such a call or `new` passes by its name, whatever it is handed. A
+  name that starts with a verb (`notifyUser`, `setContext`) is a function's. The
+  pull request lists each value taken for a context.
+
+A `Map`, `Set` or array that is filled after it is made (`s.set("a", fn)`,
+`.add(fn)`, `.push(fn)`) counts as handed no function, so a read handed one folds.
+
+Two callbacks are harmless, and such a read folds: the fallback of
+`unleash-client`'s `isEnabled(name, context, fallback)`, which is never given the
+answer, and one passed to a function of the file, or of a module it imports, that
+never mentions that parameter. That function may not use `arguments`, `eval`,
+`Function` or a rest parameter, must be the only declaration of its name in the
+repository, and nothing may write it, spell its name as a string, mock its
+module, or do more with the object holding it than read its members.
+
+Known limits, when the read's value is used as well: a callback the repository
+does not show to be a function is taken for the evaluation context, and the read
+folds. That is an untyped parameter (unless the file calls it or hands it a
+function), a type imported from a package whose name does not say so
+(`…Callback`, `…Handler`, `…Listener` and `Dispatch` do), a function made by
+another package's function, one in an object under a name that is none of those
+above, an element read from an array (`handlers[0]`), and one inside `new Callback(fn)`, `new Observer({ next: fn })` or
+`Object.assign(fn, …)`. Type the parameter as a function to have the read refused.
+
+**In TypeScript and JavaScript, the other arguments of a removed read stop being
+evaluated.** One that certainly does something refuses the flag and names the
+line: an assignment, `++` or `--`, `await`, `yield` or `delete`
+(`flags.isEnabled("old-checkout", i++)`), under an `&&` or a condition too. Move
+it to a statement of its own before the read, then run again. A call or a `new`
+(`contextFor(user)`, `{ user: load() }`, `` `${id()}` ``) goes with the read,
+since it most often only builds the evaluation context, and the pull request
+names each one with its file and line. A read whose own value is dropped
+(`flags.isEnabled("old-checkout", load());`) is stricter: nothing takes its
+answer, so the argument may be the callback the answer goes to, and a call's
+result there refuses the flag, naming the function, unless the call is named as
+one that builds the context. List a function in
+[`side-effect-free-calls`](#discarded-calls) to have it left out of the pull
+request's list, and to have such a dropped read fold.
+Neither rule counts a member read, code inside a function written as an
+argument, an argument that is still in the result, or a read that went with a
+deleted test or with the braced branch another read of the flag closed. A
+wrapper called with any such argument is not folded (see
+[Wrapping the SDK](#wrapping-the-sdk)). Calls in the read's receiver
+(`getClient().isEnabled("old-checkout")`) are not listed, and an effect there, or
+in a class expression written as an argument, is not seen.
 
 **In Python, an `async def` accessor folds only when it is awaited.** A coroutine
 is always truthy, so `if is_on(ctx, "old-checkout"):` took the true branch
@@ -8261,6 +8358,128 @@ the file's last use of that import, the import goes too, with no bare
 `import 'react-router-dom';` left to keep the load. The pull request lists each
 call deleted this way.
 
+## Reads that are handed a function
+
+A read can answer through a function it is given:
+
+```java
+client.isEnabled("new-checkout", on -> show(on));
+```
+
+Removing that read would remove the call, and with it everything the function
+does. So in Java, Kotlin, C#, Go, Swift, Python, Ruby, PHP and Dart the flag is
+refused, naming the line, when a read the run would remove is handed one:
+
+* a function written in place, a trailing lambda or block, a reference to a
+  function (`this::show`, `&method(:show)`, `[$this, 'show']`, `show(...)`, a
+  key path, an operator), alone or in a list literal (not through `listOf`,
+  `List.of` or a like call);
+* a call that builds one (`functools.partial`), or one that makes something
+  named as a callback, listener or handler;
+* a name in scope, or a member, that the same file declares or assigns as one.
+
+A function held inside a map, an object or a constructor's arguments is a
+reason to refuse when its key, or the method of an object written there, is
+named as a callback (`on…`,
+`callback`, `cb`, `next`, `success`, `error`, `done`, `complete`, `handler`,
+`listener`, `resolve`, `reject`), or when the type built or implemented is one
+that is called back (`…Callback`, `…Listener`, `…Handler`, `…Observer`,
+`…Consumer`, `…Block`, `Runnable`, a functional type, an interface with one
+method that the file declares). Otherwise it is ordinary, as in a user object
+with a method or a comparator. A function that takes nothing and only gives a
+literal (`() -> false`) is a default and no reason either. C#'s `out` and `ref`
+arguments, a Go pointer to a variable and a Go channel refuse, since the read
+can answer by writing into them.
+
+Where the read's value is certainly left behind, the argument is the only way
+the answer can leave: a statement of its own (not the last one of a Ruby,
+Kotlin, Swift or lambda body), Go's `go`, `defer` and `_ =`, a branch of `if`
+or `when` written without braces, and a Ruby modifier statement that is not
+last. Only there is the flag also refused for an argument the file does not
+settle, unless it is plainly the context: by its name (`user`, `ctx`,
+`attributes`, `account`, `tenant`, `org`, `userId`, `request`, a builder that
+starts from one), a map of plain data, or the second argument of a call on a
+client the file declares as an SDK's. A name that says something is done
+(`notifyUser`, `set_context`) is not one. Go's types settle more: an SDK's typed read (`BoolVariation`) takes no
+function, unless the file declares a method of that name itself, and neither
+does a parameter of a function the file declares, or the result of one, whose
+type is `context.Context` or a builtin other than `any`, nor a parameter that
+is a slice, map or array of those the answer cannot be written into, nor one
+the function uses only to ask for the value (`return store.Lookup(ctx, key)` as
+its first statement) and then only returns or tests what it got. Everywhere else the value counts as
+used, and only the functions above refuse.
+
+A read is taken to be this flag's unless what stands where its key goes is
+settled as another: the first argument in Java, Kotlin, C#, Swift, Ruby, PHP and
+Dart, and any argument in Go and Python, whose accessors may take the key later.
+A key that the file does not settle, such as a constant of another file, an
+imported alias or a prefixed literal, may be this flag's.
+
+A read in the arm the flag's value removes never runs, so it is no reason to
+refuse. That is recognised only for an `if` statement or a ternary whose whole
+condition is a read of the key, or its negation, that the run removes.
+Everything else still refuses: `unless`, a Ruby `if` written after its
+statement, `elsif` / `elif` / `elseif`, `guard`, `when`, a list of conditions, a
+condition joined with `&&` or `||` or compared with `true`, Go's
+`if v := f(); read`, an `if` with a comment between its condition and its body,
+Dart's ternary and collection-`if`, a read after an early return, or behind a
+local that holds the answer. An arm also stays undecided when the same read is still written
+anywhere in the result, even in a comment.
+
+An Unleash fallback function, which is given the
+flag's name and not the answer, is no reason either, when the file shows that
+the client is Unleash's.
+
+What is not caught, so the read folds and the function goes with it:
+
+* a client of your own declared in another Go file, with a method named like
+  an SDK's read;
+* a method declared in another Go file that hands the answer on itself when
+  the accessor asks it;
+* a function given to a call that only hands it back (Kotlin's
+  `x ?: run { ::show }`);
+* a function type reached through a type alias, `typedef`, `delegate` or
+  interface, whether it is declared in the same file or another (the one
+  exception: a class or object the file builds against an interface of its own
+  with a single method);
+* a call of a method named as a callback (`flags.OnResult(f)`);
+* a callback passed on from an expression lambda or an expression body
+  (`post(() -> read)`, `Task.WhenAll(read, other)`, `asyncio.gather(read)`,
+  `Future.wait([read])`, `onPressed: () => read`, `array_map(fn ($cb) => read)`);
+* a value assigned to something that nothing reads;
+* a bare function given to a constructor whose name says nothing
+  (`new Job(on -> show(on))`), a PHP string that names a callable, Dart's
+  `completer.complete`, a method torn off an object the file does not declare;
+* a Go channel held in a struct field, a pointer written other than `&name`,
+  and `&name` of a variable named like the context.
+
+Kotlin's `isEnabled("k") { false }` refuses on purpose: the fold would write
+`true { false }`, which does not compile.
+
+A test the run deletes is recognised only when it is a named function or method;
+otherwise its read refuses the flag. ERB and Blade templates are not checked.
+
+**In the other languages too, the other arguments of a removed read stop being
+evaluated** (Go keeps such work as a statement of its own). One that certainly
+does something refuses the flag and names the line: an assignment, `++` or `--`,
+`await`, `yield` or C#'s `out`. Move it to a statement of its own before the
+read, then run again. Those named forms refuse; other code that does something
+may go with the read and not be listed, such as Kotlin's generic call
+(`get<Ctx>(1)`) or its `break` and `continue`. A call or a `new` goes with the
+read, since it most often
+only builds the evaluation context, and the pull request names each one with its
+file and line, as it does a Swift `&value`. A read whose own value is dropped
+still refuses when handed a call's result, which may be a callback, unless the
+call is named as one that builds the context. List a function in
+[`side-effect-free-calls`](#discarded-calls) to have it left out of the pull
+request's list, and to have such a dropped read fold. Neither rule counts a
+member read, code inside a function written as an argument, an argument that is
+still in the result, or a read in the arm of an `if` or ternary that goes (in
+Dart, of an `if` only). A read after an early return, behind `||` or `&&`, or
+under a local that holds the answer is judged like live code. A builder chain is
+left out of the list only when every link is named. An argument still counts as
+in the result when the rewrite wrote the same code elsewhere.
+
 ## The key hoisted to a constant
 
 Reading a key more than once usually means hoisting it, and every language here
@@ -8553,7 +8772,7 @@ behaviour above: the declaration is left in place and nothing is deleted.
 | Java | `Owner.NAME`, with `Owner` in the same package or imported (`import pkg.Owner;`, `import pkg.*;`); bare `NAME` under `import static pkg.Owner.NAME;` or `import static pkg.Owner.*;`. The read is the first argument of a `boolVariation(...)` call or of an accessor you named |
 | Kotlin | `Owner.NAME` for a `const val` in a top-level `object`, or in the `companion object` of a top-level class (`Owner` is the class; `Owner.Companion.NAME`, or `Owner.Keys.NAME` for a companion named `Keys`, works too), with `Owner` imported or in the same package. A star import of another package (`import androidx.work.*`) beside the read leaves it alone, except when `Owner` is imported by name: that import wins over any star import, so the read is still followed unless a package or class the star import names in your repository declares something called `Owner`. Bare `NAME` (or its `as` alias) under `import pkg.Owner.NAME`, `import pkg.Owner.Companion.NAME` or `import pkg.NAME`, or in the same package for a top-level `const val`. The read is the first argument of a `boolVariation(...)` call, of an OpenFeature `getBooleanValue(...)` call in a file that imports something from `dev.openfeature` (in any other file, a same-key `getBooleanValue` refuses the flag), or of an accessor you named. A subclass of the class can read a companion's constant without naming it, so a constant read that way is kept |
 | TypeScript / TSX / JavaScript | an `export const` read through `import { NAME }` (or `as`), `import * as ns` (`ns.NAME`), `const ns = require(...)`, or `const { NAME } = require(...)`. Relative specifiers, and `paths` (against its `baseUrl`) from the nearest `tsconfig.json` or `jsconfig.json`, written there or inherited through `extends`, are followed, and so is a workspace package of your repository named by a bare specifier when `workspace-packages` is `follow` (see "Workspace packages"); a bare specifier that only `baseUrl` would resolve is not. The read is the first argument of a non-optional `boolVariation(...)` or `useFeatureFlag(...)`, an awaited `getBooleanValue(...)`, or an accessor you named, or the index of a `flag-maps` subscript (`featureToggles[NAME]`) in one of the positions that input folds. A top-level `export const featureX = new Feature('key', false)` holds the key in a constructed object, read as `useFeature(featureX)` (or `ns.featureX`) through an accessor you named, never through an SDK call. It is followed only when `Feature` is a class declared in the same file, or imported by name, unrenamed, from a file of your repository that exports it, and the class has no superclass and no decorator, its constructor's first parameter is a required `string` (or untyped) stored unmodified in a field, either as a parameter property (`public readonly id: string`) or by `this.id = id`, its constructor does nothing but store its parameters, its instance fields start at literals, no accessor or method has the key field's name, and every `this` in the class is a plain `this.name` that never writes the key field outside the constructor (`this['id']`, `delete this.id`, `const self = this`, `Object.assign(this, …)` are not proven). No code in a TypeScript or JavaScript file of your repository may be able to change the class's prototype, read from the parsed code so strings, comments, template text and JSX text never count. A file counts when its code spells the class's name (or a name an import or re-export gives it) together with `prototype`, `defineProperty`, `defineProperties`, `setPrototypeOf`, `__proto__`, `getPrototypeOf`, `Reflect`, `constructor` (other than a class's own constructor), `assign`, `eval` or `Function` (other than as a type). It also counts, whether it spells the class or not, for: `Feature.prototype` (also under an aliased import, a renaming or default re-export, `import F = M.Feature`, `ns.Feature` or a destructured `require`); `Object.defineProperty`, `defineProperties`, `setPrototypeOf`, `Object.assign`, `Reflect.defineProperty`, `Reflect.setPrototypeOf` or `Reflect.set`, however they are reached (`const { defineProperty } = Object`, `const d = Object.defineProperty`, `.call`), whose first argument is the class, its prototype or, in a file that imports or declares the class, a value that may be either; the class, or one of those functions, handed to other code (an argument, an assignment, a return, an object or array element); a change to `Object.prototype` (reading one of its methods, `Object.prototype.hasOwnProperty.call(…)`, is fine); a prototype or class taken from an instance (`Object.getPrototypeOf(x)`, `x.__proto__`, `x.constructor`, or destructuring `constructor`, `__proto__`, `prototype` or a computed key) and used for anything but a comparison, a test or a read; and `eval` or `Function`; the `default` member of a module whose default export is the class (`m.default.prototype`); `Reflect.get(x, "constructor")`, `Reflect.get(Object, "prototype")` and `Object.getOwnPropertyDescriptor(Object, "prototype")`; string-keyed reflection (`Object["defineProperty"](…)`); `eval` in any spelling (`(0, eval)(s)`, `window.eval`, `const e = eval`, `Reflect.apply(eval, …)`) and `Function(s)`, in any file; and an alias of a reflection function exported from any file (`export const def = Object.defineProperty`). In a file that lies in the import-connected part of your repository that spells the class (the part an instance can reach), it also counts for the `vm` module and a timer given a string, and for a module used whole: `Object.values(ns)`, `{ ...ns }`, `export { ns }` or a for-in over `import * as ns`, `import ns = require(…)`, `require("./x")`/`import("./x")` handed on, `import("./x").then(ns => …)`, or an `export * as ns` re-exported and imported elsewhere, when the module may hold the class: its text spells the class (or a name it is exported under) and exports, or it re-exports from a module that does through `export *` or `export { … } from`, followed through any chain. An image, font, stylesheet, `.json`, `.md` or other data suffix holds none, and a target that looks like a file of your repository but cannot be resolved is taken to hold it. `const { a, b } = ns` reads named members like `ns.a`; a rest element or a computed key takes the module whole. `import.meta.glob(…)` and `require.context(…)` count when a pattern could match a module of that part. A fixed key counts as the member it names (`const k = "constructor"; o[k]`, `"con" + "structor"`, a union type). A fixed key is followed in any file, including one that names only an instance, when the file spells `constructor`, `prototype` or `__proto__` as a string or calls `Reflect.get`; a key assembled from pieces in such a file (`"con" + "structor"`) is followed only where the file also spells the class. Not asked, and so not withheld: a computed member read whose key the file does not fix (`x[k]` with `k: string`), which measured as a plain lookup table nine times in ten; a setup, polyfill or config-loaded file that no import connects to the class (jest `setupFiles`, a webpack entry); a timer given a string held in a parameter; and a holder instance changed through another name (`f.id = 'x'` inside a function it is passed to). A comment between the words of `export default Feature` does not hide the alias. A file that does not parse counts when it spells the class's name and `prototype`, `defineProperty`, `defineProperties` or `setPrototypeOf`, or spells `__proto__`, `getPrototypeOf` or `Object.prototype`. Each holder kept this way is listed, as `unsupported-form`, at the first line that can reach the prototype. The holder must be typed boolean: a type argument, if any, is exactly `<boolean>`, and otherwise the second argument is `true`, `false`, a `!` or a comparison, or a `const` name bound to one in the file or imported by name from a file of your repository (`isDevelopment`). Every other argument must be a literal, a name, a member read or an object or array of them. The holder must not be mentioned anywhere else in its own file (a list of features, `export { featureX }`) nor sit under a `// @ts-expect-error` comment, past blank lines and other comments, which would apply to the next line once it is gone. A constructed object can be changed from any file that names it, so a mention elsewhere that is not an accessor read (`featureX.id`, `Object.assign(featureX, …)`, `typeof featureX`, an SDK call, an object argument such as `useFeatureGate({ feature: featureX })`, whose result is not the flag's value) keeps the holder and every read of it, and each is listed; so does a module handed on whole. A holder that is not proven keeps its file as it is, and a property of an object of holders (`feature.showRoadmap`) is not followed. Once every read has folded the holder's line is deleted; a reader's import of a module that still constructs other holders is kept as a bare `import` for its load |
-| PHP | A single-element `const` in a class, interface or enum declared at the top of a file or namespace block and not `private` (typed or not), or a namespace-level `const`. `Owner::NAME` with `Owner` imported (`use Ns\Owner;`, `use Ns\Owner as Alias;`, `use Ns\{Owner, ...};`), in the reader's namespace, fully qualified (`\Ns\Owner::NAME`), qualified through an imported namespace, or `namespace\`-relative; class names match in any case. Bare `NAME` under `use const Ns\NAME;` or in the constant's own namespace (a global constant only from a file with no namespace). The read is the whole first argument of a `boolVariation(...)` method or function call, or of an accessor you named. Left alone, and the declaration kept: a read through a subclass, an implementer, a `class_alias`, or `self::`/`static::`/`parent::` that may reach it (inside a closure, always), a `use const ... as Alias`, a qualified constant name (`\Ns\NAME`), a named argument, a read inside string interpolation, the name in a string (`constant('...')`), a heredoc or a docblock annotation, a Blade view, a Twig, Latte, Smarty or Volt template or Symfony YAML/XML or Nette configuration that spells it, and a file holding PHP under another suffix (`.theme`, `.install`, `.profile`, `.engine`, `.ctp`, `.php7`). A trait's constant is never resolved across files. A file under a Composer `vendor/` directory (beside a `composer.json`) is never rewritten; it keeps the declaration only when it names the owner itself, and it competes only when it parses. A class taken whole keeps every key constant it owns, since reflection, `constant()` with a computed name and `$cls::{$n}` all reach a constant without spelling it: `Owner::class`, a dynamic fetch (`Owner::{$n}`) or a string naming the class (`'Ns\Owner'`, `'Ns\Owner::' . $n`, `'Ns\Owner::NEW_' . $x`, `"Ns\\Owner::$n"`, the same in a heredoc or nowdoc or with a `b` prefix, and with double-quoted escapes such as `\x4B` decoded; a class in the global namespace only when the string starts with a capital, `'Owner'`, or holds `::`) in any PHP file, the class's own included, and the same for a class proven to inherit the constants (`Sub::class`) and, inside the class or one of those, `static::class`, `self::class`, `$this::class`, `__CLASS__`, `get_called_class()`, `get_class($this)`, `get_parent_class()`, `static::{$n}` or `'static::'`, each refused as `unsupported-form`. `static`, `$this` and a trait's `self` count for every class that may stand for them, a base class's `static` included. A string holding one of the class's constants' whole names after `::` reads that constant alone. An instance reaches every constant too (`new \ReflectionObject($k)`, `get_class($k)`, `$k::{$n}`), and where it goes is not followed, so creating one (`new Owner()`, `new static()`), a parameter, property or return type naming the class (which a container autowires), and `$this` handed on or returned inside such a class each keep the declaration. A service that declares its own flag constants and is constructed or injected therefore keeps them. A namespace constant is kept the same way when its name is built at run time: a string that starts its qualified name and holds a backslash (`'Ns\\' . $n`, `"Ns\\$n"`, `'Ns\\NEW_' . $x`), `__NAMESPACE__` inside that namespace, and `get_defined_constants()`, which lists every user constant and so keeps every namespace and global key constant of the run. A Twig, Latte, Smarty or Volt template, a Blade view, a file holding PHP under another suffix, or Symfony configuration with a constant marker keeps every key constant of the class too, refused as `unsupported-form`, when its text holds the class's name followed by `::` and anything but one of its constants' whole names, a static property or a method call (`constant('Ns\\Owner::' ~ name)`, `constant(\Ns\Owner::class . '::' . $name)`, `Owner::{$n}`, `"Ns\\Owner::$n"`), or a quoted string that is the class's qualified name (`'Ns\\Owner' ~ '::' ~ name`, `new ReflectionClass('Ns\Owner')`). It is matched by text, a bare class name by its short name or by an alias the text imports it as (`use Ns\Owner as K`, `@use('Ns\Owner', 'K')`), and the file is never rewritten. Not seen: a template under a plain `.html` suffix (Craft CMS), an inheritance through a class outside the checkout or under Composer's `vendor/`, and a class name assembled from parts |
+| PHP | A single-element `const` in a class, interface or enum declared at the top of a file or namespace block and not `private` (typed or not), in a trait declared there (`private` too), or a namespace-level `const`. `Owner::NAME` with `Owner` imported (`use Ns\Owner;`, `use Ns\Owner as Alias;`, `use Ns\{Owner, ...};`), in the reader's namespace, fully qualified (`\Ns\Owner::NAME`), qualified through an imported namespace, or `namespace\`-relative; class names match in any case. Bare `NAME` under `use const Ns\NAME;` or in the constant's own namespace (a global constant only from a file with no namespace). The read is the whole first argument of a `boolVariation(...)` method or function call, or of an accessor you named. Left alone, and the declaration kept: a read through a subclass, an implementer, a `class_alias`, or `self::`/`static::`/`parent::` that may reach it (inside a closure, always), a `use const ... as Alias`, a qualified constant name (`\Ns\NAME`), a named argument, a read inside string interpolation, the name in a string (`constant('...')`), a heredoc or a docblock annotation, a Blade view, a Twig, Latte, Smarty or Volt template or Symfony YAML/XML or Nette configuration that spells it, and a file holding PHP under another suffix (`.theme`, `.install`, `.profile`, `.engine`, `.ctp`, `.php7`). A trait's constant is read through the classes using the trait: `Owner::NAME`, and `self::`, `static::` or `parent::` in one of them or in the trait (not in a closure), where every class the read may mean finds that declaration. A file under a Composer `vendor/` directory (beside a `composer.json`) is never rewritten; it keeps the declaration only when it names the owner itself, and it competes only when it parses. A class taken whole keeps every key constant it owns, since reflection, `constant()` with a computed name and `$cls::{$n}` all reach a constant without spelling it: `Owner::class`, a dynamic fetch (`Owner::{$n}`) or a string naming the class (`'Ns\Owner'`, `'Ns\Owner::' . $n`, `'Ns\Owner::NEW_' . $x`, `"Ns\\Owner::$n"`, the same in a heredoc or nowdoc or with a `b` prefix, and with double-quoted escapes such as `\x4B` decoded; a class in the global namespace only when the string starts with a capital, `'Owner'`, or holds `::`) in any PHP file, the class's own included, and the same for a class proven to inherit the constants (`Sub::class`) and, inside the class or one of those, `static::class`, `self::class`, `$this::class`, `__CLASS__`, `get_called_class()`, `get_class($this)`, `get_parent_class()`, `static::{$n}` or `'static::'`, each refused as `unsupported-form`. `static`, `$this` and a trait's `self` count for every class that may stand for them, a base class's `static` included. A string holding one of the class's constants' whole names after `::` reads that constant alone. An instance reaches every constant too (`new \ReflectionObject($k)`, `get_class($k)`, `$k::{$n}`), and where it goes is not followed, so creating one (`new Owner()`, `new static()`), a parameter, property or return type naming the class (which a container autowires), and `$this` handed on or returned inside such a class each keep the declaration. A service that declares its own flag constants and is constructed or injected therefore keeps them. An instance does not keep a constant its class gets from a trait: `$k::{strtoupper($n)}` and `getConstants()` on an instance are not seen for one. A `private` constant is looked for only in its class (a trait's in every class using the trait) and the traits that class uses, so `Owner::class` in another file does not keep it, and a closure another file binds to the class (`Closure::bind(fn () => Owner::NAME, null, Owner::class)`) is not seen, nor is a read in a trait the class uses under a `class_alias()` name. A file such a class includes runs in its scope. So a run that would delete the constant is refused when a PHP file spells `self::NAME`, `static::NAME`, `$this::NAME` or `Owner::NAME` outside any class. For a class's own constant, that is asked only when the file of the class, or of a trait it uses, spells `include` or `require`. A file included by a closure that other code binds to the class, one with another suffix (`.ctp`, `.tpl`, `.html`), one that renames the class (`use Ns\Owner as Alias;`), and a read through another expression (`$object::NAME`) are not seen. A namespace constant is kept the same way when its name is built at run time: a string that starts its qualified name and holds a backslash (`'Ns\\' . $n`, `"Ns\\$n"`, `'Ns\\NEW_' . $x`), `__NAMESPACE__` inside that namespace, and `get_defined_constants()`, which lists every user constant and so keeps every namespace and global key constant of the run. A Twig, Latte, Smarty or Volt template, a Blade view, a file holding PHP under another suffix, or Symfony configuration with a constant marker keeps every key constant of the class too, refused as `unsupported-form`, when its text holds the class's name followed by `::` and anything but one of its constants' whole names, a static property or a method call (`constant('Ns\\Owner::' ~ name)`, `constant(\Ns\Owner::class . '::' . $name)`, `Owner::{$n}`, `"Ns\\Owner::$n"`), or a quoted string that is the class's qualified name (`'Ns\\Owner' ~ '::' ~ name`, `new ReflectionClass('Ns\Owner')`). It is matched by text, a bare class name by its short name or by an alias the text imports it as (`use Ns\Owner as K`, `@use('Ns\Owner', 'K')`), and the file is never rewritten. Not seen: a template under a plain `.html` suffix (Craft CMS), an inheritance through a class outside the checkout or under Composer's `vendor/`, and a class name assembled from parts |
 | Ruby | A constant assigned exactly the key (`NAME = "key"`, or with `.freeze`) at the top of a file, or directly in the body of a `class` or `module` nested only in other classes and modules (`App::Flags` written as `module App; module Flags` or as `module App::Flags`). `Owner::NAME` with the owner spelled as its full path (`App::Flags::NAME`, `::App::Flags::NAME`), or as the tail of it inside a scope that holds the rest (`Flags::NAME` inside `module App`); bare `NAME` inside the owner reopened in another file, or anywhere for a top-level constant. Ruby looks a constant up through the reader's enclosing scopes and their ancestors before the top level, so a relative spelling is resolved only when nothing in the checkout's Ruby declares a class, module, constant or `autoload` of its first name anywhere else, in a string of Ruby (`module_eval <<~RUBY`) or as a namespace a compact class name implies (`class Admin::Flags::Beta`) included (`Flags::NAME` inside `module Admin` reads `Admin::Flags` when one exists, and `Flags` assigned inside a superclass or an included module wins too), and a bare `NAME` only when nothing else declares a constant of that name. The read is the whole first argument of a `bool_variation(...)` call, or of an accessor you named, called with `.` or with no receiver; ERB templates are rewritten with the Ruby run when `erb` is configured. Left alone, and the declaration kept: a read through `include Flags` or a subclass (`Sub::NAME`, or bare `NAME` in the including class), inside `class << self`, through `&.`, `Object::NAME` or `::NAME`, the name in a string or a symbol (`stub_const('Flags::NAME', ...)`, `const_get(:NAME)`), any assignment of it (`Flags::NAME = ...`), any other mention of it in the declaring file than a bare read there (a second assignment, `const_set`, `private_constant`, `deprecate_constant`, a mutation such as `NAME.replace(...)`), any mention in a view, project file or script that is not `.rb`, `.rake` or `.erb` (`.haml`, `.jbuilder`, `.ruby`, `Rakefile`, `bin/*`) or in YAML holding ERB tags, a file that does not parse, an owner assigned as a constant elsewhere (`Flags = PaidFlags`), a second declaration of the same constant in another file, the owner, or a class or module on its path, reached whole as described below, and a constant in a gem (a directory holding a `.gemspec`) that any other file spells, since code outside the repository may read it. A Ruby constant can be assigned again from any file, so a kept declaration keeps every read of it, each listed as `declaration-kept`. Not seen: a class, module or constant of the owner's name declared outside the repository, such as in a gem the reader's class inherits from |
 | Python | a module-level `NAME = "key"` (annotated, `NAME: str = "key"`, and a plain f-string with nothing to fill in count too), read through `from pkg.keys import NAME` (or `as K`), a relative form (`from .keys import NAME`), `import pkg.keys` (`pkg.keys.NAME`), `import pkg.keys as k` (`k.NAME`) or `from pkg import keys` (`keys.NAME`, `as` alias included). An absolute import is resolved when exactly one file in the checkout ends in `pkg/keys.py` or `pkg/keys/__init__.py`; with two, as in a repository holding two services that each have a `pkg` package, the read is refused. The read is the first argument of `variation(...)` with a `True`/`False` default (positional or `default=`), of `get_boolean_value(...)`, or of an accessor you named. Only an import at the top of the module counts |
 | Swift | A top-level `let`, or a `static let` in a struct, class, enum, actor, or an extension of one declared in the same module, including nested types (`Flags.Checkout.NAME`, spelled from the outermost type). The module of each file is read from `Package.swift` targets and committed Xcode projects (classic file lists and Xcode 16 synchronized folders). Within a module, a static is read as `Owner.NAME` and a top-level `let` as bare `NAME`, with no import; a static is never resolved as a bare `NAME`. From another module, after `import Module` with the constant `public` (or `package` within one Swift package, or `internal` under `@testable import`). The read is the first argument of a non-optional-chained `boolVariation(...)` call or of an accessor you named, negated or not. Left alone, and the declaration kept: a bare `NAME` of a static constant read inside its owner, an extension of the owner, or a type that inherits from it (write `Owner.NAME`), a constant carrying an attribute (`@MainActor`, a property wrapper), a `private` or `fileprivate` constant or owner, one inside `#if`, an owner with an inheritance or conformance clause, a module-qualified read (`Module.Owner.NAME`), an implicit member (`.NAME`), a read through a typealias, a subclass or `self`/`Self`, a read inside an extension of a type that has a generic parameter of the owner's name, or of a nested type whose outer type is generic, a read inside an extension whose extended type the tool cannot name (a generic specialisation such as `extension Array<Int>`), a read inside an extension written through a typealias, or in a type whose supertype or protocol is spelled through a typealias, a dotted owner one of whose intermediate types is also redeclared by an extension (an extension adding `typealias Checkout = …`), a bare read inside a type whose supertype or protocol is declared outside the repository, or inside an extension constrained `where Self:` to such a type (a SwiftUI `View`, say: qualify it as `Owner.NAME`), an owner given a member of the same name by an extension written through a typealias (`extension K`, or a dotted spelling with a typealias anywhere in it, such as `extension NS.Keys`), a constant or read whose name is written in backticks, an import inside `#if` or of one declaration (`import struct Module.Owner`), an `import` of a module name that two packages or projects in the repository share, a second imported module that declares the same name or re-exports another, and any file whose module cannot be read (a manifest that computes its targets or lists `sources:`/`exclude:`, a file in no target). One case is still resolved and can differ: a qualified read (`Owner.NAME`) inside a type whose superclass or protocol comes from outside the repository, inside an extension of a type declared outside the repository (`extension UIViewController`), or inside an extension constrained `where Self:` to one. If that outside type declares, or an extension of it declares, a nested type, typealias or generic parameter with the owner's name, Swift reads that one, and the fold uses this repository's value. Bare reads in such types are left alone |
@@ -10394,7 +10613,10 @@ with several tests, or any of the conditions above unmet) still refuses.
   inherit from this one (a base class the tool cannot resolve counts as one
   that may). The pull request lists a class deleted whole with each of its
   tests, says which of them set the kept value, and names the tests it
-  inherited from a base class in the repository.
+  inherited from a base class in the repository. Tests that only exist at run
+  time (a parametrized test's cases, a name bound to what a call returns, one
+  added by a decorator, a metaclass or a loader) are not counted or named, nor
+  is a test name bound to an imported function or by unpacking.
   A test in the class that pins the kept value with a `with` in its body ran
   everything outside that `with` on the class's removed value. A statement
   there runs nothing the flag can reach only when it is one of the runner's

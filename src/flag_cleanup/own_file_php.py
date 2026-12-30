@@ -55,15 +55,16 @@ def declares(node: Node, name: str) -> Node | None:
 class _Classes:
     """The classes of one file, over the checkout's class index."""
 
-    def __init__(self, root: Node, path: str | None, name: str):
+    def __init__(self, root: Node | None, path: str | None, name: str, index: xp._Index | None = None):
+        """Without a ``root``, the classes of ``index`` alone."""
         self.name = name
         self.path = path
-        self.sections = xp._sections(root)
-        self.imports = xp._imports(root)
+        self.sections = [] if root is None else xp._sections(root)
+        self.imports = [] if root is None else xp._imports(root)
         self.local: dict[str, list[xp._ClassInfo]] = {}
         self.key_of: dict[int, str] = {}
         self.declaring: list[tuple[str, Node, Node]] = []
-        for node in preorder(root):
+        for node in preorder(root) if root is not None else ():
             if node.type == "anonymous_class":
                 key = f"@{node.start_byte}"
             elif node.type in xp._CLASS_LIKES and node.child_by_field_name("name") is not None:
@@ -78,7 +79,7 @@ class _Classes:
             declaration = declares(node, name)
             if declaration is not None:
                 self.declaring.append((key, node, declaration))
-        self._index: xp._Index | None = None
+        self._index: xp._Index | None = index
 
     @property
     def index(self) -> xp._Index:
@@ -99,14 +100,24 @@ class _Classes:
 
     # --- what a class's ``NAME`` is ---
 
-    def holders(self, key: str | None, seen: frozenset[str] = frozenset()) -> set[str | None]:
+    def holders(self, key: str | None) -> set[str | None]:
         """The classes whose declaration ``key::NAME`` may find; None among
         them for one that cannot be told."""
-        if key is None or key in seen or key in self.index.aliases:
-            return {None}
-        return self._held(key, self.infos(key), seen)
+        return self._found(key, frozenset()) or {None}
 
-    def _held(self, key: str, infos: list[xp._ClassInfo], seen: frozenset[str] = frozenset()) -> set[str | None]:
+    def _held(self, key: str, infos: list[xp._ClassInfo]) -> set[str | None]:
+        return self._found_in(key, infos, frozenset()) or {None}
+
+    def _found(self, key: str | None, seen: frozenset[str]) -> set[str | None]:
+        """:meth:`holders`, but empty for a class that surely has no ``NAME``:
+        an unrelated trait beside the one that declares it leaves no doubt."""
+        if key in seen:
+            return set()
+        if key is None or key in self.index.aliases:
+            return {None}
+        return self._found_in(key, self.infos(key), seen)
+
+    def _found_in(self, key: str, infos: list[xp._ClassInfo], seen: frozenset[str]) -> set[str | None]:
         if not infos:
             return {None}
         found: set[str | None] = set()
@@ -118,13 +129,13 @@ class _Classes:
                 inherited: set[str | None] = set()
                 for role, parent, _simple in info.links:
                     if role in roles:
-                        inherited |= self.holders(parent, seen | {key})
+                        inherited |= self._found(parent, seen | {key})
                 certain = inherited - {None}
                 if certain:
                     found |= inherited
                     break
                 found |= inherited
-        return found or {None}
+        return found
 
     def outside(self, key: str | None) -> bool:
         """A class no file of the checkout declares: a library's, which cannot

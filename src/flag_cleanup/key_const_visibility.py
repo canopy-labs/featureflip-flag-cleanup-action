@@ -274,7 +274,8 @@ def _is_visible(const: KeyConst, language: str) -> bool:
     if language == "php":
         if _is_local(node):
             return False
-        return "private" not in _tokens(node, ("visibility_modifier",))
+        # A class reads its trait's private constant as its own.
+        return _in_php_trait(node) or "private" not in _tokens(node, ("visibility_modifier",))
     if language == "swift":
         if _is_local(node):
             return False
@@ -285,6 +286,12 @@ def _is_visible(const: KeyConst, language: str) -> bool:
     if language == "go":
         return not _is_local(node)
     return True  # python, ruby: every constant is reachable
+
+
+def _in_php_trait(node: Node) -> bool:
+    """Whether ``node`` is declared in a trait: it is read through the classes
+    using it, never by the trait's own name."""
+    return node.parent is not None and node.parent.parent is not None and node.parent.parent.type == "trait_declaration"
 
 
 def _owner_type_node_is(node: Node, kind: str) -> bool:
@@ -309,6 +316,7 @@ def visible_key_consts(
             None
             if language == "go"
             or _owner_is_interface(const.declaration, language)
+            or (language == "php" and _in_php_trait(const.declaration))
             or (language == "dart" and const.name.startswith("_"))
             else _owner(const.declaration, language)
         )

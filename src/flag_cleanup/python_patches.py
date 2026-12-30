@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from tree_sitter import Node
 
 from flag_cleanup import mock_stubs, syntax, unused
-from flag_cleanup.mock_stubs import STUB, TEST, VERIFICATION, Removal
+from flag_cleanup.mock_stubs import KEPT_VALUE_TEST, OTHER_DEFINITION, STUB, TEST, TEST_DEFINITION, VERIFICATION, Removal
 
 #: The calls that patch by a dotted string.
 _PATCHES = frozenset({"patch", "mock.patch", "unittest.mock.patch"})
@@ -137,6 +137,43 @@ def _label(node: Node, name: str, within: Node | None = None) -> str:
             parts.append(_text(current.child_by_field_name("name")))
         current = current.parent
     return ".".join(reversed(parts))
+
+
+def _in_function(node: Node, within: Node | None = None) -> bool:
+    """Whether ``node`` is inside a function, below ``within`` when given: a runner collects no test there."""
+    current = node.parent
+    while current is not None and (within is None or current.id != within.id):
+        if current.type in ("function_definition", "lambda"):
+            return True
+        current = current.parent
+    return False
+
+
+def _with_definitions(removals: list[Removal], root: Node, deleted: Iterable) -> list[Removal]:
+    """``removals`` with a test that another definition in the file still runs told apart
+    from one that is gone, each row once. ``deleted`` is what goes, each with its ``outer``."""
+    from flag_cleanup import python_override_classes
+
+    spans = [(t.outer.start_byte, t.outer.end_byte) for t in deleted]
+    defined: dict[str, list[tuple[_Test, bool]]] = {}
+    for test in _tests(root):
+        if not _in_function(test.node):
+            gone = any(a <= test.outer.start_byte < b for a, b in spans)
+            defined.setdefault(_label(test.node, test.name), []).append((test, gone))
+    settled: list[Removal] = []
+    for removal in removals:
+        if removal.kind in (TEST, KEPT_VALUE_TEST):
+            tests = defined.get(removal.text, [])
+            left = [t for t, gone in tests if not gone]
+            if left:
+                bodies = {t.outer.parent.id for t, _ in tests if t.outer.parent is not None}
+                last = max(left, key=lambda t: t.outer.start_byte)
+                runs = len(bodies) == 1 and python_override_classes.still_bound(last.outer, last.name, root, spans)
+                removal = Removal(TEST_DEFINITION, removal.text) if runs else Removal(removal.kind, removal.text + OTHER_DEFINITION)
+            if removal in settled:
+                continue
+        settled.append(removal)
+    return settled
 
 
 def _test_of(node: Node, name: str) -> _Test:
@@ -399,4 +436,4 @@ def resolve(
             result = (encoded[:start] + payload + encoded[end:]).decode("utf-8")
     if mock_stubs._parse_errors(syntax._parse(result, "python")) > mock_stubs._parse_errors(root):
         return source, []
-    return result, removals
+    return result, _with_definitions(removals, root, deleted)

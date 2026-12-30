@@ -79,10 +79,12 @@ from flag_cleanup.python_patches import DeletedClass
 from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
+from flag_cleanup.ts_argument_effects import ASSUMED_CONTEXT, DROPPED_CALL
+from flag_cleanup.argument_effects import DROPPED_INOUT
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
-from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, PINNED_STUB, TEST_CLASS
+from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, KEPT_VALUE_TEST, PINNED_STUB, TEST_CLASS, TEST_DEFINITION
 from flag_cleanup.ts_tests import (
     IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
     VACUOUS_ASSERTION,
@@ -968,6 +970,9 @@ def _dry_run_caveats(
     providers = sum(1 for _, kind, _ in bindings if kind == UNWRAPPED_PROVIDER)
     discarded_calls = sum(1 for _, kind, _ in bindings if kind == DISCARDED_CALL)
     hoisted_calls = sum(1 for _, kind, _ in bindings if kind == HOISTED_CALL)
+    dropped_calls = sum(1 for _, kind, _ in bindings if kind == DROPPED_CALL)
+    assumed_contexts = sum(1 for _, kind, _ in bindings if kind == ASSUMED_CONTEXT)
+    dropped_inouts = sum(1 for _, kind, _ in bindings if kind == DROPPED_INOUT)
     inlined_forwarders = sum(1 for _, kind, _ in bindings if kind == forwarder_csharp.INLINED)
     kept_forwarders = sum(1 for _, kind, _ in bindings if kind == forwarder_csharp.KEPT)
     removed_constants = sum(1 for _, kind, _ in bindings if kind == constant_args_csharp.REMOVED)
@@ -1020,6 +1025,9 @@ def _dry_run_caveats(
         - providers
         - discarded_calls
         - hoisted_calls
+        - dropped_calls
+        - assumed_contexts
+        - dropped_inouts
         - inlined_forwarders
         - kept_forwarders
         - removed_constants
@@ -1065,6 +1073,12 @@ def _dry_run_caveats(
         notes.append(f"{discarded_calls} call(s) would be kept only as a discard (reported)")
     if hoisted_calls:
         notes.append(f"{hoisted_calls} receiver or argument call(s) of a folded read would be kept (reported)")
+    if dropped_calls:
+        notes.append(f"{dropped_calls} argument call(s) of a folded read would no longer run (reported)")
+    if assumed_contexts:
+        notes.append(f"{assumed_contexts} argument(s) of a read whose answer nothing used taken for its context (reported)")
+    if dropped_inouts:
+        notes.append(f"{dropped_inouts} `inout` argument(s) of a folded read would no longer be passed (reported)")
     if declared_loads:
         notes.append(
             f"{declared_loads} import(s) of a module listed in side-effect-free-modules "
@@ -1208,6 +1222,8 @@ def _dry_run_caveats(
         )
     removed_tests = sum(1 for _, kind, _ in test_doubles if kind in ("test", "setter test"))
     classes = [DeletedClass.of(text) for _, kind, text in test_doubles if kind == TEST_CLASS]
+    kept_value_tests = sum(1 for _, kind, _ in test_doubles if kind == KEPT_VALUE_TEST)
+    definitions = sum(1 for _, kind, _ in test_doubles if kind == TEST_DEFINITION)
     sibling_tests = sum(1 for _, kind, _ in test_doubles if kind == "sibling test")
     pinned = sum(1 for _, kind, _ in test_doubles if kind == "pinned parameter")
     pinned_stubs = sum(1 for _, kind, _ in test_doubles if kind == PINNED_STUB)
@@ -1263,6 +1279,12 @@ def _dry_run_caveats(
             f"{len(classes)} test class(es) pinned to the removed value would be deleted, "
             f"with {sum(len(c.tests) for c in classes)} test(s)"
         )
+    if kept_value_tests:
+        notes.append(
+            f"{kept_value_tests} test(s) that set the kept value would be deleted from a class pinned to the removed one"
+        )
+    if definitions:
+        notes.append(f"{definitions} definition(s) of a test another definition keeps running would be deleted")
     if sibling_tests:
         notes.append(
             f"{sibling_tests} test(s) reading through a deleted sibling "
@@ -1277,7 +1299,7 @@ def _dry_run_caveats(
     if flag_value:
         notes.append(f"{flag_value} assertion(s) of the flag's own value would be deleted")
     mock_lines = (
-        len(test_doubles) - removed_tests - len(classes) - sibling_tests - pinned - pinned_stubs - phases - flag_value
+        len(test_doubles) - removed_tests - len(classes) - kept_value_tests - definitions - sibling_tests - pinned - pinned_stubs - phases - flag_value
         - false_titles - facts - renamed_methods - renamed_for_gate - gate_named - duplicates - folded - rows - rebuilt
         - unset_default
     )

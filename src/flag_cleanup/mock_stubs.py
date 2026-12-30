@@ -102,6 +102,14 @@ STUB, VERIFICATION, TEST = "stub", "verification", "test"
 #: A Python test class deleted whole because it was pinned to the removed
 #: value; carries its name and tests (:class:`python_patches.DeletedClass`).
 TEST_CLASS = "test class"
+#: A test that set the kept value itself, deleted from a Python class that is
+#: pinned to the removed value and stays for its other tests.
+KEPT_VALUE_TEST = "kept-value test"
+#: One of several definitions of a Python test, another of which stays.
+TEST_DEFINITION = "test definition"
+#: Ends the text of a deleted Python test of which another definition stays
+#: that may or may not run.
+OTHER_DEFINITION = "\nanother definition stays"
 #: A C# test that read a keyless wrapper's member through a receiver typed as
 #: a sibling implementation; carries the test's name.
 SIBLING_TEST = "sibling test"

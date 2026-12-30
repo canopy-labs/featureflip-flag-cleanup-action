@@ -1806,7 +1806,7 @@ def resolve(
             result = (encoded[:start] + payload + encoded[end:]).decode("utf-8")
     if mock_stubs._parse_errors(syntax._parse(result, "python")) > mock_stubs._parse_errors(root):
         return source, [], set()
-    return result, removals, relied
+    return result, python_patches._with_definitions(removals, root, deleted), relied
 
 
 @dataclass
