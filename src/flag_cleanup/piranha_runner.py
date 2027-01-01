@@ -73,7 +73,7 @@ import tomllib
 from collections import Counter
 import contextlib
 import contextvars
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
@@ -89,9 +89,11 @@ from flag_cleanup import (
     argument_effects,
     callback_reads,
     blade_directives,
+    inferred_null_types,
     py_key_survivors,
     swift_removed_members,
     cs_typeless_arms,
+    java_null_arms,
     swift_empty_ternary,
     swift_ternary,
     contradicting,
@@ -100,6 +102,8 @@ from flag_cleanup import (
     cs_loose_defaults,
     cs_surviving_reads,
     php_key_survivors,
+    php_pennant_tests,
+    php_route_gates,
     php_surviving_reads,
     cs_orphan_usings,
     cs_unread_fields,
@@ -160,12 +164,18 @@ from flag_cleanup import (
     own_file_keys,
     private_constant_params,
     python_accessor_patches,
+    python_assigned_pins,
+    python_flag_overrides,
+    python_deleted_tests,
     python_overrides,
+    python_pin_keys,
     python_gates,
     report_paths,
     residue,
+    ruby_deleted_tests,
     ruby_guard_methods,
     python_attribute_fold,
+    python_stored_attributes,
     ruby_held_locals,
     ruby_ivar_fold,
     ruby_owner_reach,
@@ -209,6 +219,7 @@ from flag_cleanup import (
     ts_branch_tests,
     ts_callback_reads,
     ts_refers,
+    ts_shared_pins,
     ts_tests,
     ts_test_providers,
     wrapper_inline,
@@ -244,7 +255,7 @@ from flag_cleanup.ts_unread_members import (
     unread_factory_parameters,
     unread_members,
 )
-from flag_cleanup import ts_new, ts_syntax
+from flag_cleanup import ts_new, ts_syntax, ts_title_state
 from flag_cleanup.ts_syntax import count_syntax_errors, strip_dangling_type_separators
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.unused import MODULE_MARKER, go_import_facts, remove_stranded_bindings, unread_locals
@@ -1288,15 +1299,19 @@ def _key_const_names(paths: Iterable[str], language: str, flag_key: str) -> set[
     return names
 
 
-@lru_cache(maxsize=32)
 def _seed_read_methods(rules_file: Path, language: str) -> tuple[str, ...]:
     """The SDK read methods the language's seed rules match: every name a
-    seed rule's ``#eq?`` or ``#any-of?`` compares a capture with."""
+    seed rule's ``#eq?`` or ``#any-of?`` compares a capture with. A file that
+    cannot be read raises: an empty answer would leave the checks blind."""
+    return _seed_read_methods_in(rules_file.read_text(encoding="utf-8"), language)
+
+
+# Keyed by the TEXT: a run with accessors writes its rules to a new file for
+# every flag, and parsing the TOML is most of what this costs.
+@lru_cache(maxsize=16)
+def _seed_read_methods_in(text: str, language: str) -> tuple[str, ...]:
     names: set[str] = {kotlin_sentinel.SDK_FUNCTION_NAME} if language == "kt" else set()
-    try:
-        rules = tomllib.loads(rules_file.read_text(encoding="utf-8")).get("rules", [])
-    except (OSError, tomllib.TOMLDecodeError):
-        return tuple(sorted(names))
+    rules = tomllib.loads(text).get("rules", [])
     for rule in rules:
         if rule.get("is_seed_rule") is False:
             continue
@@ -2270,6 +2285,9 @@ class TransformOutcome:
     #: read's own file or in a constant of another: the run then accounts for
     #: the key over the whole checkout. See :mod:`flag_cleanup.ts_flag_maps`.
     map_read: bool = False
+    #: The proofs this pass left for after the run's last pass, under
+    #: :func:`deferring_late_checks`.
+    late_checks: tuple = ()
 
 
 def run_piranha(
@@ -2420,33 +2438,36 @@ def transform_flag(
         flag_maps if language in _FLAG_MAP_LANGUAGES else ()
     ), ts_member_reads.declaring(
         member_accessors if language in ("ts", "tsx", "js") else (), ready_members
-    ), _running_languages(languages), ts_new.joining(repo_dir, language, paths):
+    ), _running_languages(languages), ts_new.joining(repo_dir, language, paths), php_pennant_tests.checkout(repo_dir):
         try:
-            try:
-                return _transform_flag(
-                    repo_dir, language, flag_key, treatment, paths, accessors,
-                    known_flag_keys, doubles, gates, inline_wrappers, flag_default, read_elsewhere,
-                    entries=entries, key_positions=positions, code_keys=code_keys,
-                    negated_accessors=negated_accessors,
-                )
-            except _PinKeptStubs as pin:
-                # Undone like a refusal, then run again keeping every stub of
-                # the read, answering the kept value (`mock_stubs.PINNED_STUB`).
+            pin_kept, own_reads = "", False
+            while True:
+                try:
+                    with php_pennant_tests.own_reads(own_reads):
+                        return _transform_flag(
+                            repo_dir, language, flag_key, treatment, paths, accessors,
+                            known_flag_keys, doubles, gates, inline_wrappers, flag_default, read_elsewhere,
+                            entries=entries, key_positions=positions, code_keys=code_keys,
+                            negated_accessors=negated_accessors, pin_kept=pin_kept,
+                        )
+                except _OnlyTestReads:
+                    own_reads = True
+                except _PinKeptStubs as pin:
+                    if pin_kept:
+                        raise  # once is enough: pinned already
+                    # Run again keeping every stub of the read, answering the
+                    # kept value (`mock_stubs.PINNED_STUB`).
+                    pin_kept = pin.survivor
+                    logger.warning(
+                        "%s still names flag %r once it is removed, so every test-double stub of the read "
+                        "is kept, answering the value the flag keeps",
+                        pin.survivor,
+                        flag_key,
+                    )
+                # Undone like a refusal.
                 for prepass in reversed(doubles):
                     prepass.restore_all()
                 doubles.clear()
-                logger.warning(
-                    "%s still names flag %r once it is removed, so every test-double stub of the read "
-                    "is kept, answering the value the flag keeps",
-                    pin.survivor,
-                    flag_key,
-                )
-                return _transform_flag(
-                    repo_dir, language, flag_key, treatment, paths, accessors,
-                    known_flag_keys, doubles, gates, inline_wrappers, flag_default, read_elsewhere,
-                    entries=entries, key_positions=positions, code_keys=code_keys,
-                    negated_accessors=negated_accessors, pin_kept=pin.survivor,
-                )
         except _NoReadFolded:
             return _transform_flag(
                 repo_dir, language, flag_key, treatment, paths, accessors,
@@ -2805,6 +2826,11 @@ class _NoReadFolded(Exception):
     """The test-double pre-pass was undone because no real read was folded."""
 
 
+class _OnlyTestReads(Exception):
+    """The run was undone because the only PHP reads it folded are tests' own,
+    and it had deleted a test for the branch it sets: it runs again."""
+
+
 class _PinKeptStubs(Exception):
     """The run was undone because a C# or PHP stub of the kept value went while a
     read of the key survives it: it runs again pinning those stubs."""
@@ -2854,7 +2880,7 @@ def _transform_flag(
         passes = len(doubles) if doubles is not None else 0
         syntax.start_engine_views()
         try:
-            with cs_typeless_arms.scope(repo_dir):
+            with cs_typeless_arms.scope(repo_dir), java_null_arms.scope(repo_dir):
                 return ts_new.unmarked(_transform_flag_attempt(
                     repo_dir, language, flag_key, treatment, paths, accessors, known_flag_keys, doubles, *args,
                     keep_constants=keep_constants, unheld=unheld, **kwargs,
@@ -3115,6 +3141,7 @@ def _transform_flag_attempt(
         if go_default.literal == (spec.false_literal if treatment else spec.true_literal):
             go_removed_default = replace(go_default, siblings=go_default.siblings | known_flag_keys)
     deferred_doubles: dict[str, list[str]] = {}
+    pins_left: dict[str, list[python_overrides.Left]] = {}
     # PHP's Pennant writes wait for the resolution: one test may spell the key
     # as a string and as a class, and is judged once, on both.
     if doubles is not None and mock_stubs.covers(language) and language != "php":
@@ -3124,7 +3151,15 @@ def _transform_flag_attempt(
         )
         stub_pass.removed_default = go_removed_default
         doubles.append(stub_pass)
-        stub_pass.apply(paths)
+        if language == "python":
+            # A pin may name the key through a constant, so its file need not spell it.
+            stub_pass.pin_keys = python_pin_keys.PinKeys(flag_key, repo_dir)
+            known = {os.path.realpath(p) for p in paths}
+            pinning = [p for p, _ in stub_pass.pin_keys.pin_files() if os.path.realpath(p) not in known]
+            stub_pass.apply([*paths, *pinning])
+            pins_left = python_overrides.left_in(repo_dir, treatment, stub_pass.originals, stub_pass.pin_keys)
+        else:
+            stub_pass.apply(paths)
         if language == "csharp":
             # Judged once the second pass, which knows the key's spellings
             # through other files' constants, has had its turn at these files.
@@ -3176,7 +3211,8 @@ def _transform_flag_attempt(
         test_pins = ts_test_pins.entries(checkout_root(repo_dir), flag_key)
     ts_test_pins.proving(test_pins, flag_key)
     pin_paths = sorted({e.path for e in test_pins} - set(paths))
-    pinned_tests = _find_pinned_tests([*paths, *pin_paths], language, flag_key, untreated, flag_default)
+    shared_pins, fixtures = _shared_pin_imports([*paths, *pin_paths], language, flag_key, untreated, repo_dir)
+    pinned_tests = _find_pinned_tests([*paths, *pin_paths], language, flag_key, untreated, flag_default, shared_pins)
     # The overrides a helper's parameter feeds, proven on the same bytes for
     # the same reason: no rule touches them, but the engine may still delete
     # one beside another flag's key. See :mod:`flag_cleanup.ts_param_pins`.
@@ -3278,6 +3314,9 @@ def _transform_flag_attempt(
                 (*(a for a in all_accessors if a not in async_names), *negated_accessors),
                 key_positions=key_positions, async_accessors=async_names, flag_maps=flag_maps,
             )
+    # Read now: the generated file is deleted after the last engine call, and
+    # the checks after it ask for these names too.
+    read_methods = _seed_read_methods(rules_file, language)
 
     # `untreated` is `treated`'s complement — the literal spelling of the branch
     # this run is DELETING — and it exists for the `*_entries.toml` rules alone.
@@ -3387,15 +3426,39 @@ def _transform_flag_attempt(
     # the resolution has just named. The resolution is then made again: each
     # such line was a mention keeping the declaration.
     pennant_texts: dict[str, frozenset[str]] = {}
+    # First Pennant's route middleware naming the flag, which goes when the flag
+    # is served true and is listed when it stays.
+    gate_texts = _resolved_keys(_reader_key_texts(resolution, paths + sibling_readers)) if language == "php" else {}
+    if treatment and doubles is not None and language == "php" and "active" in accessors:
+        gated = list(dict.fromkeys(paths + sibling_readers))
+        gate_pass = php_route_gates.Prepass(
+            language, flag_key, treatment, accessors, key_texts=_reader_key_texts(resolution, gated)
+        )
+        doubles.append(gate_pass)
+        gate_pass.apply(gated)
+        if gate_pass.originals:
+            with rule_synthesis.negating(negated_accessors):
+                with_const, without_const = _partition_by_const_safety(
+                    paths, language, flag_key, gate_accessors, repo_dir=repo_dir,
+                    treatment=treatment, marked=const_marked,
+                )
+            (resolution, reader_paths, reader_const, regained, with_const, without_const) = _resolve_cross_file(
+                repo_dir, language, flag_key, accessors, paths + sibling_readers,
+                with_const, without_const, treatment=treatment, negated=xconst_negated,
+            )
     if doubles is not None and language == "php":
         pennant_texts = _reader_key_texts(resolution, paths)
         resolved_without = False  # the resolution saw lines gone that are back
+        gates_left = php_route_gates.staying(
+            repo_dir, flag_key, gate_texts, {}, php_route_gates.feature_classes(resolution)
+        )
         while True:
             write_pass = mock_stubs.Prepass(
                 language, flag_key, treatment, accessors, key_texts=pennant_texts, pin_kept=bool(pin_kept)
             )
             doubles.append(write_pass)
-            write_pass.apply(paths)
+            with php_pennant_tests.gated(bool(gates_left.gates or gates_left.unread)):
+                write_pass.apply(paths)
             if not write_pass.removals and not resolved_without:
                 break
             # None of these describes a test this has just deleted.
@@ -3419,6 +3482,10 @@ def _transform_flag_attempt(
             write_pass.restore_all()
             doubles.pop()
             resolved_without = True
+    judged_gates = (
+        php_route_gates.staying(repo_dir, flag_key, gate_texts, {}, php_route_gates.feature_classes(resolution))
+        if language == "php" else php_route_gates.Staying()
+    )
     if language == "php":
         # A mock taking the real call that is still there would be folded into
         # `true->willReturn(true)`.
@@ -3519,8 +3586,7 @@ def _transform_flag_attempt(
             p for p in kept_declarations
             if str(Path(p).resolve()) in folding or (p in any_kept and any_kept[p] is None)
         ]
-    elif kept_declarations and language not in ("go", "php") and _rewrites_constants(repo_dir, language):
-        # A Go constant cannot be assigned: `go build` rejects it. Nor can PHP's.
+    elif kept_declarations and _rewrites_constants(repo_dir, language):
         kept_declarations = []
     with rule_synthesis.negating(xconst_negated), cross_file_keys.steady_indexes(language):
         with_const, kept_declarations, reader_const = own_file_keys.placed(
@@ -3531,7 +3597,7 @@ def _transform_flag_attempt(
     # Said once the rewrite stands: what folded, and what a later pass removed.
     kept_before = (
         {p: Path(p).read_text(encoding="utf-8") for p in kept_declarations}
-        if language in _FOLDS_ANY_KEPT_CONSTANT or language in ("swift", "php")
+        if language in _FOLDS_ANY_KEPT_CONSTANT or language in ("swift", "php", "csharp")
         else {}
     )
     # Withheld whole with a flag read left in it: said by name, and a run that
@@ -3651,6 +3717,8 @@ def _transform_flag_attempt(
         earlier = list(doubles)
         doubles.append(loose_pass)
         cs_loose_defaults.apply(loose_pass, repo_dir, paths, flag_key, tuple(accessors), key_texts or {}, earlier)
+    #: C#: the Moq setups a `VerifyAll()` may check, for the pull request to list.
+    verified_setups: list[tuple[str, str, int, str, str]] = []
     if doubles is not None and language == "csharp" and accessors:
         # A verification of a call of the accessor with ANY key counts the read
         # the fold deletes: deleted when no other call of it is left anywhere,
@@ -3660,7 +3728,9 @@ def _transform_flag_attempt(
 
         matcher_pass = mock_stubs.Prepass(language, flag_key, treatment, accessors)
         doubles.append(matcher_pass)
-        undecided = cs_matcher_verifications.apply(matcher_pass, repo_dir, flag_key, tuple(accessors), key_texts or {})
+        undecided = cs_matcher_verifications.apply(
+            matcher_pass, repo_dir, flag_key, tuple(accessors), key_texts or {}, verified_setups
+        )
         if undecided:
             raise UnsafeRewriteError(
                 f"the {spec.display_name} transform refused flag {flag_key!r}: a test verifies a call of the flag "
@@ -3845,7 +3915,19 @@ def _transform_flag_attempt(
     if language == "csharp":
         typeless_arms.mark(
             [*with_const, *without_const, *reader_paths],
-            (flag_key, *accessors, *_seed_read_methods(rules_file, language)), wrappers.spans, doubles or (),
+            (flag_key, *accessors, *read_methods), wrappers.spans, doubles or (),
+        )
+
+    # Java's ``null`` arms, at the same point: :mod:`flag_cleanup.java_null_arms`.
+    null_arms = java_null_arms.current()
+    if language == "java":
+        null_arms.mark(
+            [*with_const, *without_const, *reader_paths],
+            (
+                flag_key, *sorted(code_keys), *accessors, *_seed_read_methods(rules_file, language),
+                *sorted({w.name for w in wrappers.wrappers}),
+            ),
+            wrappers.spans, read_marks,
         )
 
     # A COMPOSER DEPENDENCY (a `vendor/` beside a `composer.json`) is never
@@ -4183,6 +4265,12 @@ def _transform_flag_attempt(
             (entries, engine_stranded, engine_assertions, engine_folded_calls, engine_bindings)
         )
 
+    if language == "java":
+        summaries = null_arms.settle(summaries, Rewrite)
+        entries, engine_stranded, engine_assertions, engine_folded_calls, engine_bindings = null_arms.unmarked(
+            (entries, engine_stranded, engine_assertions, engine_folded_calls, engine_bindings)
+        )
+
     # Keep the test-double edits only if the engine folded a real read, then
     # give the summaries the customer's bytes as their "before". Asked BEFORE
     # that rebase: the engine's own "before" already holds the edits, so a
@@ -4339,7 +4427,9 @@ def _transform_flag_attempt(
     identical_found: list[tuple[str, str, str]] = []
     read_folded = read_elsewhere or _folded_a_ts_read(summaries, language, flag_key)
     holders = _key_constant_names(resolution, summaries, (flag_key,)) if ts_tests.covers(language) else frozenset()
-    read_left = read_folded and _ts_read_left(paths, summaries, language, flag_key, holders)
+    # A fixture that only hands tests their pin reads nothing.
+    reading = [p for p in paths if p not in fixtures]
+    read_left = read_folded and _ts_read_left(reading, summaries, language, flag_key, holders)
     before_deletion = summaries
     summaries, deleted_tests, branch_test_reasons = _delete_pinned_tests(
         summaries, language, pinned_tests, repo_dir, flag_key, reported=off_branch_rows,
@@ -4359,7 +4449,12 @@ def _transform_flag_attempt(
     # that can only fail tested the removed state, and goes whole. Before the
     # stranded passes for the same reason as above.
     summaries, removed_state_rows = _delete_removed_state_tests(summaries, language, repo_dir, flag_key)
-
+    # What still uses the name of a test that went, whichever pass took it.
+    # Before the stranded passes, which take what only that used.
+    deleted_name_reasons: dict[str, str] = {}
+    if language in ("python", "ruby"):
+        summaries, renamed_rows, deleted_name_reasons = _settle_deleted_test_names(summaries, language, repo_dir)
+        test_doubles = test_doubles + renamed_rows
     # Drop the flag's condition from the titles of the tests that survive
     # because they test the KEPT branch: "renders X when the k flag is on"
     # describes a condition that no longer exists. After the deletion, which
@@ -4551,12 +4646,18 @@ def _transform_flag_attempt(
     # was proven and folded: its file goes. Before the split below, which
     # keeps a deleted file away from the passes that rewrite what is on disk.
     if language == "php":
+        route_gates = php_route_gates.staying(
+            repo_dir, flag_key, gate_texts, {str(Path(s.path).resolve()): s.content for s in summaries},
+            php_route_gates.feature_classes(resolution),
+        )
+        resolution = php_route_gates.keep_classes(resolution, route_gates)
         summaries, feature_rows, feature_kept = _delete_feature_classes(
             summaries, resolution, reader_paths, unprocessable, repo_dir
         )
         bindings = bindings + feature_rows
         if feature_kept:
             resolution = replace(resolution, refusals=resolution.refusals + feature_kept)
+        resolution = php_route_gates.name_gates(resolution, judged_gates, route_gates)
     # A JVM test class whose last test went. Before the stranded-method pass,
     # which owns the imports this strands.
     summaries, emptied_tests = jvm_emptied_tests.remove(summaries, language, repo_dir, Rewrite)
@@ -4688,7 +4789,10 @@ def _transform_flag_attempt(
     # or the same file and line (a computed specifier each spells its way).
     seen_mocks: set[tuple[str, str]] = set()
     for row in (*key_mock_rows, *driven_key_mocks):
-        keys = {(row[0], "module " + row[2].module), (row[0], f"line {row[2].line}")}
+        if row[1] == mock_stubs.OTHER_FLAGS_TEST:
+            keys = {(row[0], row[1])}  # one per test, whatever else it is listed for
+        else:
+            keys = {(row[0], "module " + row[2].module), (row[0], f"line {row[2].line}")}
         if keys.isdisjoint(seen_mocks):
             bindings = bindings + (row,)
         seen_mocks |= keys
@@ -4941,6 +5045,7 @@ def _transform_flag_attempt(
     # An assertion the fold made one that can only fail (`Assert.True(false)`)
     # tested the branch this removal deletes: reported, never edited.
     bindings = bindings + _failing_assertions(summaries, language, repo_dir)
+    bindings = bindings + _setups_to_run(summaries, verified_setups, repo_dir)
     # One that may now fail, where the file does not settle it: listed to be run.
     for summary in summaries:
         if not file_deletion.deleted(summary):
@@ -4950,7 +5055,7 @@ def _transform_flag_attempt(
             ))
     if doubles is not None and language == "php":
         bindings = bindings + _pennant_pins_left(
-            summaries, paths, flag_key, treatment, accessors, pennant_texts, repo_dir
+            summaries, paths, flag_key, treatment, accessors, pennant_texts, repo_dir, bool(route_gates.gates)
         ) + _php_predictions_left(summaries, doubles, flag_key, accessors, pennant_texts, repo_dir) + _php_mocks_lost(
             summaries, doubles, flag_key, treatment, accessors, pennant_texts, resolution, repo_dir
         )
@@ -4971,7 +5076,7 @@ def _transform_flag_attempt(
     # value when `true` stays: the packages that may hold one are named, not refused.
     if language == "go" and treatment:
         test_doubles = test_doubles + _unset_default_rows(
-            summaries, repo_dir, flag_key, code_keys, resolution, (*accessors, *_seed_read_methods(rules_file, language))
+            summaries, repo_dir, flag_key, code_keys, resolution, (*accessors, *read_methods)
         )
 
     # A Ruby or ERB condition the engine kept beside the literal, and the specs
@@ -4998,7 +5103,7 @@ def _transform_flag_attempt(
         if language == "ruby":
             bindings = bindings + tuple(
                 ruby_reports.left_pin_rows(
-                    originals, current, repo_dir, flag_key, treatment, accessors, spellings
+                    originals, current, repo_dir, flag_key, treatment, accessors, spellings, deleted_name_reasons
                 )
             )
         if treatment:
@@ -5054,10 +5159,12 @@ def _transform_flag_attempt(
     # local one of them removed is not named.
     bindings = bindings + _unread_locals(summaries, language, repo_dir)
     reasons: dict[str, str] = {
-        **withheld_views, **barrel_reasons, **branch_test_reasons, **scope_reasons, **yield_reasons,
+        **withheld_views, **barrel_reasons, **branch_test_reasons, **deleted_name_reasons, **scope_reasons, **yield_reasons,
         **held_reasons,
     }
     run_tokens = _RunTokens(summaries, language)
+    # Python attributes the fold now stores a literal in, and what the checkout does with them.
+    stored_attributes: dict[str, tuple[python_stored_attributes.Store, ...]] = {}
     # What a read of the flag spells: its key, as the code spells it and as
     # each alias does, the key constants that hold it, its keyless wrappers,
     # the run's accessors and the SDK read methods the seed rules match.
@@ -5065,7 +5172,7 @@ def _transform_flag_attempt(
         flag_key,
         *sorted(code_keys),
         *accessors,
-        *_seed_read_methods(rules_file, language),
+        *read_methods,
         *sorted(_key_constant_names(resolution, summaries, (flag_key, *code_keys))),
         *sorted({w.name for w in wrappers.wrappers}),
     )
@@ -5075,6 +5182,10 @@ def _transform_flag_attempt(
         # postcondition re-read every file it touched.
         if file_deletion.deleted(s):
             continue
+        if language == "python" and (
+            stores := python_stored_attributes.stored(_gate_baseline(doubles, s.path, s.original_content), s.content)
+        ):
+            stored_attributes[s.path] = stores
         reason = refusal_reason(
             _gate_baseline(doubles, s.path, s.original_content),
             s.content,
@@ -5084,6 +5195,7 @@ def _transform_flag_attempt(
             blade_directives=blade_registrations,
             engine_views=syntax.engine_views_for(s.path),
             served=treatment,
+            stored=python_stored_attributes.positions(stored_attributes.get(s.path, ())),
         )
         # A surviving sentinel means the engine did not consume a read the
         # pre-pass marked. It parses, so Gate 1's checks are blind to it, and
@@ -5266,6 +5378,9 @@ def _transform_flag_attempt(
             **typeless_arms.refused,
         }.items():
             reasons.setdefault(path, reason)
+    if language == "java":
+        for path, reason in null_arms.refused.items():
+            reasons.setdefault(path, reason)
     # Whatever the run changed, or if it changed nothing: no mark stays.
     if language == "csharp":
         for path, reason in cs_typeless_arms.left_marked(repo_dir, changed).items():
@@ -5293,6 +5408,16 @@ def _transform_flag_attempt(
                     "the state this removal deletes, so delete or rewrite it first"
                     + (f" ({len(found)} such assertions)" if len(found) > 1 else "")
                 )
+    # An attribute the read is stored in keeps its name and its uses: refused where a test
+    # may expect the removed value, and listed everywhere else.
+    settled_stores = None
+    if stored_attributes:
+        settled_stores = python_stored_attributes.settle(
+            repo_dir, stored_attributes, changed, frozenset({flag_key, *code_keys}),
+            frozenset(rule_synthesis.plain_name(a) for a in (*accessors, *read_methods)),
+        )
+        for path, why in settled_stores.reasons.items():
+            reasons.setdefault(path, why)
     # A django-waffle pin the test-double pass could not settle keeps a test
     # on the branch this removal deletes: on a class, in a fixture, or with a
     # value it cannot read. Asked only of a run that folded a read, as the
@@ -5304,6 +5429,13 @@ def _transform_flag_attempt(
             )
             for s in changed
         )
+        # Read before the engine could delete the constant a pin's key is.
+        for path, pins in pins_left.items() if folded else ():
+            if path in unprocessable or path in reasons:
+                continue
+            reason = python_overrides.still_left(path, pins)
+            if reason is not None:
+                reasons[path] = reason
         for path in paths if folded else ():
             if path in unprocessable or path in reasons:
                 continue
@@ -5321,10 +5453,15 @@ def _transform_flag_attempt(
         # pinning the removed value, or an answer this cannot read, keeps a test
         # on the branch that is gone (:mod:`flag_cleanup.python_accessor_patches`).
         if folded:
-            for path, reason in _accessor_patch_refusals(
+            patched, overridden = _accessor_patch_refusals(
                 repo_dir, flag_key, treatment, accessors, key_texts, changed, doubles, unprocessable
-            ).items():
+            )
+            bindings = bindings + tuple(overridden)
+            for path, reason in patched.items():
                 reasons.setdefault(path, reason)
+    # A test the helper listing names is not listed again for the attribute.
+    if settled_stores is not None:
+        bindings = bindings + settled_stores.listing(python_flag_overrides.lines(repo_dir, bindings))
     # A Java or Kotlin test double of the read the test-double pass left: keyed
     # by `eq("k")`, another file's constant or an enum entry, the engine does
     # not fold it, so no literal shows it to the stub checks, and the tests it
@@ -5339,7 +5476,7 @@ def _transform_flag_attempt(
         names = mock_stubs.jvm_key_names(repo_dir, flag_key) if folded else frozenset()
         # The read callees whose calls this run removed: a wildcard stub of
         # one of them answered the read that is gone.
-        callees = {rule_synthesis.plain_name(a) for a in accessors} | set(_seed_read_methods(rules_file, language))
+        callees = {rule_synthesis.plain_name(a) for a in accessors} | set(read_methods)
         folded_callees = frozenset(
             name
             for name in callees
@@ -5531,6 +5668,10 @@ def _transform_flag_attempt(
         )
 
     summaries = ts_new.settle(summaries, Rewrite)
+    # After the checks: a type written here is never a reason to refuse.
+    if language in ("kt", "dart"):
+        summaries, untyped_nulls = inferred_null_types.settle(summaries, Rewrite, repo_dir)
+        bindings += untyped_nulls
     diff = _summaries_to_diff(summaries, repo_dir)
     if not diff and language in _REFUSES_HELD_READS:
         standing = _standing_key_reads(repo_dir, flag_key, (*gate_accessors, *configured_accessors))
@@ -5541,6 +5682,16 @@ def _transform_flag_attempt(
         message = key_const_kept.kept_message(p, before, language, flag_key)
         if message is not None:
             logger.warning("%s", message)
+    # What an attribute gate's proof could not ask until the reads were folded
+    # (:class:`flag_cleanup.cs_gate_delete.LateKeyCheck`): of this pass's final
+    # files, unless the run has more passes to make and asks after the last.
+    late = tuple(check for check in (getattr(d, "late", None) for d in doubles or ()) if check is not None)
+    if late and not _DEFER_LATE_CHECKS.get():
+        try:
+            refuse_late_checks(late, flag_key)
+        except UnsafeRewriteError:
+            _restore(changed)
+            raise
     return TransformOutcome(
         diff,
         tuple(unprocessable),
@@ -5574,7 +5725,7 @@ def _transform_flag_attempt(
         ),
         tuple(
             (os.path.relpath(r.path, repo_dir), r.line, r.reason, r.text)
-            for r in resolution.refusals
+            for r in cross_file_keys.listed(resolution)
             if not r.entry
         ),
         tuple(
@@ -5595,6 +5746,7 @@ def _transform_flag_attempt(
             for f in wrapper_rows
         ),
         map_read=map_accounting,
+        late_checks=late if _DEFER_LATE_CHECKS.get() else (),
     )
 
 
@@ -7585,8 +7737,13 @@ def _find_pinned_tests(
     flag_key: str,
     untreated: str,
     default: ts_tests.FlagDefault = ts_tests.FlagDefault(),
+    shared: dict[str, ts_shared_pins.Imported] | None = None,
 ) -> dict[str, list[ts_tests.PinnedTest]]:
     """The tests to delete per path; empty outside the TypeScript family.
+
+    ``shared`` names, per test file, the imports that give the flag the
+    removed value (:func:`_shared_pin_imports`); such a file is judged too,
+    whether or not it names the flag itself.
 
     An unreadable file yields nothing rather than raising, as in
     :func:`~flag_cleanup.contradicting.find_contradicting_entries`: what is
@@ -7595,16 +7752,125 @@ def _find_pinned_tests(
     if not ts_tests.covers(language):
         return {}
     found: dict[str, list[ts_tests.PinnedTest]] = {}
+    shared = shared or {}
+    for path in [*paths, *sorted(shared.keys() - set(paths))]:
+        try:
+            source = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if path not in paths:
+            decided = ts_branch_tests.decide_importer(
+                source, _grammar_of(path, language), flag_key, untreated, shared[path]
+            )
+            if decided:
+                found[path] = decided
+            continue
+        tests = ts_branch_tests.decide(source, language, flag_key, untreated, default, shared.get(path))
+        tests = tests + ts_branch_tests.stripped_tests(source, language, flag_key, untreated, tests)
+        if tests:
+            found[path] = tests
+    return found
+
+
+#: Directories whose files are a test's helpers, not the app's code.
+_TEST_DIRS = frozenset(
+    {"test", "tests", "__tests__", "__mocks__", "fixtures", "__fixtures__", "spec", "specs", "e2e", "testing"}
+)
+
+
+def _loaded_by_app(modules: set[str], repo_dir: str) -> set[str]:
+    """Those of ``modules`` that code outside the tests loads, whatever it
+    takes from them, also through a file in a test directory."""
+    if not modules:
+        return set()
+    code: list[tuple[str, str, bool]] = []
+    for path in ts_flag_maps.listing(repo_dir):
+        parsed = path.endswith(ts_flag_maps.CODE_SUFFIXES)
+        text = ts_flag_maps._read(path) if parsed or path.endswith((".vue", ".svelte", ".astro", ".mdx")) else None
+        if text is None or not re.search(r"\b(?:import|require|from)\b", text):
+            continue
+        if ts_table_reads.is_test_path(path, text, repo_dir):
+            continue
+        if parsed and ts_tests.is_test_file(text, ts_flag_maps._language(path)):
+            continue
+        beside = _TEST_DIRS & set(Path(os.path.relpath(path, repo_dir)).parts[:-1])
+        code.append((os.path.realpath(path), text, not beside))
+    loaded = set()
+    for module in modules:
+        reached, queue = {module}, [module]
+        while queue and module not in loaded:
+            target = queue.pop()
+            for path, text, app in code:
+                if path in reached or not ts_shared_pins.reads_module(text, path, target):
+                    continue
+                if app:
+                    loaded.add(module)
+                    break
+                reached.add(path)
+                queue.append(path)
+    return loaded
+
+
+def _shared_pin_imports(
+    paths: list[str], language: str, flag_key: str, untreated: str, repo_dir: str
+) -> tuple[dict[str, ts_shared_pins.Imported], frozenset[str]]:
+    """``(names, fixtures)``: the local names, per test file, imported from one of ``paths`` that
+    give the flag the removed value there, and where (:mod:`flag_cleanup.ts_shared_pins`):
+    ``import { FLAGS_ON } from './fixtures'``. A file app code imports the
+    name from holds the app's own table, not a test's pin, and is left out.
+    Only a relative import is followed. ``fixtures`` are the files of
+    ``paths`` they come from whose only mention of the flag is the pin's own
+    key, and which no app code loads: nothing in one reads the flag, or hands
+    on a table something else reads it by."""
+    if not ts_tests.covers(language):
+        return {}, frozenset()
+    exports: dict[str, ts_shared_pins.Imported] = {}
     for path in paths:
         try:
             source = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        tests = ts_branch_tests.decide(source, language, flag_key, untreated, default)
-        tests = tests + ts_branch_tests.stripped_tests(source, language, flag_key, untreated, tests)
-        if tests:
-            found[path] = tests
-    return found
+        if "export" in source and (names := ts_shared_pins.exported(source, _grammar_of(path, language), flag_key, untreated)):
+            exports[os.path.realpath(path)] = names
+    if not exports:
+        return {}, frozenset()
+    words = re.compile("|".join(rf"\b{re.escape(n)}\b" for n in sorted(set().union(*exports.values()))))
+    found: dict[str, set[tuple[str, str, str]]] = {}
+    app: set[tuple[str, str]] = set()
+    for path in ts_flag_maps.listing(repo_dir):
+        if not path.endswith(ts_flag_maps.CODE_SUFFIXES):
+            continue
+        text = ts_flag_maps._read(path)
+        if text is None or "import" not in text or not words.search(text):
+            continue
+        grammar = ts_flag_maps._language(path)
+        is_test = ts_table_reads.is_test_path(path, text, repo_dir) or ts_tests.is_test_file(text, grammar)
+        beside = _TEST_DIRS & set(Path(os.path.relpath(path, repo_dir)).parts[:-1])
+        for specifier, name, local in ts_shared_pins.imports(text, grammar):
+            base = os.path.realpath(os.path.join(os.path.dirname(path), specifier))
+            stem = re.sub(r"\.[cm]?jsx?$", "", base)
+            for target in exports:
+                bare = re.sub(r"\.[cm]?[jt]sx?$", "", target)
+                if name not in exports[target] or bare not in (stem, base, os.path.join(base, "index")):
+                    continue
+                if is_test:
+                    found.setdefault(path, set()).add((target, name, local))
+                elif not beside:
+                    app.add((target, name))
+    kept = {p: {l: exports[t][n] for t, n, l in rows if (t, n) not in app} for p, rows in found.items()}
+    pinning = {t for rows in found.values() for t, n, _l in rows if (t, n) not in app}
+    pinning -= _loaded_by_app(pinning, repo_dir)
+    fixtures = set()
+    for path in paths:
+        if os.path.realpath(path) in pinning:
+            text = Path(path).read_text(encoding="utf-8")
+            # A test helper often holds both overrides, `ON` and `OFF`. Elsewhere
+            # the kept value beside the pin can be the app's own table.
+            helper = _TEST_DIRS & set(Path(os.path.relpath(path, repo_dir)).parts[:-1])
+            values = ("true", "false") if helper else (untreated,)
+            if ts_shared_pins.only_pins(text, _grammar_of(path, language), flag_key, values):
+                fixtures.add(path)
+    return {p: names for p, names in kept.items() if names}, frozenset(fixtures)
 
 
 def _registry_defaults(
@@ -7919,6 +8185,35 @@ def _delete_removed_state_tests(
     return result, tuple(deleted)
 
 
+def _settle_deleted_test_names(
+    summaries, language: str, repo_dir: str
+) -> tuple[list, tuple[tuple[str, str, str], ...], dict[str, str]]:
+    """Each file without the statements that only gave a test the run deleted another name,
+    a ``test_doubles`` row for each, and why a file that uses such a name in any other way
+    refuses the flag (:mod:`flag_cleanup.python_deleted_tests` and its Ruby counterpart)."""
+    deleted = {"python": python_deleted_tests, "ruby": ruby_deleted_tests}[language]
+    result = []
+    rows: list[tuple[str, str, str]] = []
+    reasons: dict[str, str] = {}
+    files = deleted.checkout(repo_dir)
+    for summary in summaries:
+        settled = (
+            deleted.settle(summary.original_content, summary.content, summary.path, files)
+            if _grammar_of(summary.path, language) == language
+            else None
+        )
+        if settled is not None and settled.reason is not None:
+            reasons[summary.path] = settled.reason
+        elif settled is not None:
+            Path(summary.path).write_text(settled.content, encoding="utf-8")
+            files.wrote(summary.path)
+            relative = os.path.relpath(summary.path, repo_dir)
+            rows.extend((relative, mock_stubs.TEST, text) for text in settled.aliases)
+            summary = Rewrite(summary.path, summary.original_content, settled.content)
+        result.append(summary)
+    return result, tuple(rows), reasons
+
+
 #: What the checkout-wide name check reads: the source of the languages whose
 #: tests are deleted, and the files a test runner or CI job names a test in.
 _NAMING_SUFFIXES = (
@@ -7991,7 +8286,9 @@ def _named_in_checkout(words: dict[str, dict[bytes, None]], path: str, names: tu
 def _judged_unchanged(text: str, path: str, language: str, flag_key: str, folded: bool) -> bool:
     """Whether a test file the run did not change has its tests judged: the
     run folded a read, and the file hands the key to nothing that reads it."""
-    return folded and bool(flag_key) and ts_tests.data_mention(text, _grammar_of(path, language), flag_key) is None
+    return folded and bool(flag_key) and ts_tests.data_mention(
+        text, _grammar_of(path, language), flag_key, computed_titles=True
+    ) is None
 
 
 def _read_spelling(flag_key: str) -> re.Pattern[str]:
@@ -8140,7 +8437,7 @@ def _test_scaffolding(
     )
     deleted: dict[str, set[str]] = {}
     for relative, title in deleted_tests:
-        deleted.setdefault(relative, set()).add(title)
+        deleted.setdefault(relative, set()).add(ts_title_state.title_of(title))
     renamed: dict[str, set[str]] = {}
     for relative, _kind, text in renamed_tests:
         renamed.setdefault(relative, set()).add(text.split("\n", 1)[-1])
@@ -8293,6 +8590,10 @@ def _refuse_unresolved_doubles(unresolved: dict[str, list[str]], display_name: s
     )
 
 
+def _resolved_keys(texts: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+    return {str(Path(path).resolve()): each for path, each in texts.items()}
+
+
 def _reader_key_texts(
     resolution: cross_file_keys.Resolution, paths: list[str]
 ) -> dict[str, frozenset[str]]:
@@ -8325,6 +8626,12 @@ def _described_key_texts(
     return {path: frozenset(texts) for path, texts in found.items() if texts}
 
 
+def _php_test_file(path: str, repo_dir: str) -> bool:
+    """Whether ``path`` holds test code only: a test, or a file beside tests."""
+    parts = Path(os.path.relpath(path, Path(repo_dir).resolve())).parts
+    return parts[-1].endswith(("Test.php", "TestCase.php")) or any(p.lower() in ("test", "tests") for p in parts[:-1])
+
+
 def _pennant_pins_left(
     summaries,
     paths: list[str],
@@ -8333,11 +8640,14 @@ def _pennant_pins_left(
     accessors: tuple[str, ...],
     key_texts: Mapping[str, frozenset[str]],
     repo_dir: str,
+    gated: bool = False,
 ) -> tuple[tuple[str, str, str], ...]:
     """A row per line of a kept PHP test that still sets the flag to the
     removed value (:func:`mock_stubs.pennant_pins_left`), for the customer to
-    run. Only once a read was folded: until then nothing about it changed."""
-    if not any(
+    run. Only once a read was folded: until then nothing about it changed. Or
+    where a route is ``gated`` on the flag, which the customer is told to take
+    out by hand."""
+    if not gated and not any(
         mock_stubs.folded_a_read(s.original_content, s.content, _grammar_of(s.path, "php"), accessors)
         for s in summaries
         if s.original_content != s.content
@@ -8354,8 +8664,10 @@ def _pennant_pins_left(
             source = summary.content if summary is not None else Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for line, call, hook in mock_stubs.pennant_pins_left(source, flag_key, treatment, texts.get(path, ())):
-            note = "it sets the removed value" + (" for every test this hook runs before" if hook else "")
+        for line, call, reach in mock_stubs.pennant_pins_left(
+            source, flag_key, treatment, texts.get(path, ()), _php_test_file(path, repo_dir)
+        ):
+            note = "it sets the removed value" + (f" for {reach}" if reach else "")
             rows.append((os.path.relpath(path, Path(repo_dir).resolve()), indirect_assertions.TEST_TO_RUN, f"{line}\n{call}\n{note}"))
     return tuple(rows)
 
@@ -8370,6 +8682,54 @@ def _php_mock_lines(doubles) -> dict[str, list[str]]:
                 if texts:
                     lines.setdefault(str(Path(path).resolve()), []).extend(texts)
     return lines
+
+
+def _setups_to_run(summaries, setups: list[tuple], repo_dir: str) -> tuple[tuple[str, str, str], ...]:
+    """A row per C# Moq setup, ``(path, text read, line index, statement,
+    check)``, that a ``VerifyAll()`` may check (:meth:`cs_moq_reach.Reach.may_check`),
+    ``check`` being that call's ``(path, text read, line index, path shown)``;
+    both lines as they stand now."""
+    now = {os.path.abspath(str(s.path)): s for s in summaries}
+    maps: dict[tuple[str, str], Callable[[int], int | None]] = {}
+
+    def line_now(path: str, before: str, line: int) -> int | None:
+        summary = now.get(os.path.abspath(path))
+        if summary is None:
+            return line
+        if file_deletion.deleted(summary):
+            return None
+        if (path, before) not in maps:
+            maps[path, before] = _line_map(before, summary.content)
+        return maps[path, before](line)
+
+    rows = []
+    for path, before, line, statement, (checked_in, text, checked_at, shown) in setups:
+        at, check = line_now(path, before, line), line_now(checked_in, text, checked_at)
+        if at is None or check is None:
+            continue
+        why = (
+            f"`VerifyAll` at `{shown}:{check + 1}` may check this setup: it may fail if this call was the only one "
+            "the setup answered"
+        )
+        rows.append((os.path.relpath(path, repo_dir), indirect_assertions.TEST_TO_RUN, f"{at + 1}\n{statement}\n{why}"))
+    return tuple(dict.fromkeys(rows))
+
+
+def _line_map(before: str, after: str) -> Callable[[int], int | None]:
+    """Where each line of ``before`` stands in ``after``, both counted from 0;
+    ``None`` for one that was removed."""
+    old, new = before.splitlines(), after.splitlines()
+    opcodes = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+
+    def now(line: int) -> int | None:
+        for tag, i1, i2, j1, j2 in opcodes:
+            if i1 <= line < i2:
+                if tag == "equal":
+                    return j1 + line - i1
+                return min(j1 + line - i1, j2 - 1) if tag == "replace" else None
+        return None
+
+    return now
 
 
 def _php_mocks_lost(
@@ -8708,6 +9068,7 @@ def _standing_key_reads(repo_dir: str, flag_key: str, accessors: Iterable[str]) 
     # another value, does not. A qualifier the checkout declares no type of
     # (an alias, a `using static`) is judged by the name alone.
     owned = _key_const_owners(texts, flag_key)
+    foreign = _other_keys_consts(texts, flag_key)
     types = set(cs_stub_receivers._type_index(root))
     call = re.compile(r"(?<![\w$])(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")\s*(?:<[^<>()]*>)?\s*\(")
 
@@ -8731,11 +9092,16 @@ def _standing_key_reads(repo_dir: str, flag_key: str, accessors: Iterable[str]) 
             return False
         if argument in aliases:
             return True
+        if place is not None and argument.lstrip("@") in consts and foreign(*place, argument.lstrip("@")):
+            return False
         if "." in argument:
             owner = argument.rsplit(".", 2)[-2].lstrip("@")
             if owner in types:
                 return (owner, last) in owned
         return last in consts
+
+    #: ``(path, offset)`` of the call being judged.
+    place: tuple[str, int] | None = None
 
     # A field or property holding the key (`string Key => Keys.Migration;`,
     # `readonly string _key = …;`, `Key { get; } = …;`), in any file.
@@ -8810,6 +9176,7 @@ def _standing_key_reads(repo_dir: str, flag_key: str, accessors: Iterable[str]) 
             aliases |= {m.group(1) for m in local.finditer(text) if spells(m.group(2), aliases | members)}
         aliases |= members
         for match in call.finditer(text):
+            place = (path, match.start())
             opened = match.end() - 1
             depth, at, part, parts = 0, opened, "", []
             while at < len(text):
@@ -8858,6 +9225,89 @@ def _key_const_owners(texts: dict[str, str], flag_key: str) -> set[tuple[str, st
     return owned
 
 
+_CS_TYPES = ("class_declaration", "struct_declaration", "record_declaration", "interface_declaration")
+#: Where a name in C# can only be read. Any other place may bind it.
+_CS_READ_PLACES = frozenset({"argument", "attribute_argument", "binary_expression", "interpolation", "return_statement"})
+
+
+def _cs_may_bind(node: Node, name: str) -> bool:
+    """Whether some place in ``node`` may bind ``name``: any mention of it
+    not standing in :data:`_CS_READ_PLACES`."""
+    pending = [node]
+    while pending:
+        node = pending.pop()
+        if node.child_count == 0:
+            if node.text.decode("utf-8", "replace").lstrip("@") == name and (
+                node.parent is None or node.parent.type not in _CS_READ_PLACES
+            ):
+                return True
+        else:
+            pending.extend(node.children)
+    return False
+
+
+def _cs_const_value(member: Node, name: str) -> str | None:
+    """The plain string literal the ``const`` field ``member`` sets ``name``
+    to, ``None`` for anything else."""
+    if member.type != "field_declaration" or not any(c.type == "modifier" and c.text == b"const" for c in member.children):
+        return None
+    declarators = [d for c in member.named_children if c.type == "variable_declaration" for d in c.named_children
+                   if d.type == "variable_declarator"]
+    if len(declarators) != 1:
+        return None
+    named = declarators[0].child_by_field_name("name")
+    value = next((c for c in declarators[0].named_children if c.type == "string_literal"), None)
+    if named is None or value is None or named.text.decode("utf-8", "replace").lstrip("@") != name:
+        return None
+    text = value.text.decode("utf-8", "replace")
+    return None if "\\" in text else text[1:-1]
+
+
+def _other_keys_consts(texts: dict[str, str], flag_key: str) -> Callable[[str, int, str], bool]:
+    """``(path, character offset, name)`` -> whether the bare ``name`` is
+    PROVEN to mean a constant holding another value there: a type around the
+    place declares it as a ``const`` set to another plain string, once, and
+    nothing between the two may give the name another meaning. A type passed
+    on the way that has a base list, is ``partial`` or may bind the name
+    itself ends the walk unproven, since saying "another key's" of a read of
+    this flag would hide it."""
+    roots: dict[str, Node] = {}
+
+    def foreign(path: str, at: int, name: str) -> bool:
+        if not path.endswith(".cs"):
+            return False
+        if path not in roots:
+            roots[path] = syntax._parse(texts[path], "csharp")
+        # A name may be spelled with a Unicode escape, which no text comparison sees.
+        if roots[path].has_error or re.search(r"\\[uU][0-9A-Fa-f]{4}", texts[path]):
+            return False
+        offset = len(texts[path][:at].encode("utf-8"))
+        node = roots[path].named_descendant_for_byte_range(offset, offset)
+        member = None  # the member of the type around the place that holds it
+        while node is not None:
+            if node.type in _CS_TYPES:
+                body = node.child_by_field_name("body")
+                members = body.named_children if body is not None else []
+                values = [v for v in (_cs_const_value(m, name) for m in members) if v is not None]
+                header = [c for c in node.children if body is None or c.id != body.id]
+                if member is not None and _cs_may_bind(member, name) or any(_cs_may_bind(c, name) for c in header):
+                    return False
+                if values:
+                    conditional = any(m.type.startswith("preproc") and _cs_may_bind(m, name) for m in members)
+                    return len(values) == 1 and values[0] != flag_key and not conditional
+                if (
+                    any(c.type == "base_list" or (c.type == "modifier" and c.text == b"partial") for c in node.children)
+                    or _cs_may_bind(node, name)
+                ):
+                    return False
+            if node.type != "declaration_list":
+                member = node
+            node = node.parent
+        return False
+
+    return foreign
+
+
 def _refuse_held_reads(
     resolution: cross_file_keys.Resolution,
     withheld: dict[str, str],
@@ -8893,7 +9343,7 @@ def _refuse_held_reads(
         return "; ".join(
             dict.fromkeys(
                 f"{os.path.relpath(r.path, repo_dir)}:{r.line} ({r.reason}): `{r.text}`"
-                for r in sorted(resolution.refusals, key=lambda r: (r.path, r.line))
+                for r in sorted(cross_file_keys.listed(resolution), key=lambda r: (r.path, r.line))
             )
         )
 
@@ -11251,6 +11701,19 @@ def _settle_test_doubles(
         )
         for s in changed
     ):
+        if language == "php" and not read_elsewhere and not any(
+            getattr(p, "removed_a_read", False) for p in passes
+        ) and not php_pennant_tests.only_own_reads() and any(
+            r.kind == mock_stubs.TEST for p in passes for removals in p.removals.values() for r in removals
+        ) and not any(
+            mock_stubs.php_reads_outside_tests(s.content, accessors)
+            < mock_stubs.php_reads_outside_tests(s.original_content, accessors)
+            for s in changed
+        ):
+            _restore(changed)
+            for stub_pass in reversed(passes):
+                stub_pass.restore_all()
+            raise _OnlyTestReads
         for stub_pass in reversed(passes):
             summaries = stub_pass.rebase(summaries, Rewrite)
         return summaries, tuple(r for p in passes for r in p.report(repo_dir))
@@ -11269,13 +11732,14 @@ def _accessor_patch_refusals(
     changed,
     doubles,
     unprocessable: list[str],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
     """Why each Python file holding a patch of the accessor stops the removal
     (:func:`python_accessor_patches.refusal_reason`), and a file whose patch
-    the pre-pass resolved on the strength of a module whose read did not fold."""
+    the pre-pass resolved on the strength of a module whose read did not fold; and, when none
+    does, the tests that set the flag through a helper (:mod:`flag_cleanup.python_flag_overrides`)."""
     names = python_accessor_patches.accessor_names(accessors)
     if not names:
-        return {}
+        return {}, []
     originals: dict[str, str] = {}
     folded: set[str] = set()
     for summary in changed:
@@ -11289,18 +11753,20 @@ def _accessor_patch_refusals(
         repo_dir, flag_key, treatment, names,
         {str(Path(p).resolve()): v for p, v in (key_texts or {}).items()},
         originals,
+        python_accessor_patches.keyed_later(accessors),
     )
+    def still_reads(module: str) -> bool:
+        try:
+            text = Path(module).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return True
+        return mock_stubs.performs_a_read(text, "python", flag_key, accessors, context.texts(module))
+
     skipped = {str(Path(p).resolve()) for p in unprocessable}
     reasons: dict[str, str] = {}
+    overriding: set[str] = set()
     for prepass in doubles or ():
         if isinstance(prepass, python_accessor_patches.Prepass):
-            def still_reads(module: str) -> bool:
-                try:
-                    text = Path(module).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    return True
-                return mock_stubs.performs_a_read(text, "python", flag_key, accessors, context.texts(module))
-
             left = python_accessor_patches.unfolded_reliance(prepass, frozenset(folded), still_reads)
             if left is None:
                 left = python_accessor_patches.unobserved(
@@ -11316,10 +11782,16 @@ def _accessor_patch_refusals(
             text = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        reason = python_accessor_patches.refusal_reason(text, path, context, frozenset(folded))
+        reason = python_accessor_patches.refusal_reason(text, path, context, frozenset(folded), overriding)
         if reason is not None:
             reasons[path] = reason
-    return reasons
+    replaced, replacing = python_assigned_pins.judged(context, frozenset(folded), overriding, still_reads)
+    for path, reason in replaced.items():
+        if path not in skipped:
+            reasons.setdefault(path, reason)
+    if reasons:
+        return reasons, []
+    return reasons, [*(python_flag_overrides.rows(overriding, context) if overriding else ()), *replacing]
 
 
 def _gate_baseline(doubles, path: str, original: str) -> str:
@@ -11361,6 +11833,40 @@ def _kept_value_stubs_taken(doubles, kinds=_KEPT_VALUE_KINDS, language: str = "c
     ]
 
 
+#: Set while a run makes several passes: each pass hands its late checks back
+#: in :attr:`TransformOutcome.late_checks` instead of asking them itself.
+_DEFER_LATE_CHECKS: contextvars.ContextVar[bool] = contextvars.ContextVar("flag_cleanup_defer_late_checks", default=False)
+
+
+@contextlib.contextmanager
+def deferring_late_checks() -> Iterator[None]:
+    """For a caller that runs :func:`refuse_late_checks` itself, after its last
+    pass and before anything is made of the result."""
+    token = _DEFER_LATE_CHECKS.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_LATE_CHECKS.reset(token)
+
+
+def refuse_late_checks(checks: Iterable, flag_key: str) -> None:
+    """Raise :class:`UnsafeRewriteError` when a check of ``checks`` does not
+    hold on the files as they are now. Writes nothing."""
+    from flag_cleanup import cs_gate_delete
+
+    reasons = dict(found for found in map(cs_gate_delete.late_key_check, checks) if found is not None)
+    if not reasons:
+        return
+    named = "; ".join(f"{path} ({why})" for path, why in sorted(reasons.items()))
+    logger.warning("refusing to transform for flag %r: %s", flag_key, named)
+    raise UnsafeRewriteError(
+        f"a gated declaration on flag {flag_key!r} cannot be deleted: {named}",
+        refused=sorted(reasons),
+        discarded=[],
+        reasons=reasons,
+    )
+
+
 def _restore(summaries: Iterable) -> None:
     """Put every rewritten file back to the bytes it had before this call.
 
@@ -11388,18 +11894,7 @@ def checkout_root(repo_dir: str) -> str:
     directory = Path(repo_dir)
     if not directory.is_dir():
         directory = directory.parent
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        top = ""
-    else:
-        top = result.stdout.strip()
+    top = source_index.toplevel(os.path.realpath(directory))
     if top:
         return top
     if repo_dir not in _OUTSIDE_A_CHECKOUT:
@@ -11449,8 +11944,10 @@ def _source_index(repo_dir: str, language: str | None = None) -> dict[Path, str]
 
 
 def _rewrites_constants(repo_dir: str, language: str) -> bool:
-    """Whether any file of the checkout may replace a constant at run time."""
-    return any(_CONSTANT_WRITES.search(text) for text in _source_index(repo_dir, language).values())
+    """Whether any file of the checkout may replace a constant of ``language``
+    at run time. The spellings are Ruby's, so Ruby in a repository of several
+    languages says nothing about another language's constant."""
+    return language in ruby_owner_reach.LANGUAGES and any(_CONSTANT_WRITES.search(text) for text in _source_index(repo_dir, language).values())
 
 
 def _token(word: str) -> re.Pattern[str]:
@@ -11543,9 +12040,11 @@ def _kept_branch_safe(
     from flag_cleanup import cs_mention_sinks
 
     sink = (
-        (lambda node: cs_mention_sinks.is_sink(node, str(Path(path).parent), accessors)) if language == "csharp" else None
+        (lambda node, kept: cs_mention_sinks.is_sink(node, str(Path(path).parent), accessors, kept, path))
+        if language == "csharp"
+        else None
     )
-    with rule_synthesis.negating(negated), key_const.kept_mention_sink(sink):
+    with rule_synthesis.negating(negated), key_const.kept_mention_sink(sink), cs_mention_sinks.one_question():
         return _const_safe_at(
             path, Path(path).read_text(encoding="utf-8"), language, flag_key, accessors,
             treatment, kept_branches=True,
@@ -11839,14 +12338,22 @@ _SEPARATED_LANGUAGES = {
 }
 
 
+# The same rules serve every engine call of a flag, and every flag of a run
+# whose accessors don't change.
+@lru_cache(maxsize=16)
+def _seed_holes(rules: str) -> frozenset[str]:
+    """The holes of the rules in ``rules`` the engine starts from."""
+    return frozenset(
+        name for rule in tomllib.loads(rules).get("rules", ())
+        if rule.get("is_seed_rule", True) for name in rule.get("holes", ())
+    )
+
+
 def _opened_by(rules: str, substitutions: Mapping[str, str]) -> re.Pattern | None:
     """What a file has to contain for the engine to open it under ``rules``, or
     ``None`` when it opens every file: one of the values it fills the holes of
     the rules it starts from with, ``true`` and ``false`` aside."""
-    names = {
-        name for rule in tomllib.loads(rules).get("rules", ())
-        if rule.get("is_seed_rule", True) for name in rule.get("holes", ())
-    }
+    names = _seed_holes(rules)
     if not names:
         return None
     values = [v for v in map(substitutions.get, sorted(names)) if v and v.lower() not in ("true", "false")]

@@ -286,7 +286,9 @@ def _other_parts_counts(owner: Node, path: str, data: bytes) -> dict[str, int] |
     counts: dict[str, int] = {}
     for other, _ in cs_stub_receivers._type_index(os.path.dirname(path)).get(label, ()):
         try:
-            text = Path(other).read_text(encoding="utf-8", errors="replace")
+            # Line endings as they are, so this file's offsets match ``owner``'s.
+            with open(other, encoding="utf-8", errors="replace", newline="") as handle:
+                text = handle.read()
         except OSError:
             return None
         other_data = text.encode("utf-8")

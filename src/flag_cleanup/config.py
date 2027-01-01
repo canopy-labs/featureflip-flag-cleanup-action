@@ -156,6 +156,10 @@ class Config:
     #: ``("getFlag", "key")``: the key is the property of that name in the
     #: object-literal argument (TypeScript and JavaScript only).
     key_positions: tuple[tuple[str, int | str], ...] = ()
+    #: Accessors written with position 0 (``has[0]``). They read as the plain name does, which
+    #: is in ``accessors``, but the position is the customer's word: see
+    #: :mod:`flag_cleanup.python_declared_key`.
+    first_argument_accessors: tuple[str, ...] = ()
     #: Accessors that return the flag's OPPOSITE (``isDisabled('k')``),
     #: written ``!isDisabled`` in the ``accessors`` input. Held apart from
     #: ``accessors`` on purpose: every pass that reads ``accessors`` takes a
@@ -440,6 +444,7 @@ class Config:
             languages=languages,
             accessors=accessors,
             key_positions=key_positions,
+            first_argument_accessors=_first_argument_accessors(other_accessors, accessors),
             negated_accessors=negated_accessors,
             ambiguous_accessors=ambiguous_accessors,
             member_accessors=member_accessors,
@@ -620,6 +625,13 @@ def _parse_ready_members(
     return tuple(pairs.items())
 
 
+def _first_argument_accessors(value: str, accessors: tuple[str, ...]) -> tuple[str, ...]:
+    """The names of ``value`` written ``name[0]``."""
+    found = [_KEY_POSITION_RE.match(item.removeprefix("+")) for item in _split_csv(value, default=())]
+    named = {match["name"] for match in found if match is not None and match["index"] == "0"}
+    return tuple(name for name in accessors if name in named)
+
+
 def _parse_accessors(
     value: str,
 ) -> tuple[
@@ -639,7 +651,8 @@ def _parse_accessors(
 
     Third, the accessors written with the index of their key
     (``flag_is_active[1]``): the name joins the function names, and the index
-    is returned beside it. ``[0]`` is the plain name.
+    is returned beside it. ``[0]`` is the plain name
+    (:func:`_first_argument_accessors` keeps that it was written).
 
     Fourth, the NEGATED accessors, written ``!name``: a read that returns the
     opposite of the served value. A negated accessor takes no key position,
@@ -684,6 +697,7 @@ def _parse_accessors(
     gates = {gate: None for name in names if (gate := parse_gate(name)) is not None}
     names = tuple(name for name in names if parse_gate(name) is None)
     positions: dict[str, int | str] = {}
+    first: set[str] = set()  # written `name[0]`
     plain: list[str] = []
     for name in names:
         match = _KEY_POSITION_RE.match(name)
@@ -692,7 +706,9 @@ def _parse_accessors(
             continue
         plain.append(match["name"])
         index = match["prop"] if match["prop"] else int(match["index"])
-        if index and positions.get(match["name"], index) != index:
+        if index == 0:
+            first.add(match["name"])
+        if positions.get(match["name"], index) != index or index and match["name"] in first:
             raise ConfigError(
                 f"FEATUREFLIP_ACCESSORS names {match['name']!r} with two key positions; "
                 "an accessor reads its key from one argument"

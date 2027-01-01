@@ -57,6 +57,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,15 @@ _SUT_MEMBERS = frozenset({"GetDependency", "Create", "SetDependency", "Sut"})
 _REGISTRATION = re.compile(r"Add(?:Scoped|Transient|Singleton)")
 _STRING_NODES = ("string_literal", "verbatim_string_literal", "raw_string_literal", "interpolated_string_expression")
 
+#: The EF Core model-building methods that take a navigation or entity type by
+#: name, as the model snapshot and each migration's designer file spell them.
+_EF_NAVIGATION = ("HasOne", "HasMany", "WithOne", "WithMany", "Navigation")
+#: One of them declared by the checkout itself (a type or a modifier before the
+#: name, which no call has), so a call of that name may not be EF's.
+_OWN_EF_NAME = re.compile(
+    r"(?:\w|\?|\]|(?<!=)>)\s+(?:I[A-Z]\w*(?:<[^<>()]*>)?\.)?(?:" + "|".join(_EF_NAVIGATION) + r")\s*(?:<[^<>()]*>)?\s*\("
+)
+
 
 class Refused(Exception):
     """The proof does not hold: ``path`` says where, ``reason`` why."""
@@ -99,6 +109,21 @@ class Refused(Exception):
         super().__init__(reason)
         self.path = path
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class LateKeyCheck:
+    """What a plan left to be proven on the run's final files: that nothing
+    reads or spells the key, so that the fixture stubs it deleted answered no
+    read that is left. The reads that stood when the plan was made are folded
+    by later passes. See :func:`late_key_check`."""
+
+    repo_dir: str
+    #: The test file whose stub was deleted on this condition.
+    path: str
+    flag_key: str
+    key_texts: frozenset[str]
+    reads: frozenset[str]
 
 
 @dataclass
@@ -113,6 +138,14 @@ class Plan:
     rows: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     #: The original text of every file the plan reads, by path.
     originals: dict[str, str] = field(default_factory=dict)
+    #: ``(path, line, endpoint)`` of each call of a deleted endpoint in a test.
+    callers: list[tuple[str, int, str]] = field(default_factory=list)
+    #: The same for its address, where no call with it is seen.
+    spelled: list[tuple[str, int, str]] = field(default_factory=list)
+    #: The same for a call or an address that only may be that endpoint's.
+    maybe: list[tuple[str, int, str]] = field(default_factory=list)
+    #: What is left to prove once every pass has run, or ``None``.
+    late: LateKeyCheck | None = None
 
     def row(self, path: str, kind: str, text: str) -> None:
         if (kind, text) not in self.rows.setdefault(path, []):
@@ -442,6 +475,8 @@ class _Site:
     #: ``[Route]`` on an action, one ``[Route]`` on the class. Otherwise a
     #: route never proves a test hit it.
     route_ok: bool = True
+    #: Where the actions of the same class start that are deleted with it.
+    going: frozenset[int] = frozenset()
 
     @property
     def action(self) -> str | None:
@@ -654,6 +689,21 @@ def _inside_string(node: Node) -> bool:
     return False
 
 
+_THIS_MACHINE = re.compile(r"\s*https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[^/?]*)?(?=[/?]|$)", re.I)
+
+
+def _with_port(node: Node) -> bool:
+    """Whether the address ``node`` names a port of this machine, where a mock
+    server may listen."""
+    host = _THIS_MACHINE.match(_first_string(node) or "")
+    return host is not None and re.search(r":[^\]/]*$", host.group().split("//", 1)[1]) is not None
+
+
+def _in_test(address: str) -> str:
+    """``address`` in a test, without the host when that is this machine."""
+    return _THIS_MACHINE.sub("", address, count=1)
+
+
 def _matches_site(literal: str, site: _Site, verb: str | None = None) -> bool:
     shape = _normal(literal)
     if not shape or shape == "{}":
@@ -786,33 +836,160 @@ def _verb(call: Node) -> str | None:
 
 
 def _http_tests(ck: _Checkout, plan: Plan, site: _Site) -> None:
-    """Refuse when a test may reach the deleted endpoint over HTTP. Which
+    """Collect the calls of a test that may reach the deleted endpoint over HTTP
+    (:func:`_refuse_callers` refuses for them). Which
     request a test's call makes cannot be proven from its text, so an
     HTTP-verb call on an ``HttpClient``, ``WebApplicationFactory`` or
-    ``TestServer`` client in a test file refuses when its address is a literal
+    ``TestServer`` client in a test file counts when its address is a literal
     that could be a route of the site, or is built at run time in a file whose
     string literals spell every literal segment of one of the site's routes.
     Calls this plan cuts do not count."""
     for path in ck.paths:
         text = ck.text[path]
-        try:
-            relative = str(Path(path).resolve().relative_to(Path(ck.repo_dir).resolve()))
-        except ValueError:
-            relative = path
-        if not _HTTP_CALL_TEXT.search(text) or not (_TEST_PATH.search(relative) or _TEST_MARK.search(text)):
+        if not _HTTP_CALL_TEXT.search(text) or not _is_test_file(ck, path):
             continue
         spans = _merged(plan.spans.get(path, []))
         for node, value in _http_calls(ck.tree(path)):
+            value = _in_test(value) if value is not None else None
             if any(s0 <= node.start_byte and node.end_byte <= e0 for s0, e0 in spans) or path in plan.files:
                 continue
             if not _http_receiver(node) or not _hosts_a_server(ck.tree(path), text):
                 continue
             if value is not None and not value.startswith("{}"):
-                if not _matches_site(value, site):
+                if not _matches_site(value, site) or _kept_action_answers(site, _verb(node)):
                     continue
             elif not _spells_route_words(ck.tree(path), site):
                 continue  # an address built at run time, in a file that spells no route of the site
-            raise Refused(path, f"line {_line(node)}: an integration test may reach the deleted endpoint {site.cls_name}{'.' + site.action if site.action else ''} over HTTP; delete it by hand")
+            if any(p == path and node.start_point[0] < line <= node.end_point[0] + 1 for p, line, _ in (*plan.callers, *plan.spelled, *plan.maybe)):
+                continue  # named by its address
+            plan.maybe.append((path, _line(node), _label(site)))
+
+
+def _is_endpoint(method: Node) -> bool:
+    """Whether MVC takes ``method`` of a controller for an action: public, not
+    static, not generic and not marked ``[NonAction]``."""
+    return (
+        "public" in _modifiers(method) and "static" not in _modifiers(method)
+        and not any(c.type == "type_parameter_list" for c in method.children)
+        and not any(_attribute_name(a) == "NonAction" for a in _attributes(method))
+    )
+
+
+def _kept_action_answers(site: _Site, verb: str | None) -> bool:
+    """Whether a call with ``verb`` at the site's address is none of its
+    business: it answers other verbs only, and an action of its class that
+    stays has the same template for this one. Without such an action the
+    answer changes from 405 to 404 with the removal."""
+    if verb is None or site.method is None or verb in {v for v, _ in site.routes}:
+        return False
+
+    def templates(method: Node) -> set[tuple[str, str | None]]:
+        return {(_attribute_name(a)[4:].lower(), _template(a)) for a in _attributes(method) if _attribute_name(a).startswith("Http")}
+
+    kept = {
+        found for m in site.cls.child_by_field_name("body").named_children
+        if m.type == "method_declaration" and m.start_byte not in site.going and _is_endpoint(m) for found in templates(m)
+    }
+    return all(template is not None and (verb, template) in kept for _verb, template in templates(site.method))
+
+
+def _label(site: _Site) -> str:
+    return site.cls_name if site.method is None else f"{site.cls_name}.{site.action}"
+
+
+def _is_address_of(ck: _Checkout, node: Node, site: _Site) -> bool:
+    """Whether the string ``node`` is a route of the site segment for segment,
+    with a value known only at run time where the route has a parameter. A
+    written-out or constant one (``/orders/summary`` for ``/orders/{id}``) may
+    be another endpoint's."""
+    given = _normal(_in_test(_first_string(node) or ""))
+    return (
+        any(route == given and not re.search(r"[*\[]", route) for _verb, route in site.routes)
+        and all(_run_time(_filled_with(c)) for c in node.children if c.type == "interpolation")
+    )
+
+
+def _filled_with(interpolation: Node) -> Node | None:
+    return next((c for c in interpolation.named_children if c.type != "interpolation_brace"), None)
+
+
+def _run_time(value: Node | None) -> bool:
+    """Whether ``value`` is plainly no constant: a call, or a variable or a
+    member of one, by the case of its name, that is given no literal."""
+    if value is None:
+        return False
+    if value.type == "invocation_expression":
+        function = value.child_by_field_name("function")
+        called = function.child_by_field_name("name") if function.type == "member_access_expression" else function
+        if _text(called) == "nameof":
+            return False
+        return _run_time(function.child_by_field_name("expression")) if function.type == "member_access_expression" and _text(called).startswith("To") else True
+    if value.type == "member_access_expression":
+        owner = value.child_by_field_name("expression")
+        return _text(owner) == "this" or _run_time(owner)
+    if value.type != "identifier" or _text(value)[:1].isupper():
+        return False
+    declared = _declaration(_text(value), value)
+    return declared is not None and not (declared.type == "variable_declarator" and declared.named_children[-1].type in _STRING_NODES)
+
+
+def _called_with(node: Node) -> Node | None:
+    """The HTTP-verb call whose first argument the address ``node`` is, also as
+    ``new Uri(node)``."""
+    while node.parent is not None and node.parent.type in ("argument", "argument_list", "object_creation_expression", "parenthesized_expression"):
+        holder = node.parent
+        if holder.type == "argument_list" and holder.named_children[0].id != node.id:
+            return None
+        if holder.type == "object_creation_expression" and _simple(_text(holder.child_by_field_name("type"))) != "Uri":
+            return None
+        node = holder
+    call = node.parent
+    if call is None or call.type != "invocation_expression" or node.type != "argument_list":
+        return None
+    function = call.child_by_field_name("function")
+    callee = function.child_by_field_name("name") if function.type == "member_access_expression" else None
+    return call if callee is not None and _HTTP_CALL.fullmatch(_text(callee)) else None
+
+
+def _is_test_file(ck: _Checkout, path: str) -> bool:
+    return _TEST_PATH.search(_relative(ck, path)) is not None or _TEST_MARK.search(ck.text[path]) is not None
+
+
+#: How many calls the refusal names.
+_NAMED_CALLERS = 20
+
+
+def _refuse_callers(ck: _Checkout, plan: Plan, stubs=lambda: "") -> None:
+    """Refuse for the tests that call a deleted endpoint, naming all of them.
+    None is deleted here: which endpoint, middleware or package answers an
+    address is not to be read from the source."""
+    if not (plan.callers or plan.spelled or plan.maybe):
+        return
+
+    def named(found: list[tuple[str, int, str]]) -> str:
+        places = sorted({(_relative(ck, path), line) for path, line, _label_ in found})
+        lines: dict[str, list[str]] = {}
+        for path, line in places[:_NAMED_CALLERS]:
+            lines.setdefault(path, []).append(str(line))
+        more = len(places) - _NAMED_CALLERS
+        return "; ".join(f"{path}:{', '.join(at)}" for path, at in lines.items()) + (f" and {more} more" if more > 0 else "")
+
+    def endpoint(found: list[tuple[str, int, str]]) -> str:
+        return ", ".join(sorted({label for _path, _line_, label in found}))
+
+    look = "check whether it calls the deleted endpoint; if it only tests that, delete it"
+    said = []
+    if plan.callers:
+        said.append(
+            f"tests call an endpoint this removal deletes with the gate on it: {named(plan.callers)}. "
+            "If they only test the removed behaviour, delete them and run again, and the flag can go"
+        )
+    if plan.spelled:
+        said.append(f"{named(plan.spelled)}: a test spells the address of the deleted endpoint {endpoint(plan.spelled)}; {look}")
+    if plan.maybe:
+        said.append(f"{named(plan.maybe)}: an integration test may reach the deleted endpoint {endpoint(plan.maybe)} over HTTP; {look}")
+    also = stubs()
+    raise Refused((plan.callers or plan.spelled or plan.maybe)[0][0], ". Also, ".join([*said, also] if also else said))
 
 
 def _spells_route_words(root: Node, site: _Site) -> bool:
@@ -916,14 +1093,27 @@ def prove(
     classes: dict[tuple[str, str], list[_Site]] = {}
     for site in sites:
         classes.setdefault((site.path, site.cls_name), []).append(site)
+    for group in classes.values():
+        going = frozenset(s.method.start_byte for s in group if s.method is not None)
+        for site in group:
+            site.going = going
     for (path, _), group in classes.items():
         whole = [s for s in group if s.method is None]
         if whole and len(group) > 1:
             group = whole
         for site in group:
             _prove_site(ck, plan, site, flag_key, names, gate_test_of)
+    key_texts = {t for texts in gates.values() for t in texts}
+
+    def stubs() -> str:
+        try:
+            return _stubs_to_settle(ck, plan, flag_key, names, key_texts)
+        except Refused:
+            return ""  # it is said by the run after those tests are gone
+
+    _refuse_callers(ck, plan, stubs)
     _spelled_elsewhere(ck, plan, sites)
-    _inert_stubs(ck, plan, flag_key, names, {t for texts in gates.values() for t in texts})
+    _inert_stubs(ck, plan, flag_key, names, key_texts)
     for path in {*plan.spans, *plan.files, *plan.rows}:
         plan.originals.setdefault(path, ck.text[path])
     for path, spans in plan.spans.items():
@@ -940,6 +1130,45 @@ def prove(
 
 
 _PROSE = (".cs", ".md", ".txt", ".mdx", ".lock", ".svg")
+
+
+def _ef_model_name(ck: _Checkout, node: Node) -> bool:
+    """Whether the string ``node`` is a navigation or entity type name EF Core
+    generated: written out as a direct argument of one of its model-building
+    methods, in a model snapshot or a migration, with EF's namespace imported.
+    It names a member of the database model, never a controller or an action."""
+    if node.type not in ("string_literal", "verbatim_string_literal"):
+        return False
+    argument = node.parent
+    if argument is None or argument.type != "argument" or argument.parent.type != "argument_list":
+        return False
+    call = argument.parent.parent
+    function = call.child_by_field_name("function") if call.type == "invocation_expression" else None
+    if function is None or function.type != "member_access_expression" or _text(function.child_by_field_name("name")) not in _EF_NAVIGATION:
+        return False
+    cls = _enclosing(node, ("class_declaration",))
+    if cls is None:
+        return False
+    bases = {_text(b).split(".")[-1] for c in cls.children if c.type == "base_list" for b in c.named_children}
+    migration = any(
+        _attribute_name(a) == "Migration" and any(_first_string(n) is not None for n in _walk(a) if n.type == "string_literal")
+        for a in _attributes(cls)
+    )
+    if not migration and not bases & {"ModelSnapshot", "Migration"}:
+        return False
+    root = cls
+    while root.parent is not None:
+        root = root.parent
+    if not any(
+        re.match(r"(?:global\s+)?using\s+Microsoft\.EntityFrameworkCore[\w.]*\s*;", _text(n))
+        for n in root.named_children
+        if n.type == "using_directive"
+    ):
+        return False
+    own = ck.__dict__.get("_own_ef_name")
+    if own is None:
+        own = ck._own_ef_name = any(_OWN_EF_NAME.search(text) for text in ck.text.values())
+    return not own
 
 
 def _spelled_elsewhere(ck: _Checkout, plan: Plan, sites: list[_Site]) -> None:
@@ -975,7 +1204,7 @@ def _spelled_elsewhere(ck: _Checkout, plan: Plan, sites: list[_Site]) -> None:
                     continue
                 if not pattern.search(_text(node)):
                     continue
-                if any(s <= node.start_byte and node.end_byte <= e for s, e in cuts):
+                if any(s <= node.start_byte and node.end_byte <= e for s, e in cuts) or _ef_model_name(ck, node):
                     continue
                 raise Refused(path, f"line {_line(node)} has a string spelling {controller}{'.' + site.action if site.action else ''}, which this run deletes with the gate on it")
         data_pattern = re.compile(pattern.pattern.encode())
@@ -1028,7 +1257,7 @@ def _site_of(ck: _Checkout, path: str, attribute: Node) -> _Site:
 def _prove_site(ck: _Checkout, plan: Plan, site: _Site, flag_key: str, names: frozenset[str], gate_test_of) -> None:
     path = site.path
     data = ck.text[path].encode("utf-8")
-    label = site.cls_name if site.method is None else f"{site.cls_name}.{site.action}"
+    label = _label(site)
     # Where the site's name is spelled, outside what this plan deletes.
     deleted_regions: list[tuple[str, int, int]] = []
     if site.method is None:
@@ -1175,17 +1404,28 @@ def _mentions(
         data = ck.text[path].encode("utf-8")
         if path in plan.files and path != site.path:
             continue
-        for kind in ("controller", "action"):
-            pass
+        test = _is_test_file(ck, path)
         for node in _walk(root):
-            hit = _mention(node, site, word, type_word)
+            hit = _mention(node, site, word, type_word, test)
             if hit is None:
                 continue
             if action is not None and node.type == "identifier" and _distinct(ck, node, site, path):
                 continue  # proven another type's member of the same name
             if any(p == path and s <= node.start_byte and node.end_byte <= e for p, s, e in regions):
                 continue
+            if _ef_model_name(ck, node):
+                continue
             if _handled(ck, plan, site, path, node, root, data, names, flag_key, gate_test_of):
+                continue
+            if hit.startswith("the route ") and test:
+                place = (path, _line(node), _label(site))
+                call = _called_with(node)
+                if not _is_address_of(ck, node, site):
+                    plan.maybe.append(place)
+                elif call is not None and not _with_port(node) and _http_receiver(call) and _verb(call) in {v for v, _ in site.routes}:
+                    plan.callers.append(place)
+                else:
+                    plan.spelled.append(place)
                 continue
             raise Refused(path, f"line {_line(node)} spells {hit}, which this run deletes with the gate on it, in code no proven test or registration covers")
     # A doc reference in a comment would dangle.
@@ -1331,21 +1571,14 @@ def _distinct(ck: _Checkout, node: Node, site: _Site, path: str) -> bool:
 
 
 def _verb_fits(node: Node, site: _Site) -> bool:
-    """A literal that is the first argument of an HTTP-verb call is a mention
-    only when the call's verb is one the site answers."""
-    call = node.parent
-    while call is not None and call.type in ("argument", "argument_list"):
-        call = call.parent
-    if call is not None and call.type == "invocation_expression":
-        verb = _verb(call)
-        arguments = call.child_by_field_name("arguments")
-        first = arguments.named_children[0] if arguments is not None and arguments.named_children else None
-        if verb is not None and first is not None and first.named_children and first.named_children[0].id == node.id:
-            return verb in {v for v, _ in site.routes}
-    return True
+    """A literal that is the address of an HTTP-verb call is a mention only when
+    the call's verb is one the site answers."""
+    call = _called_with(node)
+    verb = _verb(call) if call is not None else None
+    return verb is None or verb in {v for v, _ in site.routes}
 
 
-def _mention(node: Node, site: _Site, word: re.Pattern[str], type_word: re.Pattern[str]) -> str | None:
+def _mention(node: Node, site: _Site, word: re.Pattern[str], type_word: re.Pattern[str], test: bool) -> str | None:
     """What ``node`` spells of the site, or ``None``."""
     action = site.action
     if node.type == "identifier" and word.fullmatch(_text(node)):
@@ -1358,6 +1591,8 @@ def _mention(node: Node, site: _Site, word: re.Pattern[str], type_word: re.Patte
             return f'the string "{action}"'
         if action is None and literal.lower() in (site.cls_name.lower(), site.cls_name.removesuffix("Controller").lower()):
             return f'the string "{literal}"'
+        if test:
+            literal = _in_test(literal)
         if _matches_site(literal, site) and _verb_fits(node, site):
             return f"the route /{_normal(literal)}"
     return None
@@ -1553,6 +1788,8 @@ class _Applied(mock_stubs.Prepass):
         super().__init__(*args, **kwargs)
         #: path -> ``(text, mode)`` of each file deleted whole.
         self.deleted: dict[str, tuple[str, int]] = {}
+        #: The plan's :attr:`Plan.late`.
+        self.late: LateKeyCheck | None = None
 
     def restore_all(self) -> None:
         super().restore_all()
@@ -1585,12 +1822,20 @@ def apply(
     edited = plan.edited()
     prepass = _Applied("csharp", flag_key, False, tuple(accessors), repo_dir=repo_dir)
     prepass.removed_a_read = True  # the gate is a read of the key, and it goes
+    prepass.late = plan.late
 
     def write(path: str) -> None:
         text = edited[path]
         git_ops.before_writing([path])
         prepass.spelled[path] = path
-        prepass.originals[path] = plan.originals[path]
+        # The proof read the file through universal newlines: what is put
+        # back is the file as it was, and what is written is that with the
+        # same spans cut, so that every line left keeps its own ending.
+        original = mock_stubs._read_exact(path)
+        if "\r" in original:
+            data = original.encode("utf-8")
+            text = _cut(data, _in_file(data, plan.spans[path])).decode("utf-8")
+        prepass.originals[path] = original
         prepass.edited[path] = text
         mock_stubs._write_exact(path, text)
 
@@ -1629,48 +1874,30 @@ def apply(
 _VERIFIES = re.compile(r"\b(?:Received\w*|DidNotReceive\w*|ClearReceivedCalls|Verify\w*)\b")
 
 
-def _inert_stubs(ck: _Checkout, plan: Plan, flag_key: str, names: frozenset[str], key_texts: set[str]) -> None:
-    """Delete ``f.IsEnabled(K).Returns(true|false);`` from a
-    ``SubstituteService<T>(f => { ... })`` lambda: it answers a read of ``K``
-    the gate made, and the run deletes the gate.
+@dataclass(frozen=True)
+class _Stub:
+    """One ``f.IsEnabled(K).Returns(..);`` of a fixture."""
 
-    The statement is inert only if nothing at all reads ``K`` afterwards, which
-    is proven over every file of the checkout, whatever its type and whether or
-    not the run processes it: after this plan's cuts, no spelling of the key's
-    literal or of a constant's name is left, bar the constant's own
-    declaration. Otherwise every stub stays, and the run decides as before
-    (Gate 1 refuses a flag a read of which survives). Closed shape: an
-    expression statement of exactly that chain on the lambda's parameter, a
-    boolean literal answer, in a file that verifies no call.
-    """
-    spellings = set(key_texts) | {f'"{flag_key}"'}
-    reads = {n for n in names if n[:1].isupper()} - {"RequireFeature", "FeatureGate"}
-    candidates: list[tuple[str, tuple[int, int], str]] = []
-    # a verification of the read anywhere in the checkout (a base class, a helper)
-    verifies = re.compile(r"\b(?:Received\w*|DidNotReceive\w*|ClearReceivedCalls|Verify\w*)\b[^;]*\b(?:" + "|".join(sorted(map(re.escape, reads))) + r")\b") if reads else None
-    other_type = re.compile(r"\((?:Arg\.(?:Any|Is)|It\.Is(?:Any)?)<(?!string\b)[\w.?]+>")
-    first_arg = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, reads))) + r")\s*\(\s*([^,)]+)") if reads else None
-    mine = {t.split(".")[-1] for t in key_texts if not t.startswith('"')}
+    path: str
+    span: tuple[int, int]
+    text: str
+    #: The type the substitute stands for.
+    type: str
+    #: Whether it answers ``true``, the value the flag does not keep; ``None``
+    #: when its answer is not written out, and the line is not this run's to
+    #: delete.
+    turns_on: bool | None
+    node: Node
 
-    def another_key(statement: str) -> bool:
-        """A verification of a read of something else: another type's
-        (``Arg.Any<LogLevel>()``) or another key's (a different literal or
-        constant)."""
-        if other_type.search(statement):
-            return True
-        found = first_arg.search(statement) if first_arg is not None else None
-        argument = found.group(1).strip() if found else ""
-        if argument.startswith('"'):
-            return argument.strip('"') != flag_key
-        return bool(re.fullmatch(r"(?:\w+\.)*[A-Z]\w*", argument)) and argument.split(".")[-1] not in mine
 
-    verified = False
-    if verifies is not None:
-        for text in ck.text.values():
-            for match in verifies.finditer(text):
-                end = text.find(";", match.end())
-                if not another_key(text[match.start():end if end != -1 else len(text)]):
-                    verified = True
+def _read_names(names: frozenset[str]) -> set[str]:
+    return {n for n in names if n[:1].isupper()} - {"RequireFeature", "FeatureGate"}
+
+
+def _stubs(ck: _Checkout, plan: Plan, flag_key: str, reads: set[str], spellings: set[str]) -> list[_Stub]:
+    """The stubs of ``flag_key`` in the ``SubstituteService`` lambdas of the
+    checkout."""
+    candidates: list[_Stub] = []
     for path in ck.paths:
         if path in plan.files:
             continue
@@ -1691,8 +1918,10 @@ def _inert_stubs(ck: _Checkout, plan: Plan, flag_key: str, names: frozenset[str]
             if function is None or function.type != "member_access_expression" or _text(function.child_by_field_name("name")) not in ("Returns", "ReturnsAsync"):
                 continue
             answer = call.child_by_field_name("arguments")
-            if answer is None or [_text(a) for a in answer.named_children] != [_text(answer.named_children[0])] or _text(answer.named_children[0]) not in ("true", "false"):
+            if answer is None:
                 continue
+            said = [_text(a) for a in answer.named_children]
+            turns_on = said[0] == "true" if said in (["true"], ["false"]) else None
             read = function.child_by_field_name("expression")
             if read is None or read.type != "invocation_expression":
                 continue
@@ -1718,30 +1947,317 @@ def _inert_stubs(ck: _Checkout, plan: Plan, flag_key: str, names: frozenset[str]
                 parameter = _text(inner[0].child_by_field_name("name") or inner[0]) if inner else None
             if receiver is None or parameter is None or _text(receiver) != parameter:
                 continue
+            spelled = first.named_children[-1] if first.type == "argument" and first.named_children else first
+            key = _first_string(spelled) if spelled.type in _STRING_NODES else _resolved_constant(ck, spelled)
+            if turns_on is None:
+                if key in (None, flag_key) and not _going(plan, path, node):
+                    candidates.append(_Stub(path, (node.start_byte, node.end_byte), " ".join(_text(node).split()), "", None, node))
+                continue
+            if _going(plan, path, node):
+                continue
+            if node.parent.type.startswith("preproc"):
+                raise Refused(path, f"line {_line(node)}: the statement that turns the flag on stands in a conditional-compilation directive, so whether it is built is not plain")
+            if node.parent.type not in ("block", "switch_section"):
+                raise Refused(path, f"line {_line(node)}: the statement that turns the flag on is the whole body of another one, so deleting it would give that one the next statement")
+            if key is None:
+                raise Refused(path, f"line {_line(node)}: which key {_text(first)} is cannot be told, so whether this line turns the removed flag on is unknown")
+            if key != flag_key:
+                continue
             from flag_cleanup import unused
 
-            candidates.append((path, unused._expand_to_whole_lines(data, node.start_byte, node.end_byte), " ".join(_text(node).split())))
-    if not candidates:
+            candidates.append(
+                _Stub(
+                    path, unused._expand_to_whole_lines(data, node.start_byte, node.end_byte),
+                    " ".join(_text(node).split()), _type_argument(callee), turns_on, node,
+                )
+            )
+    return candidates
+
+
+def _inert_stubs(ck: _Checkout, plan: Plan, flag_key: str, names: frozenset[str], key_texts: set[str]) -> None:
+    """Delete ``f.IsEnabled(K).Returns(true|false);`` from a
+    ``SubstituteService<T>(f => { ... })`` lambda: it answers a read of ``K``
+    the gate made, and the run deletes the gate.
+
+    The statement is inert only if nothing at all reads ``K`` afterwards, which
+    is proven over every file of the checkout, whatever its type and whether or
+    not the run processes it: after this plan's cuts, no spelling of the key's
+    literal or of a constant's name is left, bar the constant's own
+    declaration. Otherwise every stub stays, and the run decides as before
+    (Gate 1 refuses a flag a read of which survives). Closed shape: an
+    expression statement of exactly that chain on the lambda's parameter, a
+    boolean literal answer, in a file that verifies no call.
+    """
+    spellings = set(key_texts) | {f'"{flag_key}"'}
+    reads = _read_names(names)
+    # a verification of the read anywhere in the checkout (a base class, a helper)
+    verifies = re.compile(r"\b(?:Received\w*|DidNotReceive\w*|ClearReceivedCalls|Verify\w*)\b[^;]*\b(?:" + "|".join(sorted(map(re.escape, reads))) + r")\b") if reads else None
+    other_type = re.compile(r"\((?:Arg\.(?:Any|Is)|It\.Is(?:Any)?)<(?!string\b)[\w.?]+>")
+    first_arg = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, reads))) + r")\s*\(\s*([^,)]+)") if reads else None
+    mine = {t.split(".")[-1] for t in key_texts if not t.startswith('"')}
+
+    def another_key(statement: str) -> bool:
+        """A verification of a read of something else: another type's
+        (``Arg.Any<LogLevel>()``) or another key's (a different literal or
+        constant)."""
+        if other_type.search(statement):
+            return True
+        found = first_arg.search(statement) if first_arg is not None else None
+        argument = found.group(1).strip() if found else ""
+        if argument.startswith('"'):
+            return argument.strip('"') != flag_key
+        return bool(re.fullmatch(r"(?:\w+\.)*[A-Z]\w*", argument)) and argument.split(".")[-1] not in mine
+
+    verified = ""
+    if verifies is not None:
+        for path, text in ck.text.items():
+            for match in verifies.finditer(text):
+                end = text.find(";", match.end())
+                if another_key(text[match.start():end if end != -1 else len(text)]):
+                    continue
+                if _verifies_own_mock(ck, path, len(text[: match.start()].encode("utf-8"))):
+                    continue
+                verified = verified or f"{_relative(ck, path)}:{text[: match.start()].count(chr(10)) + 1}"
+    stubs = _stubs(ck, plan, flag_key, reads, spellings)
+    deletable = [stub for stub in stubs if stub.turns_on is not None]
+    if not stubs:
         return
     cuts: dict[str, list[tuple[int, int]]] = {p: list(v) for p, v in plan.spans.items()}
-    for path, span, _ in candidates:
-        cuts.setdefault(path, []).append(span)
-    where = candidates[0][0]
-    if verified:
-        raise Refused(where, "a test verifies the read of the gated flag's key, so the fixture stub that answers it cannot be told to be inert")
-    if _key_spelled_after(ck, plan, cuts, flag_key, key_texts):
-        raise Refused(where, "the flag's key is still spelled in the checkout after this run's cuts, so the fixture stub that answers its read may still be needed")
-    if _read_of_another_key_unproven(ck, cuts, flag_key, reads):
-        raise Refused(where, "a flag read in the checkout is not proven to ask for another key (a variable key, a method group, a delegate, nameof or a reflection string), so the fixture stub that answers this key may still be needed")
-    for path, span, text in candidates:
-        plan.originals.setdefault(path, ck.text[path])
-        plan.cut(path, span)
-        plan.row(path, STUB, text)
+    for path in plan.files:
+        cuts[path] = [(0, len(ck.text[path].encode("utf-8")))]
+    others = _others_read(ck, plan, cuts, stubs, flag_key, reads, key_texts)
+    if not (deletable or others):
+        return
+    for stub in deletable:
+        cuts.setdefault(stub.path, []).append(stub.span)
+    where = (deletable or stubs)[0].path
+    if deletable:
+        verified = verified or _calls_looked_at(ck, cuts, {stub.type for stub in deletable})
+        if verified:
+            raise Refused(where, f"a test verifies the read of the gated flag's key, or looks at the calls a mock received that may be the one it is stubbed on, so the fixture stub that answers it cannot be told to be inert ({verified})")
+    if _key_spelled_after(ck, plan, cuts, flag_key, key_texts) or _read_of_another_key_unproven(ck, cuts, flag_key, reads):
+        # The reads of the key are folded by later passes, so with only those
+        # in the way the question is asked again of the final files. Anything
+        # else that spells or may ask for the key refuses now.
+        without_reads = {p: list(v) for p, v in cuts.items()}
+        for path, spans in _reads_of_the_key(ck, reads, spellings).items():
+            without_reads.setdefault(path, []).extend(spans)
+        _refuse_key_left(ck, plan, without_reads, where, flag_key, key_texts, reads)
+        # Another read of the flag stands beside the gate, so a stub answering
+        # `true` was choosing the branch that read now loses. Which tests get
+        # it is not to be worked out from the source.
+        turned = [stub for stub in stubs if stub.turns_on is not False]
+        if others and turned:
+            raise Refused(turned[0].path, _for_the_turned_on(ck, plan, turned))
+        plan.late = LateKeyCheck(ck.repo_dir, where, flag_key, frozenset(key_texts), frozenset(reads))
+    for stub in deletable:
+        plan.originals.setdefault(stub.path, ck.text[stub.path])
+        plan.cut(stub.path, stub.span)
+        plan.row(stub.path, STUB, stub.text)
 
 
-def _key_spelled_after(ck: _Checkout, plan: Plan, cuts: dict[str, list[tuple[int, int]]], flag_key: str, key_texts: set[str]) -> bool:
-    """Whether any file of the checkout, with the plan's cuts made, still
-    spells the key's literal or a constant's name (its declaration aside)."""
+#: Attributes of a method that run around tests and are none.
+_SETUP = frozenset({"SetUp", "OneTimeSetUp", "TearDown", "OneTimeTearDown", "TestInitialize", "TestCleanup", "ClassInitialize", "ClassCleanup", "Obsolete"})
+
+
+def _tests_using(ck: _Checkout, plan: Plan, stub: _Stub, gone: frozenset[tuple[str, int]]) -> list[str]:
+    """Tests that get ``stub``, as ``Class.Method``, to help the reader: the one
+    whose body it stands in, or else those of its class and of the classes that
+    derive from it or take it as a fixture. Not all there may be."""
+
+    def left(path: str, method: Node) -> bool:
+        return (path, method.start_byte) not in gone and not _going(plan, path, method)
+
+    def is_test(method: Node) -> bool:
+        return any(_attribute_name(a) not in _SETUP for a in _attributes(method))
+
+    def tests_of(path: str, holder: Node) -> set[str]:
+        body = holder.child_by_field_name("body")
+        return {
+            f"{_text(holder.child_by_field_name('name'))}.{_text(m.child_by_field_name('name'))}"
+            for m in (body.named_children if body is not None else ())
+            if m.type == "method_declaration" and is_test(m) and left(path, m)
+        }
+
+    holder = _enclosing(stub.node, _TYPES)
+    if holder is None:
+        return []
+    member = stub.node
+    while member.parent is not None and member.parent.type != "declaration_list":
+        member = member.parent
+    if member.type == "method_declaration" and is_test(member):
+        own = f"{_text(holder.child_by_field_name('name'))}.{_text(member.child_by_field_name('name'))}"
+        return [own] if left(stub.path, member) else []
+
+    found = tests_of(stub.path, holder)
+    pending = [_text(holder.child_by_field_name("name"))]
+    seen = set(pending)
+    while pending:
+        name = pending.pop()
+        for path in ck.paths:
+            if not path.endswith(".cs") or not _word(name).search(ck.text[path]):
+                continue
+            for other in _walk(syntax._parse(ck.text[path], "csharp")):
+                if other.type not in _TYPES or not any(
+                    n.type == "identifier" and _text(n) == name for c in other.children if c.type == "base_list" for n in _walk(c)
+                ):
+                    continue
+                found |= tests_of(path, other)
+                derived = _text(other.child_by_field_name("name"))
+                if derived not in seen:
+                    seen.add(derived)
+                    pending.append(derived)
+    return sorted(found)
+
+
+def _going(plan: Plan, path: str, node: Node) -> bool:
+    """Whether ``node`` stands in code the plan deletes."""
+    return path in plan.files or any(start <= node.start_byte and node.end_byte <= end for start, end in plan.spans.get(path, []))
+
+
+def _for_the_turned_on(ck: _Checkout, plan: Plan, turned: list[_Stub], gone: frozenset[tuple[str, int]] = frozenset()) -> str:
+    def place(stub: _Stub) -> str:
+        tests = _tests_using(ck, plan, stub, gone)
+        used = f" (used by at least {', '.join(tests[:_NAMED_CALLERS])})" if tests else ""
+        return f"{_relative(ck, stub.path)}:{_line(stub.node)}{used}"
+
+    more = len(turned) - _NAMED_CALLERS
+    return (
+        "these lines turn the flag on, or may: " + "; ".join(place(stub) for stub in turned[:_NAMED_CALLERS])
+        + (f" and {more} more" if more > 0 else "")
+        + ". Other code reads the flag too, so with it off for good a test that gets such a line may see another result. "
+        "Rewrite or delete those lines and the tests that rely on them, then run again"
+    )
+
+
+def _others_read(ck: _Checkout, plan: Plan, cuts: dict[str, list[tuple[int, int]]], stubs: list[_Stub], flag_key: str, reads: set[str], key_texts: set[str]) -> bool:
+    """Whether anything but the gate and ``stubs`` spells or may ask for the
+    key."""
+    without = {p: list(v) for p, v in cuts.items()}
+    for stub in stubs:
+        without.setdefault(stub.path, []).append(stub.span)
+    return _key_spelled_after(ck, plan, without, flag_key, key_texts) or _read_of_another_key_unproven(ck, without, flag_key, reads)
+
+
+def _stubs_to_settle(ck: _Checkout, plan: Plan, flag_key: str, names: frozenset[str], key_texts: set[str]) -> str:
+    """What :func:`_inert_stubs` will say once the tests that call a deleted
+    endpoint are gone, so that one refusal holds both."""
+    reads = _read_names(names)
+    stubs = _stubs(ck, plan, flag_key, reads, set(key_texts) | {f'"{flag_key}"'})
+    if not stubs:
+        return ""
+    calls = {(path, line) for path, line, _label_ in (*plan.callers, *plan.spelled, *plan.maybe)}
+    gone: set[tuple[str, int]] = set()
+    cuts: dict[str, list[tuple[int, int]]] = {p: list(v) for p, v in plan.spans.items()}
+    for path in plan.files:
+        cuts[path] = [(0, len(ck.text[path].encode("utf-8")))]
+    for path, line in calls:
+        for node in _walk(ck.tree(path)):
+            if node.type == "method_declaration" and node.start_point[0] < line <= node.end_point[0] + 1:
+                gone.add((path, node.start_byte))
+                cuts.setdefault(path, []).append((node.start_byte, node.end_byte))
+    turned = [
+        stub for stub in stubs
+        if stub.turns_on is not False and not any(start <= stub.node.start_byte < end for start, end in cuts.get(stub.path, []))
+    ]
+    if not turned or not _others_read(ck, plan, cuts, stubs, flag_key, reads, key_texts):
+        return ""
+    return _for_the_turned_on(ck, plan, turned, frozenset(gone))
+
+
+def _refuse_key_left(ck: _Checkout, plan: Plan, cuts, where: str, flag_key: str, key_texts, reads) -> None:
+    """Refuse at ``where`` when, with ``cuts`` made, the key is still spelled
+    or a read may still ask for it."""
+    left = _key_spelled_after(ck, plan, cuts, flag_key, key_texts)
+    if left:
+        raise Refused(where, f"the flag's key is still spelled in the checkout after this run's cuts, so the fixture stub that answers its read may still be needed ({left})")
+    unproven = _read_of_another_key_unproven(ck, cuts, flag_key, reads)
+    if unproven:
+        raise Refused(where, f"a flag read in the checkout is not proven to ask for another key (a variable key, a method group, a delegate, nameof or a reflection string), so the fixture stub that answers this key may still be needed ({unproven})")
+
+
+def late_key_check(check: LateKeyCheck) -> tuple[str, str] | None:
+    """``(path, reason)`` when the final files do not hold the proof ``check``
+    stands for: the same two questions as the plan asks, with nothing cut."""
+    try:
+        _refuse_key_left(_Checkout(check.repo_dir), Plan(), {}, check.path, check.flag_key, set(check.key_texts), set(check.reads))
+    except Refused as refused:
+        return refused.path, refused.reason
+    return None
+
+
+def _reads_of_the_key(ck: _Checkout, reads: set[str], spellings: set[str]) -> dict[str, list[tuple[int, int]]]:
+    """path -> the byte span of each call of a read method whose first argument
+    spells the key: what a later pass folds, or a stub it deletes."""
+    wanted = {t.replace(" ", "") for t in spellings}
+    names = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, reads))) + r")\b") if reads else None
+    found: dict[str, list[tuple[int, int]]] = {}
+    for path in ck.paths:
+        if names is None or not names.search(ck.text[path]):
+            continue
+        root = syntax._parse(ck.text[path], "csharp")
+        if root.has_error:
+            continue
+        for node in _walk(root):
+            function = node.child_by_field_name("function") if node.type == "invocation_expression" else None
+            if function is None:
+                continue
+            name = function.child_by_field_name("name") if function.type != "identifier" else function
+            arguments = node.child_by_field_name("arguments")
+            first = arguments.named_children[0] if arguments is not None and arguments.named_children else None
+            if _text(name) in reads and first is not None and "".join(_text(first).split()) in wanted:
+                found.setdefault(path, []).append((node.start_byte, node.end_byte))
+    return found
+
+
+def _in_file(data: bytes, spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """``spans`` of a text read through universal newlines, as spans of the
+    file's bytes ``data``, which may end its lines in CRLF."""
+    # Where each CRLF's line feed stands in the text as it was read.
+    ends = [found.start() - before for before, found in enumerate(re.finditer(rb"\r\n", data))]
+    return [(start + bisect_left(ends, start), end + bisect_left(ends, end)) for start, end in spans]
+
+
+def _comment_spans(file: Path, raw: bytes) -> list[tuple[int, int]]:
+    """The bytes of ``raw`` that are plainly a comment, which runs nothing: the
+    comment nodes of a C# file that parses, outside every ``#if``, and the
+    ``--`` lines at the head of a ``.sql`` file, before which no string or
+    block comment can have opened."""
+    if file.suffix.lower() == ".sql":
+        end = 0
+        for number, line in enumerate(raw.splitlines(keepends=True)):
+            body = (line.removeprefix(b"\xef\xbb\xbf") if number == 0 else line).strip()
+            if body and not body.startswith(b"--"):
+                break
+            end += len(line)
+        return [(0, end)]
+    if file.suffix.lower() != ".cs":
+        return []
+    try:
+        root = syntax._parse(raw.decode("utf-8"), "csharp")
+    except UnicodeDecodeError:
+        return []
+    if root.has_error:
+        return []
+    conditional: set[int] = set()
+    depth = 0
+    for row, line in enumerate(raw.split(b"\n")):
+        directive = re.match(rb"(?:\xef\xbb\xbf)?\s*#\s*(if|endif)\b", line)
+        if directive is not None:
+            depth += 1 if directive[1] == b"if" else -1
+        if depth > 0:
+            conditional.add(row)
+    return [
+        (node.start_byte, node.end_byte)
+        for node in _walk(root)
+        if node.type == "comment" and node.start_point[0] not in conditional
+    ]
+
+
+def _key_spelled_after(ck: _Checkout, plan: Plan, cuts: dict[str, list[tuple[int, int]]], flag_key: str, key_texts: set[str]) -> str:
+    """Where (``path:line``; ``""`` for nowhere) a file of the checkout, with
+    the plan's cuts made, still spells the key's literal or a constant's name
+    outside a comment (the constant's declaration aside)."""
     from flag_cleanup import csharp_residue
 
     names = {t.split(".")[-1] for t in key_texts if not t.startswith('"')}
@@ -1756,27 +2272,41 @@ def _key_spelled_after(ck: _Checkout, plan: Plan, cuts: dict[str, list[tuple[int
         try:
             raw = file.read_bytes()
         except OSError:
-            return True
+            return _relative(ck, str(file))
         if len(raw) > 5_000_000 or b"\0" in raw[:4096]:
             continue
-        spans = cut_at.get(str(file.resolve()), [])
-        text = _cut(raw, spans).decode("utf-8", "replace")
+        everywhere = raw.decode("utf-8", "replace")
+        if not (literal.search(everywhere) or any(w.search(everywhere) for w in words)):
+            continue
+        # Blanked rather than cut, so that a line number is still the file's.
+        blanked = raw
+        for start, end in _merged([*_in_file(raw, cut_at.get(str(file.resolve()), [])), *_comment_spans(file, raw)]):
+            blanked = blanked[:start] + re.sub(rb"[^\r\n]", b" ", blanked[start:end]) + blanked[end:]
+        text = blanked.decode("utf-8", "replace")
         for pattern in declaration:
-            text = pattern.sub("", text)
-        if literal.search(text) or any(w.search(text) for w in words):
-            return True
-    return False
+            text = pattern.sub(lambda m: "\n" * m[0].count("\n"), text)
+        found = literal.search(text) or next(filter(None, (w.search(text) for w in words)), None)
+        if found:
+            return f"{_relative(ck, str(file))}:{text[: found.start()].count(chr(10)) + 1}"
+    return ""
 
 
-def _read_of_another_key_unproven(ck: _Checkout, cuts: dict[str, list[tuple[int, int]]], flag_key: str, reads: set[str]) -> bool:
-    """Whether some call of a read method in the checkout (bin/ and obj/ too)
+def _read_of_another_key_unproven(ck: _Checkout, cuts: dict[str, list[tuple[int, int]]], flag_key: str, reads: set[str]) -> str:
+    """Where (``path:line``; ``""`` for nowhere) some call of a read method in the checkout (bin/ and obj/ too)
     may still ask for the key: every call must pass a string literal, or a
     constant resolved to one, that differs from the key (case-insensitively),
     be a call the plan cuts, or be a platform logger call
     (``ILogger.IsEnabled(LogLevel...)``). An interpolation, a concatenation, a
-    variable or a method call as the key keeps the stub."""
+    variable or a method call as the key keeps the stub. No read of the key at
+    all: a call on a mock the test makes itself (:func:`_own_mock`), one whose
+    result is only configured (``x.IsEnabled(k).Returns(v)``), and one handed a
+    value that is no string (:func:`_no_string`)."""
     if not reads:
-        return False
+        return ""
+
+    def at(file: Path, node: Node) -> str:
+        return f"{_relative(ck, str(file))}:{_line(node)}"
+
     occurrence = re.compile(r"(?<![\w@])(?:" + "|".join(sorted(map(re.escape, reads))) + r")(?!\w)")
     root = Path(source_index.checkout_root(ck.repo_dir))
     files = [Path(p) for p in ck.paths]
@@ -1795,7 +2325,7 @@ def _read_of_another_key_unproven(ck: _Checkout, cuts: dict[str, list[tuple[int,
             try:
                 text = file.read_text(encoding="utf-8", errors="replace")
             except OSError:
-                return True
+                return _relative(ck, str(file))
         if not occurrence.search(text):
             continue
         tree = syntax._parse(text, "csharp")
@@ -1820,17 +2350,19 @@ def _read_of_another_key_unproven(ck: _Checkout, cuts: dict[str, list[tuple[int,
             if value is not None and value.type in ("string_literal", "verbatim_string_literal"):
                 if (_first_string(value) or "").lower() != flag_key.lower():
                     continue
-                return True
+                return at(file, node)
             if value is not None and value.type in ("identifier", "member_access_expression"):
                 resolved = _resolved_constant(ck, value)
                 if resolved is not None:
                     if resolved.lower() != flag_key.lower():
                         continue
-                    return True
+                    return at(file, node)
             receiver = function.child_by_field_name("expression") if function.type == "member_access_expression" else None
             if receiver is not None and receiver.type == "identifier" and _platform_logger(ck, receiver, node, text):
                 continue
-            return True
+            if str(file) in ck.text and (_configured(ck, node) or _own_mock(ck, _verified(receiver)) or _no_string(ck, value, text)):
+                continue
+            return at(file, node)
         # every other occurrence of a read's name: a method group, a delegate,
         # ``nameof``, a reflection string. Only a method's own declaration and a
         # call (judged above) are no read.
@@ -1838,14 +2370,482 @@ def _read_of_another_key_unproven(ck: _Checkout, cuts: dict[str, list[tuple[int,
             if node.type == "identifier" and _text(node) in reads:
                 if any(s0 <= node.start_byte and node.end_byte <= e0 for s0, e0 in spans):
                     continue
-                if _declares(node) or _is_callee(node):
+                if _declares(node) or _is_callee(node) or str(file) in ck.text and _is_property(ck, node):
                     continue
-                return True
+                return at(file, node)
             if node.type in _STRING_NODES and any(r in _text(node) for r in reads):
                 if any(s0 <= node.start_byte and node.end_byte <= e0 for s0, e0 in spans):
                     continue
-                return True
+                return at(file, node)
+    return ""
+
+
+def _relative(ck: _Checkout, path: str) -> str:
+    resolved, root = Path(path).resolve(), Path(ck.repo_dir).resolve()
+    return resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else path
+
+
+# -- calls that read no flag of the application's
+
+_FRESH = re.compile(r"(?:NSubstitute\.)?Substitute\.For<[\w.]+>\(\)")
+#: Fewer reads cannot break these; ``Received()`` they can.
+_VERIFYING = frozenset({"DidNotReceive", "DidNotReceiveWithAnyArgs"})
+_CONFIGURES = frozenset({"Returns", "ReturnsForAnyArgs"})
+_LOG_LEVELS = frozenset({"Trace", "Debug", "Information", "Warning", "Error", "Critical", "None"})
+_NO_STRING = frozenset({"Guid", "System.Guid", "int", "long", "LogLevel"})
+
+
+def _declared_method(ck: _Checkout, name: str) -> list[Node]:
+    """Every method of ``name`` the checkout declares."""
+    known = ck.__dict__.setdefault("_methods_named", {})
+    if name not in known:
+        word = re.compile(rf"(?<![\w@.]){re.escape(name)}\s*(?:<[^<>()]*>)?\s*\(")
+        known[name] = [
+            node for path in ck.paths if word.search(ck.text[path])
+            for node in _walk(ck.tree(path)) if node.type in ("method_declaration", "local_function_statement") and _name(node) == name
+        ]
+    return known[name]
+
+
+def _hosts_hand_out_fresh_mocks(ck: _Checkout) -> bool:
+    """Whether every ``SubstituteService`` of the checkout hands its argument
+    nothing but a mock made there: the stubbed mock is then no object any other
+    code made itself."""
+    known = ck.__dict__.get("_fresh_mocks")
+    if known is None:
+        methods = _declared_method(ck, "SubstituteService")
+        known = ck.__dict__["_fresh_mocks"] = bool(methods) and all(_hands_out_fresh_mocks(m) for m in methods)
+    return known
+
+
+def _hands_out_fresh_mocks(method: Node) -> bool:
+    listed = method.child_by_field_name("parameters")
+    parameters = [c for c in listed.named_children if c.type == "parameter"] if listed is not None else []
+    if len(parameters) != 1:
+        return False
+    name = _name(parameters[0])
+    made = {
+        _text(n.named_children[0]) for n in _walk(method)
+        if n.type == "variable_declarator" and len(n.named_children) == 2 and _FRESH.fullmatch(_text(n.named_children[1]).replace(" ", ""))
+    }
+    if any(_written_to(method, m) for m in made):
+        return False
+    uses = [n for n in _walk(method) if n.type == "identifier" and _text(n) == name and n.parent.id != parameters[0].id]
+    for use in uses:
+        call = use.parent
+        if call.type != "invocation_expression" or call.child_by_field_name("function").id != use.id:
+            return False
+        if [_text(a) for a in call.child_by_field_name("arguments").named_children] not in [[m] for m in made]:
+            return False
+    return bool(uses)
+
+
+def _written_to(scope: Node, name: str) -> bool:
+    """Whether ``scope`` gives ``name`` a value other than where it is declared."""
+    word = _word(name)
+    for node in _walk(scope):
+        if node.type == "assignment_expression" and word.search(_text(node.child_by_field_name("left"))) and not re.match(rf"{re.escape(name)}\s*\.", _text(node.child_by_field_name("left"))):
+            return True
+        if node.type in ("argument", "ref_expression") and re.match(r"(?:ref|out)\b", _text(node)) and word.search(_text(node)):
+            return True
     return False
+
+
+def _own_mock(ck: _Checkout, receiver: Node | None) -> bool:
+    """Whether ``receiver`` is a local declared as ``Substitute.For<T>()`` that
+    never points at anything else: not the mock a host's stub configures."""
+    if receiver is None or receiver.type != "identifier":
+        return False
+    name = _text(receiver)
+    declared = _declaration(name, receiver)
+    if declared is None or declared.type != "variable_declarator" or len(declared.named_children) != 2 or _scope_of(declared) is None:
+        return False
+    return (
+        _FRESH.fullmatch(_text(declared.named_children[1]).replace(" ", "")) is not None
+        and not _written_to(_member_around(receiver), name) and "Substitute" not in ck.type_names() and _hosts_hand_out_fresh_mocks(ck)
+    )
+
+
+#: Where an identifier only uses what it names, as (parent, field).
+_USES = frozenset({
+    ("argument", None), ("argument", "name"), ("member_access_expression", "expression"), ("member_access_expression", "name"),
+    ("member_binding_expression", "name"), ("binary_expression", "left"), ("binary_expression", "right"), ("prefix_unary_expression", None),
+    ("postfix_unary_expression", None), ("parenthesized_expression", None), ("conditional_expression", "condition"),
+    ("conditional_expression", "consequence"), ("conditional_expression", "alternative"), ("conditional_access_expression", "condition"),
+    ("element_access_expression", "expression"), ("cast_expression", "value"), ("await_expression", None), ("invocation_expression", "function"),
+    ("assignment_expression", "left"), ("assignment_expression", "right"), ("lambda_expression", "body"), ("arrow_expression_clause", None),
+    ("return_statement", None), ("yield_statement", None), ("throw_statement", None), ("if_statement", "condition"),
+    ("while_statement", "condition"), ("interpolation", None), ("expression_element", None), ("initializer_expression", None),
+    ("foreach_statement", "right"), ("is_pattern_expression", "expression"), ("switch_statement", "value"), ("variable_declarator", None),
+})
+#: Where one declares the name in a form :func:`_written_type` reads.
+_READ = frozenset({("parameter", "name"), ("variable_declarator", "name"), ("foreach_statement", "left"), ("property_declaration", "name")})
+
+
+def _field_of(node: Node) -> tuple[str, str | None]:
+    parent = node.parent
+    return parent.type, next((parent.field_name_for_child(i) for i, c in enumerate(parent.children) if c.id == node.id), None)
+
+
+def _bound_oddly(scope: Node, name: str) -> bool:
+    """Whether ``scope`` mentions ``name`` as neither a plain use nor a
+    declaration :func:`_written_type` reads."""
+    return any(
+        node.type == "implicit_parameter" and _text(node) == name
+        or node.type == "identifier" and _text(node) == name and _field_of(node) not in _USES | _READ
+        for node in _walk(scope)
+    )
+
+
+def _declaration(name: str, at: Node) -> Node | None:
+    """What ``name`` means at ``at``: the innermost parameter, local or loop
+    variable whose scope holds ``at``, or else the field, property or primary
+    constructor parameter of the class ``at`` stands in. ``None`` when that is
+    not certain: it is declared nowhere here (it may be inherited), twice in one
+    scope, or the member binds the name somewhere in a form that does not read
+    (:func:`_bound_oddly`)."""
+    member = _member_around(at)
+    if _bound_oddly(member, name):
+        return None
+    found: list[tuple[int, Node]] = []
+    for node in _walk(member):
+        if node.type == "identifier" and _text(node) == name and _field_of(node) in _READ:
+            scope = _scope_of(node.parent)
+            if scope is not None and _in(at, scope):
+                found.append((scope.end_byte - scope.start_byte, node.parent))
+    if found:
+        size = min(f[0] for f in found)
+        inner = [d for n, d in found if n == size]
+        return inner[0] if len(inner) == 1 and not _in_directive(inner[0]) else None
+    owner = _enclosing(at, tuple(_TYPES))
+    body = owner.child_by_field_name("body") if owner is not None else None
+    if body is None:
+        return None
+    held = [
+        n for n in _walk(body)
+        if (
+            n.type == "property_declaration" and _name(n) == name
+            or n.type == "variable_declarator" and n.parent.parent.type in ("field_declaration", "event_field_declaration") and _binds_name(n, name)
+        ) and _enclosing(n, tuple(_TYPES)) == owner
+    ]
+    # A member hides a primary constructor's parameter in the class's methods,
+    # but not in its initialisers: with both, neither is certain.
+    held += [p for c in owner.children if c.type == "parameter_list" for p in c.named_children if p.type == "parameter" and _name(p) == name]
+    return held[0] if len(held) == 1 and not _in_directive(held[0]) else None
+
+
+def _in_directive(node: Node) -> bool:
+    """Whether ``node`` stands under an ``#if`` inside its member."""
+    while node is not None and node.type != "declaration_list":
+        if node.type.startswith(("preproc_if", "preproc_el")):
+            return True
+        node = node.parent
+    return False
+
+
+def _type_parameters(at: Node) -> set[str]:
+    """The type parameters the file of ``at`` declares."""
+    while at.parent is not None:
+        at = at.parent
+    return {_text(n.child_by_field_name("name") or n) for n in _walk(at) if n.type == "type_parameter"}
+
+
+def _member_around(at: Node) -> Node:
+    """The member of a class ``at`` stands in, or the file's root."""
+    while at.parent is not None and at.parent.type != "declaration_list":
+        at = at.parent
+    return at
+
+
+def _scope_of(declaration: Node) -> Node | None:
+    """Where the parameter, local or loop variable is in scope; ``None`` for a
+    member of a class."""
+    if declaration.type == "parameter":
+        owner = declaration.parent.parent
+        return owner if owner.type not in _TYPES else None
+    if declaration.type == "foreach_statement":
+        return declaration.child_by_field_name("body")
+    if declaration.type != "variable_declarator":
+        return None
+    holder = declaration.parent.parent
+    if holder.type in ("using_statement", "for_statement", "fixed_statement"):
+        return holder
+    if holder.type != "local_declaration_statement":
+        return None
+    while holder is not None and holder.type not in ("block", "switch_body", "compilation_unit"):
+        holder = holder.parent
+    return holder
+
+
+def _known_type(name: str, at: Node) -> list[str]:
+    """The type written where ``name`` is declared for ``at``
+    (:func:`_declaration`), or ``[]``: not certain, not written out, or a type
+    parameter goes by that name."""
+    declaration = _declaration(name, at)
+    if declaration is None:
+        return []
+    kind = (declaration.parent if declaration.type == "variable_declarator" else declaration).child_by_field_name("type")
+    written = _text(kind).rstrip("?") if kind is not None else "var"
+    if written in ("var", "dynamic", "object"):
+        return []
+    return [] if _simple(written) in _type_parameters(at) else [written]
+
+
+def _binds_name(node: Node, name: str) -> bool:
+    if node.type == "variable_declarator":
+        first = node.named_children[0] if node.named_children else None
+        return first is not None and any(n.type == "identifier" and _text(n) == name for n in _walk(first))
+    if node.type == "tuple_pattern":
+        return any(_text(n) == name for n in _walk(node))
+    if node.type == "foreach_statement":
+        return _text(node.child_by_field_name("left")) == name
+    return _name(node) == name
+
+
+def _verified(receiver: Node | None) -> Node | None:
+    """``m`` for ``m.DidNotReceive()``; any other receiver as it is."""
+    if receiver is None or receiver.type != "invocation_expression":
+        return receiver
+    function = receiver.child_by_field_name("function")
+    if function is None or function.type != "member_access_expression" or _text(function.child_by_field_name("name")) not in _VERIFYING:
+        return receiver
+    return function.child_by_field_name("expression")
+
+
+def _verifies_own_mock(ck: _Checkout, path: str, start: int) -> bool:
+    """Whether the verification written at byte ``start`` is
+    ``m.DidNotReceive().Read(...)`` on a mock the test makes itself: with the
+    gate gone it is read less, never more. ``Received(1)`` could fail."""
+    node = ck.tree(path).descendant_for_byte_range(start, start)
+    if node is None or node.type != "identifier" or _text(node) not in _VERIFYING:
+        return False
+    access = node.parent
+    return access.type == "member_access_expression" and access.child_by_field_name("name").id == node.id and _own_mock(ck, access.child_by_field_name("expression"))
+
+
+def _extends(method: Node) -> bool:
+    """Whether ``method`` is an extension method."""
+    listed = method.child_by_field_name("parameters")
+    first = next((c for c in listed.named_children if c.type == "parameter"), None) if listed is not None else None
+    return first is not None and "this" in _modifiers(first) | {_text(c) for c in first.children}
+
+
+def _type_argument(callee: Node) -> str:
+    """``T`` of ``x.Name<T>``; ``""`` when it is not written."""
+    generic = next((n for n in _walk(callee) if n.type == "generic_name"), None)
+    listed = next((c for c in generic.named_children if c.type == "type_argument_list"), None) if generic is not None else None
+    return _simple(_text(listed.named_children[0])) if listed is not None and len(listed.named_children) == 1 else ""
+
+
+def _simple(written: str) -> str:
+    return written.split("<")[0].rstrip("?").split(".")[-1].strip()
+
+
+def _calls_looked_at(ck: _Checkout, cuts: dict[str, list[tuple[int, int]]], stubbed: set[str]) -> str:
+    """Where the checkout reads ``m.ReceivedCalls()`` of a mock not shown to be
+    of another type than those in ``stubbed``; ``""`` for nowhere."""
+    for path in ck.paths:
+        if not re.search(r"(?<!\w)ReceivedCalls\b", ck.text[path]):
+            continue
+        for node in _walk(ck.tree(path)):
+            if node.type != "identifier" or _text(node) != "ReceivedCalls" or any(s <= node.start_byte and node.end_byte <= e for s, e in cuts.get(path, ())):
+                continue
+            access = node.parent
+            receiver = access.child_by_field_name("expression") if access.type == "member_access_expression" else None
+            if receiver is None or not _of_another_type(ck, receiver, stubbed):
+                return f"{_relative(ck, path)}:{_line(node)}"
+    return ""
+
+
+#: Interfaces of the platform, which no flag service is.
+_PLATFORM = frozenset({"ILogger", "IFormFeature", "IDistributedCache", "IMemoryCache", "IHttpClientFactory", "IHttpContextAccessor", "IConfiguration"})
+_MADE = frozenset({"For", "GetDependency", "GetService", "GetRequiredService"})
+
+
+def _of_another_type(ck: _Checkout, node: Node, stubbed: set[str], depth: int = 0) -> bool:
+    """Whether the mock ``node`` is cannot be one of a type in ``stubbed``: the
+    type it is written or made with is another one, no base of theirs."""
+    if depth > 4:
+        return False
+    if node.type == "identifier":
+        written = _known_type(_text(node), node)
+        if written:
+            return all(_no_base(ck, w, stubbed, node) for w in written)
+        declared = _declaration(_text(node), node)
+        if declared is None or declared.type != "variable_declarator" or len(declared.named_children) != 2 or _scope_of(declared) is None:
+            return False
+        return _of_another_type(ck, declared.named_children[1], stubbed, depth + 1) and not _written_to(_member_around(node), _text(node))
+    if node.type != "invocation_expression":
+        return False
+    function = node.child_by_field_name("function")
+    called = function.child_by_field_name("name") if function.type == "member_access_expression" else function
+    if called.type == "generic_name":
+        return _text(called.named_children[0]) in _MADE and _no_base(ck, _type_argument(called), stubbed, node)
+    if function.type != "identifier":
+        return False
+    methods = _declared_method(ck, _text(function))
+    owner = _enclosing(node, tuple(_TYPES))
+    own = [m for m in methods if owner is not None and _in(m, owner)]
+    if len(own) != 1:
+        return False
+    given = _given_back(own[0])
+    return bool(given) and all(_of_another_type(ck, g, stubbed, depth + 1) for g in given)
+
+
+def _given_back(method: Node) -> list[Node]:
+    """What ``method`` returns: each arm of a ``switch``, each ``return``."""
+    found = []
+    for node in _walk(method):
+        if node.type == "return_statement" and node.named_children or node.type == "arrow_expression_clause" and node.parent.id == method.id:
+            found.append(node.named_children[0])
+    values: list[Node] = []
+    for value in found:
+        if value.type != "switch_expression":
+            values.append(value)
+            continue
+        arms = [n for n in _walk(value) if n.type == "switch_expression_arm"]
+        values += [a.named_children[-1] for a in arms if a.named_children[-1].type != "throw_expression"]
+    return values
+
+
+_INTERFACE = re.compile(r"I[A-Z]\w*")
+
+
+def _no_base(ck: _Checkout, written: str, stubbed: set[str], at: Node) -> bool:
+    """Whether a value written ``written`` at ``at`` is of no type in
+    ``stubbed``: another type of the checkout that is no base of theirs, or a
+    class when they are interfaces, by their names (a mock of an interface is of
+    no class but ``object``)."""
+    name = _simple(written)
+    if "" in stubbed or not name or name in stubbed or name in ("object", "Object", "dynamic", "var") or _means_another(ck, at, name) or name in _type_parameters(at):
+        return False
+    bases, all_known = _bases_of(ck, stubbed)
+    if name in bases:
+        return False
+    if name in ck.type_names():
+        return not _bases_of(ck, {name})[0] & stubbed
+    if all_known:
+        return True  # a package knows no type of the checkout, so it derives none from it
+    return name in _PLATFORM or _INTERFACE.fullmatch(name) is None and all(_INTERFACE.fullmatch(t) for t in stubbed)
+
+
+def _bases_of(ck: _Checkout, names: set[str]) -> tuple[set[str], bool]:
+    """``names`` with every base they are written with, and whether the checkout
+    declares them all, so that none is missing."""
+    known = ck.__dict__.setdefault("_bases_of_types", {})
+    key = frozenset(names)
+    if key in known:
+        return known[key]
+    bases: set[str] = set()
+    pending, complete = set(names), True
+    while pending:
+        current = pending.pop()
+        bases.add(current)
+        if current in ("IDisposable", "IAsyncDisposable"):
+            continue
+        declared = _types_named(ck, current)
+        complete = complete and bool(declared)
+        for node in declared:
+            listed = next((c for c in node.children if c.type == "base_list"), None)
+            pending |= {_simple(_text(b).split("(")[0]) for b in (listed.named_children if listed is not None else [])} - bases
+    known[key] = (bases, complete)
+    return known[key]
+
+
+def _types_named(ck: _Checkout, name: str) -> list[Node]:
+    known = ck.__dict__.setdefault("_types_by_name", {})
+    if name not in known:
+        word = re.compile(rf"\b(?:class|struct|interface|enum|record|delegate)\b[^;{{(]*?(?<![\w@]){re.escape(name)}(?!\w)")
+        known[name] = [
+            n for path in ck.paths if name in ck.text[path] and word.search(ck.text[path])
+            for n in _walk(ck.tree(path)) if n.type in _TYPES and _name(n) == name
+        ]
+    return known[name]
+
+
+def _configured(ck: _Checkout, call: Node) -> bool:
+    """Whether ``call`` is ``x.Read(k)`` in ``x.Read(k).Returns(v)``: it says
+    what a mock answers, and nothing uses what it returns itself."""
+    access = call.parent
+    if access.type != "member_access_expression" or access.child_by_field_name("expression").id != call.id:
+        return False
+    outer, name = access.parent, _text(access.child_by_field_name("name"))
+    return name in _CONFIGURES and outer.type == "invocation_expression" and outer.parent.type in ("expression_statement", "lambda_expression", "arrow_expression_clause") and not any(_extends(m) for m in _declared_method(ck, name))
+
+
+def _no_string(ck: _Checkout, value: Node | None, text: str) -> bool:
+    """Whether the first argument is written as something other than a string:
+    a matcher of another type, a level of the platform's logger, or a variable
+    or a checkout type's member declared as one of :data:`_NO_STRING`."""
+    if value is None or _NO_STRING & ck.type_names() or any(_means_another(ck, value, t) for t in _NO_STRING if "." not in t):
+        return False
+    if value.type == "invocation_expression":
+        matched = re.fullmatch(r"(?:Arg\.Any|It\.IsAny)<([\w.]+)>\(\)", _text(value).replace(" ", ""))
+        return matched is not None and matched.group(1) in _NO_STRING
+    if value.type == "identifier":
+        written = _known_type(_text(value), value)
+        return bool(written) and all(w in _NO_STRING for w in written)
+    if value.type != "member_access_expression":
+        return False
+    if _text(value.child_by_field_name("expression")) == "LogLevel":
+        return _text(value.child_by_field_name("name")) in _LOG_LEVELS and "LogLevel" not in ck.type_names() and re.search(r"^\s*using\s+Microsoft\.Extensions\.Logging\s*;", text, re.M) is not None
+    kinds = _value_type(ck, value)
+    return bool(kinds) and all(k in _NO_STRING for k in kinds)
+
+
+def _member_type(ck: _Checkout, owner: str, member: str) -> str:
+    """The written type of the property ``member`` (a record's parameter
+    included) of the class, record or interface ``owner``; ``""`` when it cannot
+    be read. Several types may be called ``owner``: those that declare
+    ``member`` agree, and each other one is built on a type of that name."""
+    known = ck.__dict__.setdefault("_member_types", {})
+    if (owner, member) in known:
+        return known[owner, member]
+    word = re.compile(rf"\b(?:class|record|interface)\s+(?:class\s+)?{re.escape(owner)}(?!\w)")
+    kinds: set[str] = set()
+    for path in ck.paths:
+        if owner not in ck.text[path] or not word.search(ck.text[path]):
+            continue
+        for node in _walk(ck.tree(path)):
+            if node.type not in _TYPES or _name(node) != owner:
+                continue
+            body = node.child_by_field_name("body")
+            held = [m for m in (body.named_children if body is not None else []) if m.type in ("property_declaration", "method_declaration", "field_declaration", "event_declaration")]
+            if node.type.startswith("record"):
+                held += [p for c in node.children if c.type == "parameter_list" for p in c.named_children if p.type == "parameter"]
+            written = [
+                _text(m.child_by_field_name("type")).rstrip("?") if m.type in ("property_declaration", "parameter") else ""
+                for m in held if _name(m) == member or m.type == "field_declaration" and any(n.type == "variable_declarator" and _binds_name(n, member) for n in _walk(m))
+            ]
+            base = next((c for c in node.children if c.type == "base_list"), None)
+            built_on = {_text(b).split("<")[0].split(".")[-1] for b in (base.named_children if base is not None else [])}
+            kinds |= set(written) if written else set() if owner in built_on else {""}
+    known[owner, member] = kinds.pop() if len(kinds) == 1 else ""
+    return known[owner, member]
+
+
+def _value_type(ck: _Checkout, node: Node | None) -> list[str]:
+    """The simple types ``x`` or ``x.Y.Z`` is written with; ``[]`` when one is not
+    known."""
+    if node is not None and node.type == "identifier":
+        return _known_type(_text(node), node)
+    if node is None or node.type != "member_access_expression":
+        return []
+    found = [_member_type(ck, w, _text(node.child_by_field_name("name"))) for w in _value_type(ck, node.child_by_field_name("expression"))]
+    return found if all(found) else []
+
+
+def _is_property(ck: _Checkout, node: Node) -> bool:
+    """Whether ``node``, a spelling of a read's name, is a ``bool`` property's:
+    its declaration, or ``x.Y.Name`` on a value of a type declaring it so. A
+    method of the name, unlike it, would be handed on as a read."""
+    parent = node.parent
+    if parent.type == "property_declaration":
+        return parent.child_by_field_name("name").id == node.id and _text(parent.child_by_field_name("type")) == "bool"
+    if parent.type != "member_access_expression" or parent.child_by_field_name("name").id != node.id:
+        return False
+    owners = _value_type(ck, parent.child_by_field_name("expression"))
+    return bool(owners) and all(_member_type(ck, o, _text(node)) == "bool" for o in owners)
 
 
 def _declares(node: Node) -> bool:
@@ -1871,10 +2871,18 @@ def _resolved_constant(ck: _Checkout, value: Node) -> str | None:
     """The string a key argument names, through its qualifier to exactly one
     declaration: the simple name is declared once in the whole checkout, as a
     ``const string`` initialised by one string literal, in the class the
-    qualifier names (or, unqualified, the class the call is in). Otherwise ``None``."""
+    qualifier names (or, unqualified, the class the call is in); or it is
+    qualified by the one type of that name (:func:`_qualified_constant`).
+    Otherwise ``None``."""
     spelled = _text(value)
     name = spelled.split(".")[-1]
     qualifier = spelled.split(".")[-2] if "." in spelled else None
+    if qualifier is not None:
+        if _means_another(ck, value, qualifier.strip()):
+            return None
+        known = _qualified_constant(ck, qualifier.strip(), name.strip())
+        if known is not None:
+            return known
     word = _word(name)
     found: list[tuple[Node, str, Node]] = []
     for path in ck.paths:
@@ -1911,6 +2919,86 @@ def _resolved_constant(ck: _Checkout, value: Node) -> str | None:
     if expected is None or expected != _name(owner):
         return None
     return _first_string(literal)
+
+
+def _qualified_constant(ck: _Checkout, qualifier: str, name: str) -> str | None:
+    """The string ``qualifier.name`` is: ``qualifier`` is the one type of that
+    name in the checkout and declares ``name`` as a ``const string`` of one
+    literal. What else is called ``name`` does not matter."""
+    constants = ck.__dict__.setdefault("_constants_of", {})
+    if qualifier not in constants:
+        owners = _types_named(ck, qualifier)
+        found: dict[str, str | None] = {}
+        body = owners[0].child_by_field_name("body") if len(owners) == 1 else None
+        for member in body.named_children if body is not None else ():
+            if member.type != "field_declaration" or "const" not in _modifiers(member):
+                continue
+            declaration = next((c for c in member.named_children if c.type == "variable_declaration"), None)
+            if declaration is None or _text(declaration.child_by_field_name("type")) != "string":
+                continue
+            for declarator in declaration.named_children[1:]:
+                if len(declarator.named_children) == 2 and declarator.named_children[1].type in ("string_literal", "verbatim_string_literal"):
+                    # Twice in one class is a conditional block: which one counts is not known.
+                    spelled = _text(declarator.named_children[0])
+                    found[spelled] = None if spelled in found else _first_string(declarator.named_children[1])
+        constants[qualifier] = found
+    return constants[qualifier].get(name)
+
+
+def _is_type_itself(ck: _Checkout, name: str, target: str) -> bool:
+    """Whether ``using name = target;`` names the one type called ``name``."""
+    declared = _types_named(ck, name)
+    if len(declared) != 1:
+        return False
+    parts, node, root = [name], declared[0].parent, declared[0]
+    while node is not None:
+        if node.type in (*_TYPES, "namespace_declaration"):
+            parts.insert(0, _text(node.child_by_field_name("name")))
+        root, node = node, node.parent
+    parts = [_text(n.child_by_field_name("name")) for n in _walk(root) if n.type == "file_scoped_namespace_declaration"] + parts
+    return "".join(target.split()).removeprefix("global::") == ".".join(parts)
+
+
+def _means_another(ck: _Checkout, value: Node, qualifier: str) -> bool:
+    """Whether something in the file ``value`` stands in, or a ``global using``,
+    may give ``qualifier`` a meaning other than the type of that name: an alias,
+    a parameter, a local, a member."""
+    aliased = ck.__dict__.setdefault("_global_aliases", None)
+    if aliased is None:
+        aliased = ck.__dict__["_global_aliases"] = frozenset(
+            m.group(1) for t in ck.text.values() if "global" in t
+            for m in re.finditer(r"\bglobal\s+using\s+(\w+)\s*=\s*([^;]*)", t) if not _is_type_itself(ck, m.group(1), m.group(2))
+        )
+    if qualifier in aliased:
+        return True
+    root = value
+    while root.parent is not None:
+        root = root.parent
+    # One file at a time, holding its root: a freed tree's node ids come back.
+    last, meant = ck.__dict__.get("_meant_in", (None, {}))
+    if last is None or last != root:
+        last, meant = root, {}
+        ck.__dict__["_meant_in"] = (last, meant)
+    if qualifier not in meant:
+        meant[qualifier] = any(
+            n.type == "using_directive" and (alias := re.match(rf"(?:global\s+)?using\s+{re.escape(qualifier)}\s*=\s*([^;]*)", _text(n))) is not None
+            and not _is_type_itself(ck, qualifier, alias.group(1))
+            or n.type == "implicit_parameter" and _text(n) == qualifier
+            or n.type in _BINDERS and _binds_name(n, qualifier)
+            or n.type == "identifier" and _text(n) == qualifier and n.parent.type in _OTHER_BINDERS and _field_of(n)[1] in (None, "name")
+            for n in _walk(root)
+        )
+    return meant[qualifier]
+
+
+_OTHER_BINDERS = frozenset({
+    "from_clause", "join_clause", "join_into_clause", "let_clause", "query_expression", "catch_declaration", "recursive_pattern",
+    "parenthesized_variable_designation", "local_function_statement", "type_parameter",
+})
+_BINDERS = frozenset({
+    "parameter", "variable_declarator", "property_declaration", "single_variable_designation", "declaration_expression",
+    "declaration_pattern", "tuple_pattern", "foreach_statement",
+})
 
 
 def _platform_logger(ck: _Checkout, receiver: Node, call: Node, text: str) -> bool:

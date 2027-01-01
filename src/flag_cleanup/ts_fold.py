@@ -40,9 +40,14 @@ Which bindings qualify, and why each condition is there:
   (``typeof show``), an export specifier or a JSX tag name is refused rather
   than rewritten, and so is a mention of the name outside the block, which
   can only be some other binding.
+* **No reference stands in a ``with``** written after the declaration: the
+  name may be a member of its object.
 * **The declaration has its line(s) to itself**, so deleting it is deleting
   whole lines. A declarator among others is cut with the comma that joins it
   to its neighbour, and only when no comment lies in that cut.
+
+Where the block holds a direct ``eval``, the references are inlined and the
+declaration stays: the string may read it by name.
 
 A refusal leaves the declaration standing as ``const show = true;`` — exactly
 what the run produced before this pass existed. Nothing here can make a
@@ -139,6 +144,7 @@ def inline_literal_bindings(before: str, after: str, language: str, marker: str)
     candidates = _literal_consts(root, data)
     produced = Counter(_text(name, data) for _decl, name, _value in candidates)
     bindings = Counter(_text(node, data) for node in binding_nodes(root))
+    evals = direct_evals(root, data)
 
     edits: list[tuple[int, int, bytes]] = []
     for declaration, name_node, value in candidates:
@@ -151,8 +157,12 @@ def inline_literal_bindings(before: str, after: str, language: str, marker: str)
         references = _references(root, data, name, name_node, declaration)
         if references is None:
             continue
+        if in_scope(evals, _scope(declaration)):
+            if not references:
+                continue
+        else:
+            edits.append((span[0], span[1], b""))
         replacement = f"{marker}({_text(value, data)})".encode("utf-8")
-        edits.append((span[0], span[1], b""))
         edits.extend((ref.start_byte, ref.end_byte, replacement) for ref in references)
 
     if not edits:
@@ -225,13 +235,50 @@ def _own_lines(declaration: Node, data: bytes) -> tuple[int, int] | None:
     return start, end
 
 
+def _scope(declaration: Node) -> Node | None:
+    """The block that holds the declaration, or the declarator's declaration."""
+    scope = declaration.parent
+    if declaration.type == "variable_declarator" and scope is not None:
+        scope = scope.parent
+    return scope
+
+
+#: What stands around a callee without changing the call.
+_COMPILED_AWAY = frozenset(
+    {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression", "type_assertion"}
+)
+
+
+def direct_evals(root: Node, data: bytes) -> list[int]:
+    """Where a direct ``eval(…)`` starts: a call that can read any local by a
+    name in a string. Parentheses and TypeScript's casts around the name do not
+    change that. ``(0, eval)(…)``, ``eval?.(…)``, ``window.eval(…)`` and
+    ``redis.eval(…)`` see none."""
+    if b"eval" not in data:
+        return []
+    found = []
+    for node in _walk(root):
+        if node.type != "call_expression" or any(c.type in ("optional_chain", "?.") for c in node.children):
+            continue
+        callee = node.child_by_field_name("function")
+        while callee is not None and callee.type in _COMPILED_AWAY:
+            inside = [c for c in callee.named_children if c.type != "comment"]
+            callee = inside[-1 if callee.type == "type_assertion" else 0] if inside else None
+        if callee is not None and callee.type == "identifier" and callee.text == b"eval":
+            found.append(node.start_byte)
+    return found
+
+
+def in_scope(evals: list[int], scope: Node | None) -> bool:
+    """Whether one of ``evals`` stands in ``scope``."""
+    return scope is not None and any(scope.start_byte <= at < scope.end_byte for at in evals)
+
+
 def _references(
     root: Node, data: bytes, name: str, name_node: Node, declaration: Node
 ) -> list[Node] | None:
     """Every reference to the binding, or ``None`` if one cannot be rewritten."""
-    scope = declaration.parent
-    if declaration.type == "variable_declarator" and scope is not None:
-        scope = scope.parent
+    scope = _scope(declaration)
     if scope is None:
         return None
     references = []
@@ -250,6 +297,8 @@ def _references(
         while ancestor is not None:
             if ancestor.type in _TYPE_CONTEXTS:
                 return None
+            if ancestor.type == "with_statement" and ancestor.start_byte > declaration.start_byte:
+                return None  # the name may be a member of the object
             ancestor = ancestor.parent
         references.append(node)
     return references

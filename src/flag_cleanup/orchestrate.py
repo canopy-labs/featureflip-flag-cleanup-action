@@ -70,7 +70,7 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, python_key_reach, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, trusted_sources, ts_isolation, ts_key_calls, ts_key_mocks, ts_trusted_reads, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, python_declared_key, python_key_reach, report_paths, python_stored_attributes, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, trusted_sources, ts_isolation, ts_key_calls, ts_key_mocks, ts_trusted_reads, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -92,7 +92,7 @@ from flag_cleanup.client import (
     OrganizationReadOnlyError,
     RemovalPrPermissionError,
 )
-from flag_cleanup.config import PLATFORM_KEY_RE, Config
+from flag_cleanup.config import PLATFORM_KEY_RE, Config, reads_as_negative
 from flag_cleanup.forge import (
     Forge,
     ForgeApiError,
@@ -110,12 +110,16 @@ from flag_cleanup.run_context import resolve_forge
 from flag_cleanup import ts_table_keys
 from flag_cleanup.piranha_runner import (
     file_diff,
+    _direct_key_holders,
+    _file_bindings,
     key_holders_among,
     KNOWN_EXTENSIONS,
     PiranhaTransformError,
     TABLE_HOLD_PREFIX,
     TransformOutcome,
     UnsafeRewriteError,
+    deferring_late_checks,
+    refuse_late_checks,
     UnsupportedFlagKeyError,
     candidate_files,
     checkout_root,
@@ -148,9 +152,13 @@ from flag_cleanup.pr_content import (
     note_reworded_comments,
     note_removed_entries,
     note_removed_defaults,
+    note_off_branch_tests,
     note_renamed_tests,
+    note_untyped_nulls,
     note_enum_entries,
     note_key_module_mocks,
+    note_other_flags_tests,
+    note_stored_attributes,
     note_rewritten_build_output,
     pr_body,
     pr_title,
@@ -794,9 +802,13 @@ def _process_candidate(
     note_call_site_comments(_bindings)
     note_flag_state_comments(_bindings)
     note_renamed_tests(_bindings)
+    note_off_branch_tests(_bindings)
     note_enum_entries(_bindings)
     note_key_module_mocks(_bindings)
+    note_other_flags_tests(_bindings)
+    note_stored_attributes(_bindings)
     note_removed_defaults(_bindings)
+    note_untyped_nulls(_bindings)
     note_wrapper_findings(wrapper_findings)
     note_family_doubles(test_doubles)
     note_constant_wrappers(wrappers)
@@ -1166,9 +1178,13 @@ def _process_candidate_for_pr(
         note_call_site_comments(bindings)
         note_flag_state_comments(bindings)
         note_renamed_tests(bindings)
+        note_off_branch_tests(bindings)
         note_enum_entries(bindings)
         note_key_module_mocks(bindings)
+        note_other_flags_tests(bindings)
+        note_stored_attributes(bindings)
         note_removed_defaults(bindings)
+        note_untyped_nulls(bindings)
         # Logged on BOTH outcomes, not only alongside a pull request, because
         # `no-changes` is the one where the body cannot say it: a repository
         # whose only mention of the flag is an override pinning it to the
@@ -1743,7 +1759,7 @@ def piranha_transform(
                 config.flag_maps,
                 folded_only=False,
             )
-            with git_ops.guarding_writes(snapshot, ledger):
+            with git_ops.guarding_writes(snapshot, ledger), deferring_late_checks():
                 outcomes = _run_plan(plan, candidate, config, known_flag_keys)
             kept_entries: list[tuple[str, str]] = []
             # A flag-keyed entry deleted while something still names the key
@@ -1773,7 +1789,7 @@ def piranha_transform(
                     # file that still names the key for nothing anyone can see.
                     held = [row for o in outcomes for row in o.kept if row[1].startswith(TABLE_HOLD_PREFIX)]
                     _undo_transform(config, snapshot, pending=None)
-                    with git_ops.guarding_writes(snapshot, ledger):
+                    with git_ops.guarding_writes(snapshot, ledger), deferring_late_checks():
                         outcomes = _run_plan(
                             plan, candidate, config, known_flag_keys, entries=False
                         )
@@ -1882,6 +1898,9 @@ def piranha_transform(
                         refused=sorted(left),
                         reasons=left,
                     )
+            # What an attribute gate's proof left to the final files, asked
+            # after the last pass and before anything is made of the result.
+            refuse_late_checks([check for o in outcomes for check in o.late_checks], candidate.key)
             for outcome in outcomes:
                 if outcome.diff:
                     diff_parts.append(outcome.diff)
@@ -2133,6 +2152,24 @@ _CALL_SPELLINGS = {
 }
 
 
+#: The way out of a refusal over nothing but a keyword's name (:mod:`flag_cleanup.python_declared_key`).
+_DECLARE_POSITION = (
+    "; its calls name another flag and only a keyword's name is linked to this one, so if the key is always the first "
+    "argument, declare the accessor as `{name}[0]`"
+)
+#: What a parameter that takes a flag's key is called.
+_KEY_PARAMETER = re.compile(r"(?:name|key|(?:flag|feature|toggle|switch|gate)(?:_?(?:name|key|id|slug))?)", re.I)
+
+
+def _key_is_another_argument(declarations) -> bool:
+    """Whether one of an accessor's ``declarations`` names a later parameter as the key's, and
+    not its first: ``def has(self, request, name)``."""
+    return any(
+        not _KEY_PARAMETER.fullmatch(first or "") and any(_KEY_PARAMETER.fullmatch(p or "") for p in rest)
+        for first, *rest in (d.parameters for d in declarations if d.parameters)
+    )
+
+
 def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
     """Refuse a flag read through an accessor the repository declares when a
     declaration of it does not hand the key, untouched, to a read.
@@ -2160,7 +2197,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
     def root_of(path: str) -> str:
         return next((r for r in roots if os.path.abspath(path).startswith(os.path.abspath(r) + os.sep)), roots[0])
 
-    def refuse(path: str, name: str, finding, hand_off=None) -> None:
+    def refuse(path: str, name: str, finding, hand_off=None, hint: str = "") -> None:
         reads = (
             f"reads the flag through `{name}`"
             if hand_off is None
@@ -2168,7 +2205,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
         )
         reasons[path] = (
             f"{reads}, and the declaration at {os.path.relpath(finding.path)}:{finding.line} "
-            f"{finding.why}, so the call may not return this flag's value"
+            f"{finding.why}, so the call may not return this flag's value{hint}"
         )
 
     # Kotlin and Java.
@@ -2225,6 +2262,59 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
         constant_sources: list[tuple[str, str]] | None = None
         reach: python_key_reach.Reach | None = None
         held_cache: dict = {}  # (the same files and key for this flag's whole pre-check)
+
+        def files_with_constants() -> list[tuple[str, str]]:
+            nonlocal constant_sources
+            if constant_sources is None:
+                constant_sources = [pair for r in roots for pair in read[r][1]]
+                extra = tuple(x for x in _KEY_CONSTANT_SUFFIXES[language] if x not in suffixes)
+                if extra:
+                    constant_sources += _language_sources_list(roots, extra)
+            return constant_sources
+
+        def bound_to_key() -> set[str]:
+            if "direct" not in held_cache:
+                held_cache["direct"] = {n.lstrip(".") for n in _direct_key_holders(files_with_constants(), code_key)}
+            return held_cache["direct"]
+
+        by_position = python_declared_key.Declared(
+            (candidate.key, code_key), bound_to_key,
+            lambda p, t: [*(found := _file_bindings(p, t))[0], *((new, old) for old, new in found[1])],
+            lambda p, t: _direct_key_holders([(p, t)], code_key),
+        )
+
+        def reached() -> python_key_reach.Reach:
+            nonlocal reach
+            if reach is None:
+                reach = python_key_reach.Reach(
+                    [pair for r in roots for pair in read[r][1]],
+                    code_key,
+                    frozenset(spelled),
+                    lambda p, judge=profile: judge.is_test(p, root_of(p)),
+                    frozenset({candidate.key, code_key}),
+                )
+            return reach
+
+        def way_out(path: str, text: str, name: str, held: frozenset[str], at: frozenset[int]) -> str:
+            """What a refusal of ``path`` adds when the accessor, declared with position 0, would
+            leave nothing in the file to refuse; the same questions as the loops below ask."""
+            if language != "python" or name in positions or name in config.first_argument_accessors:
+                return ""
+            if _key_is_another_argument(profile.declarations(root, name)[0]):
+                return ""
+            calls = profile.key_calls(path, name, code_key, held, at, declared=by_position)
+            if calls is None or calls and not (
+                trusted
+                and trusted_accessors.python_calls_trusted(path, name, code_key, held, at, trusted, root, declared=by_position)
+            ):
+                return ""
+            for found in reached().hand_offs(path, text, name, at, True):
+                if trusted and trusted_accessors.python_hand_off_trusted(path, found.accessors, trusted, root):
+                    continue
+                if profile.hand_off_site(path, found.accessors, name, code_key, held, at, declared=by_position)[0]:
+                    return ""
+            return _DECLARE_POSITION.format(name=f"+{name}" if reads_as_negative(name) else name)
+
         for root in roots:
             version, texts = read[root]
             profile = profiles.get((language, root, version))
@@ -2232,6 +2322,8 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                 profile = profiles[(language, root, version)] = make(root)
             for name in spelled:
                 at = frozenset({positions[name]}) if name in positions else default
+                written_out = language == "python" and (name in positions or name in config.first_argument_accessors)
+                declared = {"declared": by_position} if written_out else {}
                 # Judge the declarations first: a call is refused only for a failing
                 # declaration of its context that its program can load, so a file none of
                 # them is visible from is never read, and an accessor with none never is.
@@ -2262,24 +2354,19 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                         continue
                     opaque: list[str] = []
                     held: frozenset[str] = frozenset()
-                    calls = profile.key_calls(path, name, code_key, frozenset(), at, opaque)
+                    calls = profile.key_calls(path, name, code_key, frozenset(), at, opaque, **declared)
                     if calls is not None and opaque:
                         # A name handed as the key: only the flag's constants say whether it holds it.
-                        if constant_sources is None:
-                            constant_sources = [pair for r in roots for pair in read[r][1]]
-                            extra = tuple(x for x in _KEY_CONSTANT_SUFFIXES[language] if x not in suffixes)
-                            if extra:
-                                constant_sources += _language_sources_list(roots, extra)
-                        held = frozenset(key_holders_among(constant_sources, code_key, opaque, held_cache))
+                        held = frozenset(key_holders_among(files_with_constants(), code_key, opaque, held_cache))
                         if held:
-                            calls = profile.key_calls(path, name, code_key, held, at)
+                            calls = profile.key_calls(path, name, code_key, held, at, **declared)
                     holders[path] = held
                     if calls is not None and not calls:
                         continue
                     if calls is None and called is not None and not called.search(text):
                         continue  # a file that does not parse, but spells no call of the name
                     if trusted and language == "python" and trusted_accessors.python_calls_trusted(
-                        path, name, code_key, held, at, trusted, root
+                        path, name, code_key, held, at, trusted, root, **declared
                     ):
                         continue  # every key call is one of the customer's trusted accessors
                     spelled_with = held
@@ -2304,19 +2391,12 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                             flag_key=code_key,
                         )
                         if finding is not None:
-                            refuse(path, name, finding)
+                            refuse(path, name, finding, hint=way_out(path, text, name, held, at))
                             break
                 if language != "python" or reasons:
                     continue  # (a flag already refused is not searched further)
                 # The key also reaches a call inside another value: a dictionary's entry, a
                 # `partial`, a splat, a `parametrize` list.
-                if reach is None:
-                    reach = python_key_reach.Reach(
-                        [pair for r in roots for pair in read[r][1]],
-                        code_key,
-                        frozenset(spelled),
-                        lambda p, judge=profile: judge.is_test(p, root_of(p)),
-                    )
                 for path, text in [(p, t) for p, t in texts if name in t and word.search(t)]:
                     if path in reasons or root_of(path) != root or not os.path.exists(path):
                         continue
@@ -2324,11 +2404,11 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                     context = failing["test" if test_caller else "production"]
                     if not unparsed and not any(profile.visible(path, d) for d in context):
                         continue
-                    for hand_off in reach.hand_offs(path, text, name, at):
+                    for hand_off in reached().hand_offs(path, text, name, at, written_out):
                         if trusted and trusted_accessors.python_hand_off_trusted(path, hand_off.accessors, trusted, root):
                             continue
                         left, arities, kinds = profile.hand_off_site(
-                            path, hand_off.accessors, name, code_key, holders.get(path, frozenset()), at
+                            path, hand_off.accessors, name, code_key, holders.get(path, frozenset()), at, **declared
                         )
                         if not left:
                             continue  # a call the loop above judged
@@ -2338,7 +2418,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                             version=(version, kinds), receivers=lambda k=kinds: k, flag_key=code_key,
                         )
                         if finding is not None:
-                            refuse(path, name, finding, hand_off)
+                            refuse(path, name, finding, hand_off, way_out(path, text, name, holders.get(path, frozenset()), at))
                             break
     if not reasons:
         return
@@ -2521,32 +2601,81 @@ def _run_plan(
     return outcomes
 
 
+def _leaving_accessor_tests(
+    run: Callable[[list[str]], TransformOutcome], directory: str, language: str, files: list[str], code_key: str, config: Config
+) -> TransformOutcome:
+    """``run(files)``, and where it is refused over a Python trusted accessor's own tests, again
+    without the files that refused: they hand the accessor the key as test data, and the
+    accessor stays. Such a file is left as written and listed. A run that succeeds is not
+    touched, and the refusal stands unless the second run stores the flag in an attribute
+    (:mod:`flag_cleanup.python_stored_attributes`) and leaves those files as they were."""
+    left: list[str] = []
+    first: UnsafeRewriteError | None = None
+    before: dict[str, bytes] = {}
+    while True:
+        kept = [f for f in files if f not in left]
+        try:
+            outcome = run(kept) if kept else TransformOutcome("")
+            break
+        except UnsafeRewriteError as error:
+            refused = {os.path.realpath(p) for p in error.refused}
+            own = {
+                f: relied for f in files
+                if language == "python" and f not in left and os.path.realpath(f) in refused
+                and (relied := python_stored_attributes.own_tests(f, directory, code_key, frozenset(config.trusted_accessors)))
+                is not None
+            }
+            if not own:
+                raise first or error
+            first = first or error
+            left += own
+            before.update({p: Path(p).read_bytes() for f, relied in own.items() for p in (f, *relied)})
+    if first is None:
+        return outcome
+    module = python_stored_attributes
+    if not any(kind == module.STORED_KIND for _, kind, _ in outcome.bindings) or any(
+        Path(f).read_bytes() != text for f, text in before.items()
+    ):
+        raise first
+    rows = tuple((os.path.relpath(f, directory), module.OWN_TESTS_KIND, "") for f in left)
+    listed = {path for path, kind, _ in outcome.bindings if kind == module.TEST_KIND}
+    rows += tuple(
+        (path, module.TEST_KIND, module.key_lines(before[f].decode(), code_key))
+        for f in left if (path := os.path.relpath(f, directory)) not in listed
+    )
+    return replace(outcome, bindings=outcome.bindings + rows)
+
+
 def _run_passes(plan, candidate, config, known_flag_keys, entries, code_key, flag_default, reads, qualify, outcomes) -> None:
     """The passes of :func:`_run_plan`, appending to ``outcomes``."""
     for directory, language, files in plan:
         if not files:
             continue
-        outcome = transform_flag(
-            directory,
-            language,
-            code_key,
-            candidate.treatment,
-            paths=files,
-            accessors=config.accessors,
-            known_flag_keys=known_flag_keys,
-            gates=config.gates,
-            inline_wrappers=config.inline_wrappers,
-            flag_default=flag_default,
-            read_elsewhere=any(d == directory and lang != language for d, lang in reads),
-            entries=entries,
-            key_positions=config.key_positions,
-            code_keys=config.code_keys(),
-            flag_maps=config.flag_maps,
-            negated_accessors=config.negated_accessors,
-            member_accessors=config.member_accessors,
-            ready_members=config.ready_members,
-            languages=tuple(config.languages),
-        )
+
+        def run(paths: list[str], directory: str = directory, language: str = language) -> TransformOutcome:
+            return transform_flag(
+                directory,
+                language,
+                code_key,
+                candidate.treatment,
+                paths=paths,
+                accessors=config.accessors,
+                known_flag_keys=known_flag_keys,
+                gates=config.gates,
+                inline_wrappers=config.inline_wrappers,
+                flag_default=flag_default,
+                read_elsewhere=any(d == directory and lang != language for d, lang in reads),
+                entries=entries,
+                key_positions=config.key_positions,
+                code_keys=config.code_keys(),
+                flag_maps=config.flag_maps,
+                negated_accessors=config.negated_accessors,
+                member_accessors=config.member_accessors,
+                ready_members=config.ready_members,
+                languages=tuple(config.languages),
+            )
+
+        outcome = _leaving_accessor_tests(run, directory, language, files, code_key, config)
         outcomes.append(
             replace(
                 outcome,

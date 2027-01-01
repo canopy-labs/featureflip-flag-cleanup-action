@@ -405,6 +405,35 @@ class Resolver:
         return ((found[0], (*found[1], *steps)), "") if found is not None else (None, why)
 
 
+def entry_for(files: ts_scope.Files, path: str, callee: Node, name: str) -> str | None:
+    """The entry that would trust this read, for a refusal to name, or ``None``:
+    where the read leads, spelled as the input takes it, and only when
+    :class:`Resolver` accepts that spelling."""
+    file = files.file(path)
+    if file is None:
+        return None
+    resolver = Resolver(files.repo_dir, files, ())
+    origin, _why = resolver._origin(callee, file, 0)
+    if origin is None and callee.type == "member_expression":
+        ref = files.static_type(callee.child_by_field_name("object"), file)
+        if ref is not None and not ref.static:
+            origin = str(Path(ref.path).resolve()), (ref.name, name)
+    if origin is None or not origin[1] or origin[1][-1] != name:
+        return None
+    try:
+        module = Path(origin[0]).relative_to(Path(resolver.root).resolve())
+    except ValueError:
+        return None
+    spelled = ".".join(origin[1]).replace(".()", "()")
+    for stem in (module.with_suffix(""), module):
+        entry = f"{stem.as_posix()}#{spelled}"
+        if accessor(entry) == name:
+            tried = Resolver(files.repo_dir, files, (entry,))
+            if tried.entries and not tried.missing and tried.entries[0].origin == origin:
+                return entry
+    return None
+
+
 # --- syntax ----------------------------------------------------------------------
 
 

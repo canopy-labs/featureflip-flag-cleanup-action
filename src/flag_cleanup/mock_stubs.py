@@ -74,17 +74,18 @@ keeps the wrapper.
 
 from __future__ import annotations
 
+import bisect
 import functools
 import os
 import re
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping
 
 from tree_sitter import Node
 
-from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, jvm_reach, jvm_setup_tests, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
+from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, jvm_reach, jvm_setup_tests, key_const, kotlin_sentinel, php_pennant_tests, ruby_cuts, ruby_flag_reach, ruby_made_tests, rule_synthesis, syntax, ts_syntax, ts_tests, unused
 from flag_cleanup.key_const import (
     _CSHARP_FLAG_READ_CALLEES,
     _DART_FLAG_READ_CALLEES,
@@ -96,6 +97,9 @@ from flag_cleanup.key_const import (
     _RUBY_FLAG_READ_CALLEES,
     _TS_FLAG_READ_CALLEES,
 )
+
+if TYPE_CHECKING:
+    from flag_cleanup.python_pin_keys import PinKeys
 
 #: What a removal is reported as. ``test`` carries the test's name.
 STUB, VERIFICATION, TEST = "stub", "verification", "test"
@@ -156,6 +160,12 @@ KEY_MODULE_MOCK = "key module mock"
 #: like :data:`KEY_MODULE_MOCK`, in the same section of the pull request.
 #: Carries a :class:`MockedModule`.
 ACCESSOR_MODULE_MOCK = "accessor module mock"
+#: A TS/JS test that uses the shared flag client only with other flags' keys
+#: (:mod:`flag_cleanup.ts_other_keys`); a :class:`MockedModule` without a
+#: module, whose line is the first use. For a setup file, or a helper one
+#: loads, the module is :data:`BEFORE_EVERY_TEST`.
+OTHER_FLAGS_TEST = "test of other flags"
+BEFORE_EVERY_TEST = "setup"
 
 #: Characters a line of text shown in a log or a pull request must not hold:
 #: C0 and C1 controls (CR and LF end a GitHub Actions workflow command's line,
@@ -769,6 +779,8 @@ def _ruby_test(node: Node, data: bytes) -> str | None:
     if node.type == "method":
         name = node.child_by_field_name("name")
         return _text(name, data) if name is not None and _text(name, data).startswith("test_") else None
+    if (made := ruby_made_tests.name_of(node)) is not None:
+        return made
     callee = _ruby_callee(node, data)
     if callee in _RUBY_GROUP_CALLEES:
         ancestor = node.parent
@@ -819,10 +831,18 @@ def _in_php_spec(method: Node, data: bytes) -> bool:
     return owner is not None and owner.start_byte in _php_spec_classes(data)
 
 
+def _chain_root(call: Node) -> Node:
+    """The call a chain of method calls starts with."""
+    while call.type == "member_call_expression" and call.child_by_field_name("object") is not None:
+        call = call.child_by_field_name("object")
+    return call
+
+
 def _php_test(node: Node, data: bytes) -> str | None:
     """A PHPUnit method, by its name, a ``#[Test]`` or a ``@test`` docblock, a
     PhpSpec example (``it_…``/``its_…`` in a :func:`_in_php_spec` class), or a Pest
-    ``it("…", …)`` or ``test("…", …)``."""
+    ``it("…", …)`` or ``test("…", …)``, whatever is chained to it
+    (``->with([…])``, ``->group('x')``)."""
     if node.type == "method_declaration":
         name = _text(node.child_by_field_name("name"), data)
         attributes = [c for c in node.children if c.type == "attribute_list"]
@@ -834,7 +854,7 @@ def _php_test(node: Node, data: bytes) -> str | None:
         return name if name.startswith("test") or marked or example else None
     if node.type != "expression_statement" or not node.named_children:
         return None
-    call = node.named_children[0]
+    call = _chain_root(node.named_children[0])
     if call.type != "function_call_expression":
         return None
     callee = call.child_by_field_name("function")
@@ -1400,7 +1420,7 @@ _PENNANT_VALUES = {"activate": "true", "deactivate": "false", "enable": "true", 
 
 #: A Flipper write of the key: ``Flipper.enable(:k)``, ``Flipper[:k].disable``.
 _FLIPPER = r"(?:::)?Flipper"
-_FLIPPER_WRITE = re.compile(rf"{_FLIPPER}\s*(?:\.\s*(?:enable|disable)\w*\b|\[)")
+_FLIPPER_WRITE = re.compile(rf"{_FLIPPER}\s*(?:\[[^\]]*\]\s*)?\.\s*(?:enable|disable)(?:_\w+)?(?![\w?])")
 
 
 def _ruby_key(flag_key: str, consts: Iterable[str]) -> str:
@@ -1466,7 +1486,7 @@ def _ruby_hook_of(statement: Node, data: bytes) -> Node | None:
     if body is None or body.parent is None:
         return None
     holder = body.parent
-    hook = holder.parent if holder.type in ("do_block", "block") else holder
+    hook = body if body.type == "method" else holder.parent if holder.type in ("do_block", "block") else holder
     if hook.type == "call" and _ruby_callee(hook, data) in _RUBY_BEFORE_HOOKS:
         pass
     elif not (hook.type == "method" and _text(hook.child_by_field_name("name"), data) == "setup"):
@@ -1516,11 +1536,12 @@ def _ruby_pin_spans(pins: list[Node], data: bytes) -> list[tuple[int, int]]:
 
 
 def _ruby_pinned_hooks(
-    statements: list[Node], data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool
+    statements: list[Node], data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool,
+    reach: ruby_flag_reach.Reach,
 ) -> tuple[list[Node], list[tuple[int, int, Removal]]]:
     """``(statements decided here, spans)`` for the pins of the REMOVED value
     in a before-hook no test encloses: every test it governs runs the removed
-    branch and goes, except one that pins the kept value itself, and the pin
+    branch and goes, except one that may run the kept value, and the pin
     goes with them (the hook too, once nothing else is in it). A hook pinning
     the kept value is the ordinary path's; one pinning both, or anything it
     cannot read, is left."""
@@ -1531,7 +1552,6 @@ def _ruby_pinned_hooks(
             continue
         kind, value, _ = _recognise(_text(statement, data), patterns)
         hooks.setdefault(hook.id, (hook, []))[1].append((statement, kind, value))
-    kept = "true" if treatment else "false"
     decided: list[Node] = []
     spans: list[tuple[int, int, Removal]] = []
     for hook, pins in hooks.values():
@@ -1543,12 +1563,14 @@ def _ruby_pinned_hooks(
                 s for s in statements
                 if test.start_byte <= s.start_byte and s.end_byte <= test.end_byte
             ]
-            if any(_recognise(_text(s, data), patterns)[1] == kept for s in own):
+            if reach.may_keep(test):
                 continue
             decided += own
             spans.append((_with_leading_comments(test, data), test.end_byte, Removal(TEST, _ruby_test(test, data) or "")))
-        body = [c for c in (hook.child_by_field_name("body") or _ruby_block_body(hook)).named_children if c.type != "comment"] if (hook.child_by_field_name("body") or _ruby_block_body(hook)) is not None else []
-        if len(body) == len(pins):
+        held = hook.child_by_field_name("body") or _ruby_block_body(hook)
+        body = [c for c in held.named_children if c.type != "comment"] if held is not None else []
+        # `def setup = Flipper.enable(:k)` has the call itself for a body.
+        if len(body) == len(pins) or held is not None and held.id == pins[0][0].id:
             spans.append((_with_leading_comments(hook, data), hook.end_byte, Removal(STUB, " ".join(_text(pins[0][0], data).split()))))
         else:
             lines = [s for s, _, _ in pins]
@@ -1566,97 +1588,134 @@ def _ruby_block_body(call: Node) -> Node | None:
     return next((c for c in block.named_children if c.type in ("body_statement", "block_body")), None)
 
 
-def ruby_left_pins(
-    source: str, flag_key: str, treatment: bool, accessors: tuple[str, ...], spellings: tuple[str, ...]
-) -> tuple[list[str], list[str]]:
-    """``(pins, tests)`` of one Ruby spec that the removal does not clean up,
-    for the pull request to name: under a ``before`` of the removed value, a
-    group with a test pinning the kept one is left whole when it is the hook's
-    own or sits below it. ``tests`` are its examples with no pin of the kept
-    value around them, ``pins`` the hooks of a nested group, which stay in the
-    file. Reads only; nothing here edits."""
-    reads = "|".join(re.escape(n) for n in sorted(_RUBY_FLAG_READ_CALLEES | set(accessors), key=len, reverse=True))
-    profile = _PROFILES["ruby"]
-    data = source.encode("utf-8")
-    root = profile.parse(source, "ruby")
-    consts = [k.name for k in key_const.key_consts(root, data, "ruby", flag_key)]
-    key = _ruby_key(flag_key, [*consts, *spellings])
-    symbol = rf"(?::(?:{reads})|['\"](?:{reads})['\"])"
-    mention = re.compile(
-        rf"{_FLIPPER}\s*(?:\.\s*\w+\s*\(?\s*{key}|\[\s*{key})"
-        rf"|\b(?:receive|have_received|stubs|expects)\(\s*{symbol}\s*\)[\s\S]*?{key}"
-    )
-    if not mention.search(source):
-        return [], []
-    patterns = [(kind, re.compile(p)) for kind, p in _flipper_patterns(key, reads)]
+#: No statement that sets the flag is longer: a call that is holds other code in its block.
+_RUBY_WRITE_LENGTH = 1000
+#: What one spells, whichever way it is written.
+_RUBY_WRITE_WORD = re.compile(rb"enable|disable|receive|stubs|expects")
+
+
+def _ruby_reach(root: Node, data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool) -> ruby_flag_reach.Reach:
+    """Which examples each write of the flag may reach, wherever in the file it is written."""
+    return ruby_flag_reach.Reach(root, _ruby_writes(root, data, patterns, treatment))
+
+
+def _ruby_writes(
+    root: Node, data: bytes, patterns: list[tuple[str, re.Pattern[str]]], treatment: bool
+) -> list[tuple[Node, bool]]:
+    """Each write of the flag, in order, and whether it is of the kept value."""
     kept = "true" if treatment else "false"
-    removed = "false" if treatment else "true"
+    writes: list[tuple[Node, bool]] = []
+    end = 0  # of the last write: an outer call comes before those in it
+    for node in _walk(root):
+        if node.type != "call" or node.end_byte <= end or node.end_byte - node.start_byte > _RUBY_WRITE_LENGTH:
+            continue
+        if _RUBY_WRITE_WORD.search(data, node.start_byte, node.end_byte):
+            kind, value, _ = _recognise(_text(node, data), patterns)
+            if kind == STUB and value is not None:
+                writes.append((node, value == kept))
+                end = node.end_byte
+    return writes
 
-    def own_group(statement: Node) -> Node | None:
-        """The group ``statement`` is written in, when no example holds it."""
-        test = _enclosing_test(statement, profile, data)[0]
-        return test if test is not None and _ruby_callee(test, data) in _RUBY_GROUP_CALLEES else None
 
-    values: list[tuple[Node, str]] = []
-    for statement in _statements(root, data, profile, lambda text: mention.search(text) is not None):
-        kind, value, _ = _recognise(_text(statement, data), patterns)
-        if kind == STUB and value is not None:
-            values.append((statement, value))
-    # A write after a test's code, or in an after-hook, is a reset. One written
-    # in a group but in none of its examples (a hook, a `let!`, a helper) sets
-    # the flag for them, wherever in its body it sits.
-    keeping = [
-        s for s, v in values
-        if v == kept and (
-            _ruby_enclosing_hook(s, data, direct=True) is not None
-            or not _in_ruby_after_hook(s, data) and (own_group(s) is not None or not _ruby_trailing_reset(s, data))
+def _ruby_titles(node: Node, data: bytes) -> tuple[str, ...]:
+    """The titles of the groups around a test and its own, which tell it from
+    one of the same title in another group."""
+    found = [_ruby_title(node, data)]
+    while (node := node.parent) is not None:
+        if _ruby_callee(node, data) in _RUBY_GROUP_CALLEES:
+            found.insert(0, _ruby_test(node, data) or "")
+    return tuple(found)
+
+
+#: More examples than this under one hook are listed as one.
+_RUBY_LISTED_TESTS = 5
+
+
+def _ruby_title(node: Node, data: bytes) -> str:
+    """What the pull request calls a test: its title, else its first line."""
+    title = _ruby_test(node, data)
+    # One without a title is known by its code.
+    return title if title and title != _ruby_callee(node, data) else _text(node, data).split("\n")[0].strip()
+
+
+def ruby_left_pins(
+    source: str, flag_key: str, treatment: bool, accessors: tuple[str, ...], spellings: tuple[str, ...],
+    now: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """``(pins, tests, groups)`` of one Ruby spec that the removal does not
+    clean up, for the pull request to name: ``tests`` are the examples left in
+    the file that may have run with the removed value, ``pins`` the writes of
+    it that stay in a hook, a ``let`` or a helper. More than a handful of tests
+    under one hook that do not name the flag are one entry of ``groups``, with
+    their lines in ``now``, the file as the run leaves it. Reads only."""
+    found = _flipper_statements(source, flag_key, accessors, spellings)
+    if found is None:
+        return [], [], []
+    root, data, _, patterns = found
+    reach = _ruby_reach(root, data, patterns, treatment)
+    left, _ = _resolve_found(source, found, reach, treatment)
+    # A definition of several tests that is there at the end refuses the flag when it loses.
+    judged = _RubyJudged(found, treatment) if "define_method" in source else None
+    listed = [
+        (e, _ruby_titles(e, data)) for e in reach.examples
+        if reach.names_itself(e) and reach.may_lose(e) and (judged is None or not ruby_made_tests.many(e) or judged.level(e) == REFUSES)
+    ]
+    here = _ruby_titled(left, {titles[-1] for _, titles in listed})
+    names = re.compile("|".join(rf"(?<![\w?!]){re.escape(s)}(?![\w?!])" for s in {flag_key, *spellings}))
+    tests: list[str] = []
+    grouped: dict[int, tuple[Node, list[tuple[str, ...]]]] = {}
+    for example, titles in listed:
+        if titles not in here or now is not None and titles[-1] not in now:
+            continue
+        group = reach.group_of(example)
+        if group is None or names.search(_text(example, data)):
+            tests.append(titles[-1])
+        else:
+            grouped.setdefault(group.id, (group, []))[1].append(titles)
+    many = [(group, held) for group, held in grouped.values() if len(held) > _RUBY_LISTED_TESTS]
+    tests += [titles[-1] for _, held in grouped.values() if len(held) <= _RUBY_LISTED_TESTS for titles in held]
+    lines = _ruby_titled(left if now is None else now, {t[-1] for _, held in many for t in held}) if many else {}
+    groups = [_ruby_group_entry(group, held, data, lines) for group, held in many]
+    pins = [
+        " ".join(_text(s, data).split()) for s in reach.shared
+        if not (
+            (hook := _ruby_hook_of(s, data)) is not None and not ruby_cuts.stays(hook)
+            or _ruby_enclosing_hook(s, data, direct=True) and _ruby_trailing_reset(s, data)
         )
     ]
-
-    def holds(node: Node) -> bool:
-        return any(node.start_byte <= s.start_byte and s.end_byte <= node.end_byte for s in keeping)
-
-    def red(group: Node) -> list[str]:
-        """The examples of ``group`` no pin of the kept value reaches."""
-        if any(own_group(s) == group for s in keeping):
-            return []
-        found: list[str] = []
-        for test in _ruby_governed_tests_of(group, data):
-            if _ruby_callee(test, data) in _RUBY_GROUP_CALLEES:
-                found += red(test)
-            elif not holds(test):
-                found.append(_ruby_test(test, data) or "")
-        return found
-
-    pins: list[str] = []
-    tests: list[str] = []
-    for statement, value in values:
-        hook = _ruby_enclosing_hook(statement, data, direct=True)
-        if value != removed or hook is None:
-            continue
-        group = _enclosing_test(hook[0], profile, data)[0]
-        if group is not None:
-            if _ruby_callee(group, data) in _RUBY_GROUP_CALLEES and holds(group):
-                pins.append(" ".join(_text(statement, data).split()))
-                tests += red(group)
-            continue
-        for test in _ruby_governed_tests(hook[0], data):
-            if _ruby_callee(test, data) in _RUBY_GROUP_CALLEES and holds(test):
-                tests += red(test)
-    return list(dict.fromkeys(pins)), list(dict.fromkeys(tests))
+    remaining = " ".join(left.split())
+    return [p for p in dict.fromkeys(pins) if p in remaining], list(dict.fromkeys(tests)), groups
 
 
-def _ruby_governed_tests_of(group: Node, data: bytes) -> list[Node]:
-    """The outermost tests inside the group ``group``."""
-    found: list[Node] = []
-    stack = list(group.children)
-    while stack:
-        node = stack.pop(0)
-        if _ruby_test(node, data) is not None:
-            found.append(node)
-            continue
-        stack = list(node.children) + stack
+#: The nodes a test can be; an example an unknown macro defines can be a bare name.
+_RUBY_TEST_NODES = frozenset({"call", "method", "identifier"})
+
+
+def _ruby_titled(source: str, wanted: set[str]) -> dict[tuple[str, ...], tuple[int, int]]:
+    """The first and the last line of each test of ``source`` titled one of ``wanted``, by
+    :func:`_ruby_titles`."""
+    if not wanted:
+        return {}
+    data = source.encode("utf-8")
+    found: dict[tuple[str, ...], tuple[int, int]] = {}
+    for node in _walk(_PROFILES["ruby"].parse(source, "ruby")):
+        if node.type in _RUBY_TEST_NODES and _ruby_title(node, data) in wanted:
+            first, last = found.get(titles := _ruby_titles(node, data), (node.start_point[0] + 1, 0))
+            found[titles] = min(first, node.start_point[0] + 1), max(last, node.end_point[0] + 1)
     return found
+
+
+def _ruby_group_entry(
+    group: Node, tests: list[tuple[str, ...]], data: bytes, lines: dict[tuple[str, ...], tuple[int, int]]
+) -> str:
+    """``30 tests in "with the banner", lines 12-340``."""
+    arguments = group.child_by_field_name("arguments")
+    name = group.child_by_field_name("name") or (arguments.named_children[0] if arguments is not None and arguments.named_children else None)
+    where = f" in {_text(name, data)}" if name is not None else ""
+    found = [lines[titles] for titles in tests if titles in lines]
+    if not found:
+        return f"{len(tests)} tests{where}"
+    return f"{len(tests)} tests{where}, lines {min(f for f, _ in found)}-{max(e for _, e in found)}"
 
 
 def _ruby_enclosing_hook(statement: Node, data: bytes, direct: bool = False):
@@ -1666,7 +1725,7 @@ def _ruby_enclosing_hook(statement: Node, data: bytes, direct: bool = False):
     if body is None or body.parent is None:
         return None
     holder = body.parent
-    hook = holder.parent if holder.type in ("do_block", "block") else holder
+    hook = body if body.type == "method" else holder.parent if holder.type in ("do_block", "block") else holder
     if not (
         hook.type == "call" and _ruby_callee(hook, data) in _RUBY_BEFORE_HOOKS
         or hook.type == "method" and _text(hook.child_by_field_name("name"), data) == "setup"
@@ -1691,10 +1750,15 @@ def _ruby_write_elsewhere(statement: Node, data: bytes) -> bool:
         return False
     if holder.type in ("block", "do_block"):
         call = holder.parent
+        if call is not None and call.parent is not None and call.parent.type == "argument_list":
+            # `define_method(:test_a, -> { … })`
+            made = call.parent.parent
+            call = made if made is not None and ruby_made_tests.makes_test(made) else call
         return not (
             call is not None
             and (
                 _ruby_test(call, data) is not None
+                or ruby_made_tests.many(call)
                 or _ruby_callee(call, data) in _RUBY_WRITE_HOLDERS | _RUBY_GROUP_CALLEES
             )
         )
@@ -1711,9 +1775,271 @@ def _resolve_flipper(
     ``enable``/``disable`` of the key, and a stub of a read callee answering
     for the key (``allow(Flipper).to receive(:enabled?).with(:k, u).and_return(true)``).
     A Flipper write after the test's code is its reset, and goes either way."""
-    reads = "|".join(re.escape(n) for n in sorted(_RUBY_FLAG_READ_CALLEES | set(accessors), key=len, reverse=True))
-    if "Flipper" not in source and not re.search(rf"\b(?:receive|stubs|expects|have_received)\(\s*:", source):
+    found = _flipper_statements(source, flag_key, accessors, key_texts)
+    if found is None:
         return source, []
+    root, data, _, patterns = found
+    return _resolve_found(source, found, _ruby_reach(root, data, patterns, treatment), treatment)
+
+
+def _resolve_found(
+    source: str, found: tuple[Node, bytes, list[Node], list[tuple[str, re.Pattern[str]]]], reach: ruby_flag_reach.Reach, treatment: bool
+) -> tuple[str, list[Removal]]:
+    root, data, statements, patterns = found
+    decided, extra = _ruby_pinned_hooks(_ruby_decidable(statements), data, patterns, treatment, reach)
+    held = {s.id for s in decided}
+    statements = [s for s in statements if s.id not in held]
+    return _apply(
+        source, "ruby", _PROFILES["ruby"], root, data, statements, patterns, treatment, extra, keeps=reach.may_keep
+    )
+
+
+def _ruby_decidable(statements: list[Node]) -> list[Node]:
+    # `def setup = Flipper.enable(:k)`: the body is no statement of a block.
+    alone = [
+        body for s in statements
+        if s.type == "method" and (body := s.child_by_field_name("body")) is not None and body.type == "call"
+    ]
+    return [*statements, *alone]
+
+
+def ruby_run_time_tests(
+    source: str, now: str, flag_key: str, treatment: bool, accessors: tuple[str, ...], spellings: tuple[str, ...]
+) -> tuple[str | None, list[str]]:
+    """What a Ruby test file says of the tests it makes under names put together at run time
+    (:mod:`flag_cleanup.ruby_made_tests`): ``(why the flag is refused, rows)``. Reads only.
+
+    Every definition in ``now``, the file as the run leaves it, is asked whether a line that sets
+    the removed value is in it or runs before it: one that is gone cannot fail, and one that is
+    there cannot be missed. ``source``, the file as the customer had it, adds the two things the run
+    took away: a ``setup`` pin it deleted with the tests it belonged to, and a line setting the kept
+    value after the removed one."""
+    if "define_method" not in now:
+        return None, []
+    before = _flipper_statements(source, flag_key, accessors, spellings)
+    if before is None:
+        return None, []
+    judged = _RubyJudged(before, treatment)
+    after = _flipper_statements(now, flag_key, accessors, spellings)
+    left = _RubyJudged(after, treatment) if after is not None else None
+    root = after[0] if after is not None else _PROFILES["ruby"].parse(now, "ruby")
+    made = left.made if left is not None else _ruby_made(root)
+    if not made:
+        return None, []
+    originals = _ruby_originals(made, left.writes if left is not None else [], judged)
+    # The customer's file again, with some of its lines: those of a `setup` the run deleted, and
+    # those in none of these definitions.
+    hooks = _ruby_hook_pins_taken(before, treatment)
+    taken = _RubyJudged(before, treatment, {h.id for h in hooks}) if hooks else None
+    outside: _RubyJudged | None = None
+    lost_of: dict[int, list[Node]] = {}  # (many a definition reads the same as others)
+    refused: list[tuple[int, str]] = []
+    unread: dict[tuple[int | None, str], tuple[Node | None, list[Node]]] = {}
+    for node in made:
+        were = originals[node.id]
+        if id(were) not in lost_of:
+            lost_of[id(were)] = [o for o in were if judged.level(o)]
+        lost = lost_of[id(were)]
+        if were and not lost:
+            continue
+        level = left.level(node) if left is not None else NOTHING
+        if level and were and not left.sets_itself(node):
+            # By a hook, whose line of the kept value the run may have taken.
+            if outside is None:
+                spans = [(m.start_byte, m.end_byte) for m in judged.made]
+                outside = _RubyJudged(before, treatment, {
+                    w.id for w in judged.writes if not any(start <= w.start_byte < end for start, end in spans)
+                })
+            level = max(outside.level(o) for o in lost)
+        if taken is not None and lost:
+            level = max(level, *(taken.level(o) for o in lost))
+        if were:
+            level = min(level, max(judged.level(o) for o in lost))
+        if not level:
+            continue
+        if ruby_made_tests.many(node) and level == REFUSES:
+            refused.append(((lost or [node])[0].start_point[0] + 1, " ".join(ruby_made_tests.written(node).split())))
+        else:
+            group = ruby_made_tests.class_of(node)
+            runs = judged.run_by((lost or [node])[0]) if level == LISTS else ""
+            unread.setdefault((group.id if group is not None else None, runs), (group, []))[1].append(node)
+    reason = None
+    if refused:
+        line, name = min(refused)
+        reason = (
+            f"line {line} makes tests with names put together at run time (`define_method({name})`), and one may run with "
+            "the value this removal rules out and fail afterwards; write them out with their names, or delete them, first"
+        )
+    rows: list[str] = []
+    for (_, runs), (group, nodes) in unread.items():
+        by = f", which {runs} too" if runs else ""
+        if len(nodes) > _RUBY_LISTED_TESTS:
+            name = group.child_by_field_name("name") if group is not None else None
+            where = f" in {name.text.decode('utf-8', 'replace')}" if name is not None else ""
+            rows.append(
+                f"{len(nodes)} `define_method` calls{where}, lines {nodes[0].start_point[0] + 1}-{nodes[-1].end_point[0] + 1}{by}"
+            )
+        else:
+            rows += [
+                f"line {n.start_point[0] + 1}, `define_method({' '.join(ruby_made_tests.written(n).split())})`{by}" for n in nodes
+            ]
+    return reason, rows
+
+
+def _ruby_made(root: Node) -> list[Node]:
+    return [n for n in _walk(root) if n.type == "call" and (ruby_made_tests.many(n) or ruby_made_tests.unread(n))]
+
+
+#: How sure it is that a definition runs with the removed value: not at all, enough for a row (a
+#: line sets the kept value after it, but may never run or come too late, or only a class built on
+#: its own sets the removed one), or enough to refuse the flag.
+NOTHING, LISTS, REFUSES = range(3)
+
+
+class _RubyJudged:
+    """The definitions of one text whose tests have names put together at run time, and how sure it
+    is that they run with the removed value. ``only``: of the writes of that value, those with these ids."""
+
+    def __init__(
+        self, found: tuple[Node, bytes, list[Node], list[tuple[str, re.Pattern[str]]]], treatment: bool,
+        only: set[int] | None = None,
+    ) -> None:
+        root, data, _, patterns = found
+        writes = _ruby_writes(root, data, patterns, treatment)
+        self.writes = [w for w, _ in writes]
+        self.made = _ruby_made(root)
+        self._answers: dict[int, int] = {}
+        self._root = root
+        self._counted = [(w, kept) for w, kept in writes if kept or only is None or w.id in only]
+        self._reach = ruby_flag_reach.Reach(root, self._counted, judged=True) if self.made else None
+        self._within: dict[int, ruby_flag_reach.Reach] = {}
+
+    def level(self, node: Node) -> int:
+        if node.id not in self._answers:
+            if self._may_lose(node, False):
+                self._answers[node.id] = REFUSES if self._reach.ends_lost(node) and not self._set_again(node) else LISTS
+            else:
+                self._answers[node.id] = LISTS if self._may_lose(node, True) or self.run_by(node) else NOTHING
+        return self._answers[node.id]
+
+    def sets_itself(self, node: Node) -> bool:
+        return self._reach is not None and self._reach.sets_itself(node)
+
+    def _set_again(self, node: Node) -> bool:
+        """Whether ``node`` sets the kept value, and does so after each line in it that sets the
+        removed one."""
+        held = [(w, kept) for w, kept in self._counted if node.start_byte <= w.start_byte < node.end_byte]
+        again = [w for w, kept in held if kept]
+        return bool(again) and all(
+            any(k.start_byte > w.start_byte and not ruby_flag_reach.either_or(w, k) for k in again)
+            for w, kept in held if not kept
+        )
+
+    def run_by(self, node: Node) -> str:
+        """The class built on that of ``node`` which runs it with the removed value, and how many
+        more do; empty when none does."""
+        own = ruby_made_tests.class_of(node)
+        found = [
+            _text_of(c.child_by_field_name("name")) for c in self._setting
+            if self._reach is not None and own in self._reach.built_on(c) and self._as_run_in(c).may_lose(node, plain=True)
+        ]
+        return "" if not found else f"`{found[0]}` runs" if len(found) == 1 else f"`{found[0]}` and {len(found) - 1} more run"
+
+    def _may_lose(self, node: Node, plain: bool) -> bool:
+        if self._reach is None or not self._reach.may_lose(node, plain):
+            return False
+        # The hooks of a class do not run for one written in it.
+        own = ruby_made_tests.class_of(node)
+        return own is None or ruby_made_tests.class_of(own) is None or any(
+            own.start_byte <= w.start_byte < own.end_byte for w in self._reach.removed
+        )
+
+    @functools.cached_property
+    def _setting(self) -> list[Node]:
+        """The classes built on another that set the removed value outside their tests: they run
+        the tests of that one too."""
+        found: list[Node] = []
+        for write, kept in self._counted:
+            holder = None if kept else write.parent
+            while holder is not None and not (
+                holder.type == "method" and _text(holder.child_by_field_name("name"), holder.text or b"").startswith("test_")
+                or ruby_made_tests.may_make_test(holder)
+            ):
+                if holder.type == "class" and holder.child_by_field_name("superclass") is not None:
+                    if holder not in found:
+                        found.append(holder)
+                    break
+                holder = holder.parent
+        return found
+
+    def _as_run_in(self, group: Node) -> ruby_flag_reach.Reach:
+        if group.id not in self._within:
+            self._within[group.id] = ruby_flag_reach.Reach(self._root, self._counted, judged=True, runs_in=group)
+        return self._within[group.id]
+
+
+def _ruby_hook_pins_taken(
+    found: tuple[Node, bytes, list[Node], list[tuple[str, re.Pattern[str]]]], treatment: bool
+) -> list[Node]:
+    """The pins of the removed value in a ``setup`` or ``before`` that the run deletes, though a
+    definition under it stays."""
+    root, data, statements, patterns = found
+    pins = [s for s in _ruby_decidable(statements) if _ruby_hook_of(s, data) is not None]
+    decided, _ = _ruby_pinned_hooks(pins, data, patterns, treatment, _ruby_reach(root, data, patterns, treatment))
+    return [w for w, kept in _ruby_writes(root, data, patterns, treatment) if not kept and any(
+        d.start_byte <= w.start_byte and w.end_byte <= d.end_byte for d in decided
+    )]
+
+
+def _ruby_originals(made: list[Node], writes: list[Node], judged: _RubyJudged) -> dict[int, list[Node]]:
+    """For each definition of the finished file, those of the customer's it may be: of its class,
+    the ones that read the same but for the lines that set the flag, else those of its name, else
+    those of its body (a flag read in the name was folded), else those no other is."""
+    def told(node: Node, cuts: list[Node], starts: list[int]) -> tuple[tuple[str, ...], str, str]:
+        classes = []
+        holder = ruby_made_tests.class_of(node)
+        while holder is not None:
+            name = holder.child_by_field_name("name")
+            classes.append(name.text.decode("utf-8", "replace") if name is not None else "")
+            holder = ruby_made_tests.class_of(holder)
+        text, at = b"", node.start_byte
+        whole = node.text or b""
+        for cut in cuts[bisect.bisect_left(starts, node.start_byte) : bisect.bisect_left(starts, node.end_byte)]:
+            text += whole[at - node.start_byte : cut.start_byte - node.start_byte]
+            at = cut.end_byte
+        text += whole[at - node.start_byte :]
+        return tuple(classes), re.sub(r"[\s;]", "", ruby_made_tests.written(node)), re.sub(rb"[\s;]", b"", text).decode("utf-8", "replace")
+
+    was = [(o, told(o, judged.writes, [w.start_byte for w in judged.writes])) for o in judged.made]
+    now = [(n, told(n, writes, [w.start_byte for w in writes])) for n in made]
+    same: dict[tuple, list[Node]] = {}
+    named: dict[tuple, list[Node]] = {}
+    bodied: dict[tuple, list[Node]] = {}
+    inside: dict[tuple, list[Node]] = {}
+    texts, names = {k for _, k in now}, {k[:2] for _, k in now}
+
+    def body(key: tuple[tuple[str, ...], str, str]) -> tuple[tuple[str, ...], str]:
+        return key[0], key[2].replace(key[1], "", 1)
+
+    for o, key in was:
+        same.setdefault(key, []).append(o)
+        if key not in texts:
+            named.setdefault(key[:2], []).append(o)
+            bodied.setdefault(body(key), []).append(o)
+            if key[:2] not in names:
+                inside.setdefault(key[0], []).append(o)
+    none: list[Node] = []
+    return {n.id: same.get(k) or named.get(k[:2]) or bodied.get(body(k)) or inside.get(k[0], none) for n, k in now}
+
+
+def _flipper_statements(
+    source: str, flag_key: str, accessors: tuple[str, ...], key_texts: Iterable[str]
+) -> tuple[Node, bytes, list[Node], list[tuple[str, re.Pattern[str]]]] | None:
+    """``source`` parsed, its statements that name the flag in a write or a
+    stub, and the patterns that read them; ``None`` when it has none."""
+    reads = "|".join(re.escape(n) for n in sorted(_RUBY_FLAG_READ_CALLEES | set(accessors), key=len, reverse=True))
+    if "Flipper" not in source and not re.search(r"\b(?:receive|stubs|expects|have_received)\(\s*:", source):
+        return None
     profile = _PROFILES["ruby"]
     data = source.encode("utf-8")
     root = profile.parse(source, "ruby")
@@ -1725,13 +2051,10 @@ def _resolve_flipper(
         rf"|\b(?:receive|have_received|stubs|expects)\(\s*{symbol}\s*\)[\s\S]*?{key}"
     )
     if not mention.search(source):
-        return source, []
+        return None
     statements = _statements(root, data, profile, lambda text: mention.search(text) is not None)
     patterns = [(kind, re.compile(p)) for kind, p in _flipper_patterns(key, reads)]
-    decided, extra = _ruby_pinned_hooks(statements, data, patterns, treatment)
-    held = {s.id for s in decided}
-    statements = [s for s in statements if s.id not in held]
-    return _apply(source, "ruby", profile, root, data, statements, patterns, treatment, extra)
+    return root, data, statements, patterns
 
 
 #: The hooks that run around a test: test code, though no test. Pest's are
@@ -1754,13 +2077,14 @@ def _php_test_code(statement: Node, data: bytes) -> bool:
         if ancestor.type == "expression_statement" and ancestor.named_children:
             call = ancestor.named_children[0]
             callee = call.child_by_field_name("function") if call.type == "function_call_expression" else None
-            if callee is not None and _text(callee, data) in (_PEST_HOOKS | {"it", "test"}):
+            if (callee is not None and _text(callee, data) in _PEST_HOOKS) or _php_test(ancestor, data) is not None:
                 return True
         if ancestor.type == "method_declaration":
             name = _text(ancestor.child_by_field_name("name"), data)
             hooks = (
                 _PHPSPEC_HOOKS if _in_php_spec(ancestor, data)
                 else _PHPUNIT_HOOKS if _php_parent_class(ancestor, data).endswith(("TestCase", "Test"))
+                and not php_pennant_tests.no_test_class(ancestor.parent.parent, data)
                 else None
             )
             if hooks is not None and (name in hooks or _php_test(ancestor, data) is not None):
@@ -1802,7 +2126,7 @@ def _php_hook_of(statement: Node, data: bytes, hooks: frozenset[str] = _PHP_BEFO
             name = _text(callee, data) if callee is not None else None
             if name in hooks & _PEST_HOOKS:
                 return ancestor
-            if name in ("it", "test"):
+            if _php_test(ancestor, data) is not None:
                 return None
         if ancestor.type == "method_declaration":
             name = _text(ancestor.child_by_field_name("name"), data)
@@ -1838,20 +2162,31 @@ def _php_governed_tests(hook: Node, data: bytes) -> list[Node]:
     return found
 
 
+def _php_base_class(hook: Node) -> bool:
+    """Whether ``hook`` is a method of an abstract class or a trait: other
+    files hold the tests it runs before."""
+    owner = hook.parent.parent if hook.type == "method_declaration" else None
+    return owner is not None and (
+        owner.type == "trait_declaration" or any(c.type == "abstract_modifier" for c in owner.children)
+    )
+
+
 def _php_pinned_hooks(
     statements: list[Node],
     data: bytes,
     patterns: list[tuple[str, re.Pattern[str]]],
     treatment: bool,
-    scoped: re.Pattern[str],
+    branch: Callable[[Node], str],
     pin_kept: bool = False,
 ) -> tuple[list[Node], list[tuple[int, int, Removal]]]:
     """``(statements decided here, spans)`` for the pins that sit in a
     before-hook. A pin of the kept value goes, and the hook with it once nothing
     else is left in it. A pin of the removed value means every test the hook
-    governs runs the removed branch: those tests go, except ones that pin the
-    kept value themselves (``scoped``: for one user), and the pin and the hook with them. A hook pinning
-    both values is left, and with ``pin_kept`` one pinning the kept value."""
+    governs starts on the removed branch: those ``branch`` proves to run it go
+    (:mod:`flag_cleanup.php_pennant_tests`), and the pin and the hook with them,
+    unless a test is left that may still need it, or the tests are not in this
+    file (an abstract base class). A hook pinning both values is left, and with
+    ``pin_kept`` one pinning the kept value."""
     hooks: dict[int, tuple[Node, list[tuple[Node, bool]]]] = {}
     for statement in statements:
         hook = _php_hook_of(statement, data)
@@ -1871,22 +2206,19 @@ def _php_pinned_hooks(
         removed = values == {not treatment}
         if pin_kept and not removed:
             continue
-        governed = _php_governed_tests(hook, data) if removed else []
-        doomed = []
-        for test in governed:
-            if scoped.search(_text(test, data)) or any(
-                _recognise(_text(n, data), patterns[:1])[1] == ("true" if treatment else "false")
-                for n in _walk(test)
-                if n.type == "expression_statement"
-            ):
-                continue
-            doomed.append(test)
+        doomed, needed = [], removed and _php_base_class(hook)
+        if removed and not needed:
+            governed = {test.id: (test, branch(test)) for test in _php_governed_tests(hook, data)}
+            doomed = [test for test, runs in governed.values() if runs == php_pennant_tests.OFF]
+            needed = not governed or any(runs == php_pennant_tests.UNKNOWN for _, runs in governed.values())
         for test in doomed:
             if not any(test.id == d.id for d in deleted):
                 deleted.append(test)
                 spans.append(
                     (_with_leading_comments(test, data), test.end_byte, Removal(TEST, _php_test(test, data) or ""))
                 )
+        if needed:
+            continue
         pin_ids = {s.id for s, _ in pins}
         rest = [
             c
@@ -1923,12 +2255,13 @@ def _pennant_key(root: Node, data: bytes, flag_key: str, key_texts: Iterable[str
 
 
 def pennant_pins_left(
-    source: str, flag_key: str, treatment: bool, key_texts: Iterable[str] = ()
-) -> list[tuple[int, str, bool]]:
-    """``(line, call, in a before-hook)`` for each Pennant call in ``source``'s
+    source: str, flag_key: str, treatment: bool, key_texts: Iterable[str] = (), test_file: bool = False
+) -> list[tuple[int, str, str]]:
+    """``(line, call, for which tests)`` for each Pennant call in ``source``'s
     test code that still sets the removed value: a ``define``, a write for one
     scope (``Feature::for($user)->deactivate('k')``), or a write
-    :func:`_resolve_php` could not decide. Their tests may fail now. One in an
+    :func:`_resolve_php` could not decide. In a ``test_file`` every line is test
+    code: a helper, a trait, a hook in ``tests/Pest.php``. Their tests may fail now. One in an
     after-hook sets nothing for a test and is not told."""
     if "Feature::" not in source:
         return []
@@ -1936,20 +2269,51 @@ def pennant_pins_left(
     root = _PROFILES["php"].parse(source, "php")
     key = _pennant_key(root, data, flag_key, key_texts)
     removed = "false" if treatment else "true"
-    writes = [rf"deactivate(?:ForEveryone)?\(\s*{key}", rf"activate(?:ForEveryone)?\(\s*{key}\s*,\s*false"]
+    keys = rf"(?:{key}|\[(?:[^\[\]]*,)?\s*{key}\s*(?:,[^\[\]]*)?\])"
+    writes = [rf"deactivate(?:ForEveryone)?\(\s*{keys}", rf"activate(?:ForEveryone)?\(\s*{keys}\s*,\s*false"]
     if not treatment:
-        writes = [rf"activate(?:ForEveryone)?\(\s*{key}(?:\s*,\s*true)?"]
+        writes = [rf"activate(?:ForEveryone)?\(\s*{keys}(?:\s*,\s*true)?"]
+    returned = rf"(?:static\s+)?function\s*\([^()]*\)\s*(?::\s*\??\w+\s*)?\{{\s*return\s+{removed}\s*;\s*\}}"
     pin = re.compile(
-        rf"{_PENNANT}(?:{_BALANCED}->\s*)?(?:{'|'.join(writes)}|define\(\s*{key}\s*,\s*(?:{_PHP_ANSWER})?{removed})\s*,?\s*\)"
+        rf"{_PENNANT}(?:{_BALANCED}->\s*)?(?:{'|'.join(writes)}|define\(\s*{key}\s*,\s*(?:(?:{_PHP_ANSWER})?{removed}|{returned}))\s*,?\s*\)"
     )
     return [
-        (node.start_point[0] + 1, " ".join(_text(node, data).split()), _php_hook_of(node, data) is not None)
+        (node.start_point[0] + 1, " ".join(_text(node, data).split()), _php_reach(node, data))
         for node in _walk(root)
         if node.type in ("scoped_call_expression", "member_call_expression")
         and pin.fullmatch(_text(node, data)) is not None
-        and _php_test_code(node, data)
-        and _php_hook_of(node, data, _PHP_AFTER_HOOKS) is None
+        and php_pennant_tests.pennant_call(node, data)
+        and (test_file or _php_test_code(node, data))
+        and not _php_runs_after(node, data)
     ]
+
+
+def _php_reach(node: Node, data: bytes) -> str:
+    """The tests a line of test code sets something for, unless it is its own."""
+    if _php_in_hook(node, data, _PHP_BEFORE_HOOKS):
+        return "every test this hook runs before"
+    while node is not None and _php_test(node, data) is None:
+        if node.type in ("function_definition", "method_declaration"):
+            return "every test that calls it"
+        node = node.parent
+    return ""
+
+
+def _php_runs_after(node: Node, data: bytes) -> bool:
+    return _php_in_hook(node, data, _PHP_AFTER_HOOKS)
+
+
+def _php_in_hook(node: Node, data: bytes, hooks: frozenset[str]) -> bool:
+    """Whether ``node`` sits in one of ``hooks``, on its own or chained
+    (``uses(TestCase::class)->afterEach(…)``)."""
+    if _php_hook_of(node, data, hooks) is not None:
+        return True
+    while node is not None:
+        name = node.child_by_field_name("name") if node.type == "member_call_expression" else None
+        if name is not None and _text(name, data) in hooks & _PEST_HOOKS:
+            return True
+        node = node.parent
+    return False
 
 
 def _pennant_holder(statement: Node, data: bytes) -> Node | None:
@@ -1993,17 +2357,16 @@ def _resolve_php(
     patterns = [pattern, (STUB, re.compile(define))]
     write = re.compile(rf"\bFeature::(?:de)?activate\w*\(\s*{key}")
     defined = re.compile(rf"{define}\s*;")
-    scoped = re.compile(rf"->\s*{'activate' if treatment else 'deactivate'}\(\s*{key}")
+    tests = php_pennant_tests.Tests(data, key, treatment, _reads("php", accessors, source)) if pennant else None
 
     def states(statement: Node) -> bool:
         text = _text(statement, data)
-        if write.search(text) is not None:
-            return True
-        if defined.search(text) is None:
+        written = write.search(text) is not None
+        if not written and defined.search(text) is None or not php_pennant_tests.on_facade(statement, data):
             return False
-        # Beside another write of the key, that one decides the test.
-        holder = _pennant_holder(statement, data)
-        return holder is None or write.search(_text(holder, data)) is None
+        # Beside a write of the removed value, that one decides the test.
+        holder = None if written else _pennant_holder(statement, data)
+        return holder is None or tests.sets_only_kept(holder)
 
     statements = [
         s
@@ -2016,7 +2379,7 @@ def _resolve_php(
         for s in _statements(root, data, profile, lambda text: _php_mocks_a_read(text, accessors))
         if _recognise(_text(s, data), mocks)[0] is not None
     ]
-    decided, extra = _php_pinned_hooks(statements, data, patterns, treatment, scoped, pin_kept)
+    decided, extra = _php_pinned_hooks(statements, data, patterns, treatment, tests.branch, pin_kept) if statements else ([], [])
     if pin_kept:
         statements = _pennant_removed_only(statements, data, patterns, treatment)
     # What the hooks' tests hold is judged with them, not again.
@@ -2024,8 +2387,17 @@ def _resolve_php(
     held = {s.id for s in decided} | {
         s.id for s in statements if any(a <= s.start_byte and s.end_byte <= b for a, b in gone)
     }
-    # A test that also sets the kept value for one scope runs both branches.
-    statements = [s for s in statements if s.id not in held and not _runs_both(s, data, patterns, treatment, scoped)]
+    statements = [s for s in statements if s.id not in held]
+    # A test setting the removed value goes only when it is proven to run that
+    # branch. Every line of one that is not stays, and is listed.
+    kept_tests = {
+        holder.id
+        for s in statements
+        if _recognise(_text(s, data), patterns)[1] == ("false" if treatment else "true")
+        and (holder := _pennant_holder(s, data)) is not None
+        and tests.branch(holder) != php_pennant_tests.OFF
+    }
+    statements = [s for s in statements if getattr(_pennant_holder(s, data), "id", None) not in kept_tests]
     doubles = [s for s in doubles if not any(a <= s.start_byte and s.end_byte <= b for a, b in gone)]
     return _apply(source, "php", profile, root, data, statements + doubles, patterns + mocks, treatment, extra)
 
@@ -2036,6 +2408,12 @@ _PHP_MOCKED = r"(?:should(?:Not)?(?:Be|HaveBeen)Called\w*|will\w*|thenReturn\w*|
 #: A mock in a variable or a property; never ``$this``, the object a PhpSpec
 #: example describes.
 _PHP_HOLDER = r"\$(?:this\s*->\s*|(?!this\b))\w+"
+
+
+def _php_holder_name(statement: Node, data: bytes) -> str | None:
+    """The mock a statement of the test talks about."""
+    match = re.search(_PHP_HOLDER, _text(statement, data))
+    return "".join(match.group(0).split()) if match is not None else None
 
 
 def _php_mock_patterns(reads: str, key: str) -> list[tuple[str, re.Pattern[str]]]:
@@ -2049,8 +2427,8 @@ def _php_mock_patterns(reads: str, key: str) -> list[tuple[str, re.Pattern[str]]
     counted = r"(?:\s*->\s*(?:once|twice|zeroOrMoreTimes|never|atLeast|atMost|byDefault|ordered)\(\s*\)|\s*->\s*times\(\s*\d+\s*\))"
     phake = r"\\?(?:\w+\\)*Phake\s*::\s*"
     # Said not to be called: what it would answer decides nothing.
-    not_called = r"\s*->\s*should(?:Not(?:Be|HaveBeen)Called\(\s*\)|(?:Be|HaveBeen)CalledTimes\(\s*0\s*\))"
-    never = r"\s*->\s*(?:never\(\s*\)|times\(\s*0\s*\))"
+    not_called = r"\s*->\s*should(?:Not(?:Be|HaveBeen)Called\(\s*\)|(?:Be|HaveBeen)CalledTimes\(\s*0\s*\))(?P<never>)"
+    never = r"(?:\s*->\s*never\(\s*\)|(?<!atLeast\(\))\s*->\s*times\(\s*0\s*\))(?P<never>)"
     promised = r"(?:\s*->\s*willReturn\(\s*(?:true|false)\s*\))?"
     answered = r"(?:\s*->\s*andReturns?\(\s*(?:true|false)\s*\))?"
     double = rf"{_PHP_HOLDER}\s*->\s*(?:allows|expects)\(\s*\){read}"
@@ -2062,14 +2440,14 @@ def _php_mock_patterns(reads: str, key: str) -> list[tuple[str, re.Pattern[str]]
             (STUB, rf"{_PHP_HOLDER}{read}{expected}*\s*->\s*willReturn\(\s*{_BOOL}\s*\){expected}*"),
             (VERIFICATION, rf"{_PHP_HOLDER}{read}{expected}+(?P<called>)"),
             (STUB, rf"{phake}when\(\s*{_PHP_HOLDER}\s*\){read}\s*->\s*thenReturn\(\s*{_BOOL}\s*\)"),
-            (VERIFICATION, rf"{phake}verify\(\s*{_PHP_HOLDER}\s*,\s*{phake}(?:never\(\s*\)|times\(\s*0\s*\))\s*\){read}"),
+            (VERIFICATION, rf"{phake}verify\(\s*{_PHP_HOLDER}\s*,\s*{phake}(?:never\(\s*\)|times\(\s*0\s*\))\s*\){read}(?P<never>)"),
             (VERIFICATION, rf"{phake}verify\(\s*{_PHP_HOLDER}(?:\s*,{_BALANCED})?\s*\){read}(?P<called>)"),
             (
                 STUB,
                 rf"{double}{counted}*\s*->\s*andReturns?\(\s*{_BOOL}\s*\){counted}*",
             ),
             (VERIFICATION, rf"{double}{counted}*(?P<unanswered>)"),
-            (VERIFICATION, rf"{_PHP_HOLDER}\s*->\s*shouldNotHaveReceived\(\s*\){read}{counted}*"),
+            (VERIFICATION, rf"{_PHP_HOLDER}\s*->\s*shouldNotHaveReceived\(\s*\){read}{counted}*(?P<never>)"),
             (VERIFICATION, rf"{_PHP_HOLDER}\s*->\s*shouldHaveReceived\(\s*\){read}{counted}*(?P<called>)"),
         )
     ]
@@ -2179,7 +2557,7 @@ def php_tests_losing_mocks(
         if kind is None or text not in gone:
             continue
         holder = _php_holder(statement, data)
-        silent = groups.get("unanswered") is not None or (treatment and groups.get("called") is not None)
+        silent = treatment and (groups.get("unanswered") is not None or groups.get("called") is not None)
         if silent and not shared and answer.search(_code_only(_text(holder, data))) is None:
             why = "this line was removed; the mock gave the read no answer, which counted as off"
         elif survivor is not None:
@@ -2216,6 +2594,22 @@ def php_tests_losing_mocks(
     return found
 
 
+def php_reads_outside_tests(source: str, accessors: tuple[str, ...]) -> int:
+    """How many calls of a read callee ``source`` makes that no test does."""
+    data = source.encode("utf-8")
+    reads = re.compile(_reads("php", accessors, source))
+    if reads.search(source) is None:
+        return 0
+    return sum(
+        1
+        for node in _walk(_PROFILES["php"].parse(source, "php"))
+        if node.type in php_pennant_tests.CALLS
+        and (name := node.child_by_field_name("name") or node.child_by_field_name("function")) is not None
+        and reads.fullmatch(_text(name, data)) is not None
+        and not (_php_test_code(node, data) or php_pest_code(node, data))
+    )
+
+
 def _php_mocks_a_read(text: str, accessors: tuple[str, ...]) -> bool:
     return re.search(
         rf"->\s*(?:{_reads('php', accessors, text)})\s*\([^;]*->\s*{_PHP_MOCKED}\s*\("
@@ -2250,24 +2644,6 @@ def php_mocks_left(source: str, flag_key: str, accessors: tuple[str, ...], key_t
                 node, outer = outer, outer.parent
             left[node.start_byte] = " ".join(_text(node, data).split())
     return list(left.values())
-
-
-def _runs_both(
-    statement: Node,
-    data: bytes,
-    patterns: list[tuple[str, re.Pattern[str]]],
-    treatment: bool,
-    scoped: re.Pattern[str],
-) -> bool:
-    """Whether ``statement`` sets the removed value in a test that sets the
-    kept one for a scope: ``Feature::for($user)->activate('k')``."""
-    value = _recognise(_text(statement, data), patterns)[1]
-    holder = _pennant_holder(statement, data)
-    return (
-        value == ("false" if treatment else "true")
-        and holder is not None
-        and scoped.search(_text(holder, data)) is not None
-    )
 
 
 def _pennant_removed_only(
@@ -3359,6 +3735,7 @@ def resolve(
     cs_root: tuple[str, str] | None = None,
     pin_kept: bool = False,
     independent: bool = False,
+    pin_keys: PinKeys | None = None,
 ) -> tuple[str, list[Removal]]:
     """``source`` with every decidable test-double line resolved; what went.
 
@@ -3382,7 +3759,9 @@ def resolve(
     ``independent`` (TypeScript and JavaScript): the file is one the customer
     named in ``independent-test-files`` (:func:`ts_isolation.independent`).
 
-    Pure: no file is read or written. See the module docstring for the policy.
+    ``pin_keys`` (Python): what the key of a waffle pin holds when it is no literal.
+
+    Pure but for ``pin_keys``, which reads the checkout: no other file is read or written. See the module docstring for the policy.
     """
     profile = _PROFILES.get(language)
     if profile is None:
@@ -3410,7 +3789,7 @@ def resolve(
         from flag_cleanup import python_overrides
 
         return python_overrides.resolve(
-            source, flag_key, treatment, key_texts, *(checkout if checkout else (None, None))
+            source, flag_key, treatment, key_texts, *(checkout if checkout else (None, None)), pin_keys
         )
     if wrapper is not None and language == "python":
         from flag_cleanup import python_patches
@@ -3827,6 +4206,7 @@ def _apply(
     pin_kept: bool = False,
     jvm_setup: bool = False,
     reads: str = "",
+    keeps: Callable[[Node], bool] | None = None,
 ) -> tuple[str, list[Removal]]:
     """Decide each test or statement from its stubs and delete what goes, with
     the ``extra`` spans another recogniser already decided. ``siblings``,
@@ -3837,7 +4217,8 @@ def _apply(
     value by the tests it runs before (:mod:`flag_cleanup.cs_class_pins`).
     ``pin_kept`` (C#, the key's doubles): a stub line that would go is kept
     instead, answering the kept literal (:func:`_pinned_stub`), since a read
-    of the key outlives the run."""
+    of the key outlives the run. ``keeps`` (Ruby) says of a test that it may
+    run with the kept value whatever its own stubs say: it is not deleted."""
     extra = list(extra)
     # A file already spelling the mark could not be told apart from a pin.
     pin_kept = pin_kept and class_pins is not None and language == "csharp" and wrapper is None and PIN_MARK not in source
@@ -3950,6 +4331,14 @@ def _apply(
         ):
             # It runs once the test is over, so it says nothing of the branch
             # the test ran, and goes whatever that was.
+            kind = VERIFICATION
+        if kind == STUB and language == "php" and test is not None and any(
+            _recognise(_text(other, data), patterns)[2].get("never") is not None and _php_holder_name(other, data) == _php_holder_name(statement, data)
+            for other in statements
+            if test.start_byte <= other.start_byte and other.end_byte <= test.end_byte
+        ):
+            # The test also says the read never happens, so what the mock
+            # would answer decides nothing.
             kind = VERIFICATION
         if kind == STUB and language == "go" and groups.get("on") is not None and not _testify_stub(statement, source, checkout):
             # `x.On("IsEnabled", …)` on a value no testify mock: not a stub, and no line
@@ -4133,6 +4522,8 @@ def _apply(
             if unit.escapes and (not treatment) in values:
                 # The removed value may not be the one the test runs with.
                 unit.unprovable = True
+            if unit.test is not None and values == {not treatment} and keeps is not None and keeps(unit.test):
+                unit.unprovable = True
             if unit.test is not None and not unit.unprovable and values == {not treatment}:
                 by_setter = bool(decided) and any(
                     (s.start_byte, s.end_byte) in decided for s, _ in unit.stubs
@@ -4313,11 +4704,14 @@ def _apply(
     spans += [(start, end, kept_literal) for _, pin, _ in live for start, end in pin.forwards]
     spans += extra
     spans.sort(key=lambda span: (span[0], -span[1]))
+    replaced: list[Removal] = []
     if language == "ruby":
         outermost = _outermost_spans(spans)
         if outermost is None:
             return source, []
-        spans = outermost
+        spans, replaced = ruby_cuts.settle(outermost, root, data)
+        if not spans:
+            return source, []
     result = source
     # Last first, so every earlier span's offsets still hold. A line and a test
     # take the same treatment: whole lines, plus the blank line that would be
@@ -4348,6 +4742,7 @@ def _apply(
     for _, _, removal in spans:
         if isinstance(removal, Removal) and not any(removal is listed for listed in removals):  # identity: removals of one list
             removals.append(removal)
+    removals += replaced
     removals += [Removal(RELIED_ON_DEFAULT, label) for label in relied]
     removals += pinned_rows
     return result, removals + [_pin_removal(root, data, pin, deleted) for pin in _with_chained(root, data, live)] + [
@@ -5506,12 +5901,17 @@ class Prepass:
     #: kept literal (:func:`_pinned_stub`), because a read of the key outlives
     #: the run. Hidden from the engine until :meth:`unpin`.
     pin_kept: bool = False
+    #: Python: what a waffle pin's key holds when it is no literal, over the
+    #: checkout (:mod:`flag_cleanup.python_pin_keys`).
+    pin_keys: PinKeys | None = None
     #: The absolute paths of the files holding a stub this pass pinned.
     pinned: set[str] = field(default_factory=set)
 
     def apply(self, paths: list[str]) -> None:
         forwards = self._forwards(paths)
         for path in paths:
+            if self.language == "php":
+                php_pennant_tests.reading(path)
             try:
                 source = _read_exact(path)
             except (OSError, UnicodeDecodeError):
@@ -5585,6 +5985,7 @@ class Prepass:
                 removed_default=self.removed_default,
                 pin_kept=self.pin_kept,
                 independent=wrapper is not None and self.language in _TS_LANGUAGES and _independent(path),
+                pin_keys=self.pin_keys,
             )
             if self.language == "go" and wrapper is None:
                 from flag_cleanup import go_testify

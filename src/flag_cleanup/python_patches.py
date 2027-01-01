@@ -74,8 +74,8 @@ def _callee(call: Node) -> str:
 
 
 def _string(node: Node | None) -> str | None:
-    """A plain string literal's text."""
-    if node is None or node.type != "string":
+    """A plain string literal's text; ``None`` for an f-string that puts a value in."""
+    if node is None or node.type != "string" or any(c.type == "interpolation" for c in node.named_children):
         return None
     parts = [c for c in node.named_children if c.type == "string_content"]
     return _text(parts[0]) if len(parts) == 1 else None

@@ -41,6 +41,8 @@ from flag_cleanup.cross_file_keys import (
     LEFT,
     LEFT_COMPETING,
     NAME_NOT_UNIQUE,
+    ROUTE_GATE,
+    ROUTE_GATE_UNREAD,
     TEST_OVERRIDE,
     TEST_OVERRIDE_DROPPED,
 )
@@ -52,6 +54,8 @@ from flag_cleanup.mock_stubs import (
     KEY_MODULE_MOCK,
     ACCESSOR_MODULE_MOCK,
     MockedModule,
+    BEFORE_EVERY_TEST,
+    OTHER_FLAGS_TEST,
     one_line,
     FOLDED_TEST,
     GATE_NAMED,
@@ -84,16 +88,18 @@ from flag_cleanup import cs_gate_delete
 from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.python_constant_function import COLLAPSED_FUNCTION
+from flag_cleanup import python_stored_attributes, ts_title_state
 from flag_cleanup.ruby_guard_methods import EMPTIED_KIND as EMPTIED_METHOD
 from flag_cleanup.python_attribute_fold import REMOVED_KIND as REMOVED_ATTRIBUTE
 from flag_cleanup.ruby_ivar_fold import KEPT_KIND as KEPT_IVAR
 from flag_cleanup.indirect_assertions import TEST_TO_RUN
-from flag_cleanup.ruby_reports import CONSTANT_CONDITION, LEFT_PIN, RED_TEST, TITLED_OFF_TEST
+from flag_cleanup.python_assigned_pins import REPLACING_TEST
+from flag_cleanup.python_flag_overrides import OVERRIDING_TEST
+from flag_cleanup.ruby_reports import CONSTANT_CONDITION, LEFT_PIN, LEFT_PINS, RED_TEST, TITLED_OFF_TEST, UNREAD_TEST
 from flag_cleanup.ruby_reports import UNSET_DEFAULT as FLIPPER_UNSET_DEFAULT
 from flag_cleanup.cross_file_php_features import REMOVED_FEATURE_CLASS
 from flag_cleanup.kt_unread_entries import ENUM_DATA_PATH, REMOVED_ENUM_BRANCH, REMOVED_ENUM_ENTRY
 from flag_cleanup.ts_readiness_gates import EDITED_COMMENT, KEPT_GUARD, NAMED_IN_COMMENT, REMOVED_GATE, REMOVED_GUARD
-from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.ts_hook_deps import EMPTIED_EFFECT
 from flag_cleanup.ts_tests import (
@@ -240,6 +246,7 @@ REPORTED_BINDING_KINDS = frozenset(
         "unread constructor parameter",
         UNREAD_FACTORY_PARAMETER,
         "unread local",
+        "untyped null",
         "removed parameter",
         "removed member",
         "changed constructor",
@@ -253,11 +260,13 @@ REPORTED_BINDING_KINDS = frozenset(
         EMPTIED_METHOD,
         KEPT_IVAR,
         CONSTANT_CONDITION,
-        LEFT_PIN,
-        RED_TEST,
+        OVERRIDING_TEST,
+        REPLACING_TEST,
+        *LEFT_PINS,
         FLIPPER_UNSET_DEFAULT,
         TITLED_OFF_TEST,
         REMOVED_ATTRIBUTE,
+        *python_stored_attributes.KINDS,
         "unread binding",
         "emptied override",
         "dropped default argument",
@@ -283,6 +292,7 @@ REPORTED_BINDING_KINDS = frozenset(
         OFF_BRANCH_TEST,
         KEY_MODULE_MOCK,
         ACCESSOR_MODULE_MOCK,
+        OTHER_FLAGS_TEST,
         UNWRAPPED_PROVIDER,
         EMPTIED_EFFECT,
         REMOVED_DEFAULT,
@@ -834,17 +844,23 @@ def _failing_assertion_lines(failing: list[tuple[str, str]]) -> list[str]:
 
 
 def _test_to_run_lines(rows: list[tuple[str, str]]) -> list[str]:
-    """The callout naming each test that may now fail, where the code does not
-    settle it (:func:`flag_cleanup.indirect_assertions.rows`), or nothing."""
+    """The callout naming each line whose tests may now fail, where the code does
+    not settle it (:func:`flag_cleanup.indirect_assertions.rows`), or nothing.
+    A line many tests run comes first, so the cut does not hide it."""
     if not rows:
         return []
+
+    def reach(row: tuple[str, str]) -> int:
+        if row[1].endswith("every test that calls it") or row[0].rsplit("/", 1)[-1] == "Pest.php":
+            return 0
+        return 1 if row[1].endswith("every test this hook runs before") else 2
+
     count = len(rows)
-    listed = [(path, *text.split("\n", 2)) for path, text in rows[:20]]
+    listed = [(path, *text.split("\n", 2)) for path, text in sorted(rows, key=reach)[:20]]
     return [
-        f"> **⚠️ {count} test{'' if count == 1 else 's'} may now fail, so run "
-        f"{'it' if count == 1 else 'them'} before merging.** The removal may have changed what "
-        f"{'it checks' if count == 1 else 'they check'}, and that can't be settled from the code. "
-        f"{'It was' if count == 1 else 'They were'} kept:",
+        f"> **⚠️ The tests behind {count} line{'' if count == 1 else 's'} may now fail, so run them "
+        "before merging.** The removal may have changed what they check, and that can't be settled "
+        f"from the code. {'The line was' if count == 1 else 'The lines were'} kept:",
         ">",
         *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}: {note}" for path, line, text, note in listed],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
@@ -1365,22 +1381,63 @@ def _constant_condition_lines(rows: list[tuple[str, str]]) -> list[str]:
 
 
 def _left_pin_lines(candidate: Candidate, rows: tuple[tuple[str, str, str], ...]) -> list[str]:
-    """The callout naming the ``before`` pins of the removed value left in
-    Ruby specs, and the tests under one that are still here."""
+    """The callout naming the pins of the removed value left in Ruby specs, and
+    the tests still here that may have run with it."""
     if not rows:
         return []
+    called = {LEFT_PIN: "hook pin ", RED_TEST: "test "}
+    noted = {UNREAD_TEST: ", which may be a test that runs with the removed value; check it"}
     listed = [
-        f"> - {_md_code(path)}: {'hook pin ' if kind == LEFT_PIN else 'test '}{_md_code(text)}"
-        for path, kind, text in rows
+        f"> - {_md_code(path)}: {called.get(kind, '')}{_md_code(text)}{noted.get(kind, '')}" for path, kind, text in rows[:30]
     ]
+    more = Counter(path for path, _, _ in rows[30:])
+    listed += [f"> - ...and {count} more in {_md_code(path)}" for path, count in more.items()]
     return [
-        f"> **⚠️ Specs ran with `{candidate.key}` at the removed value.** A group under one of "
-        "these `before` hooks also has a test setting the kept value, so the group was not "
-        "cleaned up. No pin of the kept value was found for the tests listed, which are "
-        "likely to fail now. Update or delete them before merging:",
+        f"> **⚠️ Specs may have run with `{candidate.key}` at the removed value.** The tests listed "
+        "were not deleted, because the code does not show that they always ran with it: a hook, "
+        "a helper or the test itself sets the flag in a way that may not apply to every test, or "
+        "a test beside them sets the kept value. The ones about the removed branch fail "
+        "now. Update or delete them, and the pins listed, before merging:",
         ">",
-        *listed[:30],
-        *([f"> - ...and {len(listed) - 30} more"] if len(listed) > 30 else []),
+        *listed,
+        "",
+    ]
+
+
+def _overriding_test_lines(candidate: Candidate, rows: list[tuple[str, str]]) -> list[str]:
+    """The callout naming the Python tests that set the flag through a helper
+    (:mod:`flag_cleanup.python_flag_overrides`), or nothing."""
+    if not rows:
+        return []
+    count = len(rows)
+    more = Counter(path for path, _ in rows[30:])
+    return [
+        f"> **⚠️ {count} test{'' if count == 1 else 's'} that set{'s' if count == 1 else ''} `{candidate.key}` may now fail.** "
+        "Each names the flag through a helper that overrides flags for a test, and the code doesn't show "
+        "that it always hands over the kept value. The code no longer asks for the flag, so what the test "
+        "sets has no effect. Update or delete the ones about the removed branch before merging:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:30]],
+        *[f"> - ...and {n} more in {_md_code(path)}" for path, n in more.items()],
+        "",
+    ]
+
+
+def _replacing_test_lines(candidate: Candidate, rows: list[tuple[str, str]]) -> list[str]:
+    """The callout naming the Python tests that run with something in the accessor's place
+    (:mod:`flag_cleanup.python_assigned_pins`), or nothing."""
+    if not rows:
+        return []
+    count = len(rows)
+    more = Counter(path for path, _ in rows[30:])
+    return [
+        f"> **⚠️ {count} test{'' if count == 1 else 's'} that replace{'s' if count == 1 else ''} the function reading "
+        f"`{candidate.key}` may now fail.** Each runs with something else in the function's place, by an assignment, that "
+        "answers the removed value or an unclear one, and it runs or may run code this pull request changed. That code no "
+        "longer calls the function. Run them, and update or delete the ones about the removed branch before merging:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:30]],
+        *[f"> - ...and {n} more in {_md_code(path)}" for path, n in more.items()],
         "",
     ]
 
@@ -1450,6 +1507,75 @@ def _removed_attribute_lines(rows: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+def _stored_attribute_rows(bindings, kind: str) -> list[tuple[str, str]]:
+    return [(path, text) for path, found, text in bindings if found == kind]
+
+
+def _stored_attribute_lines(bindings: tuple[tuple[str, str, str], ...]) -> list[str]:
+    """The callouts of :mod:`flag_cleanup.python_stored_attributes`: each attribute that now
+    holds the literal with every use of it, the test files naming the flag, and a trusted
+    accessor's own tests."""
+    module = python_stored_attributes
+    lines: list[str] = []
+
+    def listed(rows: list[str]) -> list[str]:
+        return [">", *rows[:20], *([f"> - ...and {len(rows) - 20} more"] if len(rows) > 20 else []), ""]
+
+    if stored := _stored_attribute_rows(bindings, module.STORED_KIND):
+        one = len(stored) == 1
+        lines += [
+            f"> **⚠️ This removal is partial: {len(stored)} attribute{' that stores' if one else 's that store'} the flag "
+            f"{'is' if one else 'are'} kept.** The flag read became the literal; everything that reads or sets the "
+            "attribute stays as written and still works, so the removed branch is still in the code. Finish the "
+            "removal by hand:",
+            *listed([
+                f"> - {_md_code('{}:{}'.format(path, text.partition(chr(10))[0]))}: {_md_code(text.partition(chr(10))[2])}"
+                for path, text in stored
+            ]),
+        ]
+        if uses := _stored_attribute_rows(bindings, module.USE_KIND):
+            lines += [
+                "> Every place that names such an attribute, by its name alone, so some may be another object's:",
+                *listed([
+                    f"> - {_md_code(path)}: {_md_code(text.partition(chr(10))[0])}, line{'s' if ',' in text else ''} "
+                    + text.partition("\n")[2]
+                    for path, text in uses
+                ]),
+            ]
+    if tests := _stored_attribute_rows(bindings, module.TEST_KIND):
+        lines += [
+            f"> **⚠️ {len(tests)} file{' of test code names' if len(tests) == 1 else 's of test code name'} this flag, so "
+            "run your tests before merging: some may now fail.** A test that turns the flag off now runs with it on, or "
+            "the other way round:",
+            *listed([f"> - {_md_code(path)}, line{'s' if ',' in text else ''} {text}" for path, text in tests]),
+        ]
+    if reach := _stored_attribute_rows(bindings, module.REACH_KIND):
+        one = len(reach) == 1
+        lines += [
+            f"> **ℹ️ {len(reach)} other test file{'' if one else 's'} may rely on this flag.** "
+            f"{'It uses' if one else 'They use'} the module the flag is read through, import one that names it, or only compare its key:",
+            *listed([
+                f"> - {_md_code(path)}" + (f", line{'s' if ',' in text else ''} {text}" if text else ": its other tests")
+                for path, text in reach
+            ]),
+        ]
+    if stored:
+        lines += [
+            "> **Run your whole test suite before merging.** The lists above show tests that name the flag directly. "
+            "Others can reach it through a constant, a fixture or a helper.",
+            "",
+        ]
+    if own := _stored_attribute_rows(bindings, module.OWN_TESTS_KIND):
+        lines += [
+            f"> **ℹ️ {len(own)} test file{'' if len(own) == 1 else 's'} of a trusted accessor "
+            f"{'was' if len(own) == 1 else 'were'} kept as written.** The tests hand the accessor this flag's key as test "
+            "data, and the accessor stays. Run them before merging, and change the key before you delete the flag's "
+            "definition:",
+            *listed([f"> - {_md_code(path)}" for path, _ in own]),
+        ]
+    return lines
+
+
 def _kept_argument_local_lines(kept: list[tuple[str, str]]) -> list[str]:
     """The callout naming each local whose only reader was an argument this
     pull request removed with a constructor parameter, or nothing.
@@ -1470,6 +1596,29 @@ def _kept_argument_local_lines(kept: list[tuple[str, str]]) -> list[str]:
         ">",
         *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in kept[:20]],
         *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _untyped_advice(path: str) -> str:
+    """What a ``null`` with no type may do in the language of ``path``: Kotlin
+    fails to compile or picks another overload, Dart takes it as ``dynamic``
+    and may throw."""
+    if path.endswith(".dart"):
+        return "is now `null` without a type; a call on it can throw when the program runs, so write its old type"
+    return "is now `null` without a type; if the build fails there, or another overload may now be called, write its old type"
+
+
+def _untyped_null_lines(untyped: list[tuple[str, str]]) -> list[str]:
+    """Each variable the removal left a ``null`` with no type, and that is used
+    in a way that may need one."""
+    if not untyped:
+        return []
+    return [
+        "> **Check these variables, which have lost their type:**",
+        ">",
+        *[f"> - {_md_code(name)} in {_md_code(path)} {_untyped_advice(path)}" for path, name in untyped[:20]],
+        *([f"> - ...and {len(untyped) - 20} more"] if len(untyped) > 20 else []),
         "",
     ]
 
@@ -2105,6 +2254,51 @@ def _key_module_mock_lines(bindings: tuple[tuple[str, str, str], ...]) -> list[s
     ]
 
 
+def _other_flags_tests(bindings: tuple[tuple[str, str, str], ...]) -> list[tuple[str, str, bool]]:
+    """``(file, line, whether it runs before every test)`` for each
+    :data:`OTHER_FLAGS_TEST` row, one line each."""
+    return [
+        (one_line(path), str(text.line), text.module == BEFORE_EVERY_TEST)
+        for path, kind, text in bindings
+        if kind == OTHER_FLAGS_TEST and isinstance(text, MockedModule) and re.fullmatch(r"\d+", str(text.line))
+    ]
+
+
+_OTHER_FLAGS = (
+    "as far as the code shows, sets only other flags; if it renders code that read this one, it may now fail"
+)
+_OTHER_FLAGS_SETUP = (
+    "runs before every test and, as far as the code shows, sets only other flags; a test that renders code that "
+    "read this one may now fail"
+)
+
+
+def _other_flags_test_lines(bindings: tuple[tuple[str, str, str], ...]) -> list[str]:
+    """The warning naming each test that sets other flags on the client this
+    flag was read from, or nothing."""
+    rows = _other_flags_tests(bindings)
+    if not rows:
+        return []
+    count = sum(not everywhere for _path, _line, everywhere in rows)
+    one = len(rows) == 1
+    what = [f"{count} test{'' if count == 1 else 's'}"] if count else []
+    if count < len(rows):
+        what.append("code that runs before every test")
+    said = " and ".join(what)
+    run = "all tests" if count < len(rows) else "it" if one else "them"
+    return [
+        f"> **⚠️ {said[0].upper()}{said[1:]} set{'s' if one else ''} other flags on the client "
+        f"this one was read from; run {run} before merging.** "
+        f"{'It was' if one else 'They were'} left as {'it is' if one else 'they are'}:",
+        ">",
+        *[
+            f"> - {_md_code(path)} (line {line}): {_OTHER_FLAGS_SETUP if everywhere else _OTHER_FLAGS}"
+            for path, line, everywhere in rows
+        ],
+        "",
+    ]
+
+
 def _removed_default_lines(
     defaults: list[tuple[str, str]], kept: str, deleted: str, any_deleted: bool
 ) -> list[str]:
@@ -2136,6 +2330,15 @@ def _removed_default_lines(
     ]
 
 
+#: How many kept tests to check the pull request names: fewer than deleted ones,
+#: which matter more to its reader. The log names them all.
+_OFF_BRANCH_SHOWN = 10
+
+#: How many deleted groups and tests it names, and how many tests of one group.
+_DELETED_SHOWN = 20
+_DELETED_SHOWN_PER_GROUP = 5
+
+
 def _off_branch_test_lines(rows: list[tuple[str, str]], deleted: str) -> list[str]:
     """The warning naming each kept test whose title says it tests the
     deleted branch, which runs that branch, but which nothing proves fails
@@ -2146,20 +2349,39 @@ def _off_branch_test_lines(rows: list[tuple[str, str]], deleted: str) -> list[st
     return [
         f"> **⚠️ {count} kept test{'' if count == 1 else 's'} may describe the {deleted} "
         "branch this pull request deleted; delete by hand if so.** "
-        f"{'It runs' if count == 1 else 'Each runs'} that branch and its title says something "
-        "is off, but it was left as it is: nothing beside it proves it fails (no test of the "
-        "kept branch does the same thing up to an opposite assertion) and its title does not "
-        "name this flag in words only its key has (\"when the flag is off\" may mean another "
-        "flag, or none), its title is one identifier with no spaces, whose words can as well "
-        "be a component's or a handler's name, or its file was not edited because a comment "
+        f"{'Its' if count == 1 else 'Each'} title may describe that branch; check whether it still "
+        "passes. It was left as it is for one of these reasons: nothing beside it proves it fails "
+        "(no test of the kept branch does the same thing up to an opposite assertion) and its title "
+        "does not name this flag in words only its key has (\"when the flag is off\" may mean another "
+        "flag, or none); its title names this flag beside a word for that state but can be read another "
+        "way (\"the `my-flag` button disabled\", \"unless `my-flag` is on\"), or a test inside its group "
+        "says otherwise; its title is one identifier with no spaces, whose words can as well "
+        "be a component's or a handler's name; or its file was not edited because a comment "
         "elsewhere still names this flag. Delete or "
         f"rewrite {'it' if count == 1 else 'each one'} "
         "that fails:",
         ">",
-        *[f"> - {_md_code(path)}: {_md_code(title)}" for path, title in rows[:20]],
-        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        *[f"> - {_md_code(path)}: {_md_code(title)}" for path, title in rows[:_OFF_BRANCH_SHOWN]],
+        *(
+            [f"> - ...and {count - _OFF_BRANCH_SHOWN} more, all named in the run's log"]
+            if count > _OFF_BRANCH_SHOWN
+            else []
+        ),
         "",
     ]
+
+
+def _deleted_test_rows(deleted_tests: tuple[tuple[str, str], ...]) -> list[str]:
+    """The list of deleted tests: groups first, each with its first few tests."""
+    lines, entries = [], ts_title_state.grouped(deleted_tests)
+    for path, title, inside in entries[:_DELETED_SHOWN]:
+        lines.append(f"> - {_md_code(path)} — {_md_code(title)}")
+        lines += [f">   - {_md_code(test)}" for test in inside[:_DELETED_SHOWN_PER_GROUP]]
+        if len(inside) > _DELETED_SHOWN_PER_GROUP:
+            left = len(inside) - _DELETED_SHOWN_PER_GROUP
+            lines.append(f">   - ...and {left} more in this group, all named in the run's log")
+    left = sum(max(1, len(inside)) for _path, _title, inside in entries[_DELETED_SHOWN:])
+    return lines + ([f"> - ...and {left} more, all named in the run's log"] if left else [])
 
 
 def _renamed_test_lines(renamed: list[tuple[str, str, str]], kept: str) -> list[str]:
@@ -2476,6 +2698,7 @@ def pr_body(
     removed_defaults = _removed_defaults(bindings)
     off_branch_tests = [(path, text) for path, kind, text in bindings if kind == OFF_BRANCH_TEST]
     key_module_mocks = tuple(b for b in bindings if b[1] in _MODULE_MOCK_KINDS)
+    other_flags_tests = tuple(b for b in bindings if b[1] == OTHER_FLAGS_TEST)
     inert_overrides = tuple(b for b in bindings if b[1] == INERT_OVERRIDE)
     code_key = config.code_key(candidate.key)
     flag_url = (
@@ -2619,7 +2842,7 @@ def pr_body(
             f"> **⚠️ {len(unprocessed)} file(s) still reference this flag**, so "
             "this PR does **not** remove every mention of it. The reference may "
             "not be a flag read the transform can rewrite (a registry entry, a "
-            "test stub, a comment), its extension may be outside the configured "
+            "key constant a log line still uses, a test stub, a comment), its extension may be outside the configured "
             f"languages ({_md_cell(', '.join(config.languages))}), or the "
             "engine may not have been able to parse the file — check them by "
             "hand:",
@@ -2746,18 +2969,21 @@ def pr_body(
             ),
             "",
         ]
-    if residue.title_only:
-        shown = residue.title_only[:20]
+    # A file with a kept test that may fail is named with that test below.
+    may_fail = {path for path, _title in off_branch_tests}
+    title_only = [path for path in residue.title_only if path not in may_fail]
+    if title_only:
+        shown = title_only[:20]
         lines += [
-            f"> **ℹ️ {len(residue.title_only)} test file(s) name this flag only "
+            f"> **ℹ️ {len(title_only)} test file(s) name this flag only "
             "in test titles** (and perhaps comments). A title is never read as "
-            "a key, so nothing there can break, but a title describing the "
-            "flag's state now describes a condition that no longer exists:",
+            "a key. One describing the flag's state now describes a condition that "
+            "no longer exists:",
             ">",
             *[f"> - {_md_code(path)}" for path in shown],
             *(
-                [f"> - ...and {len(residue.title_only) - len(shown)} more"]
-                if len(residue.title_only) > len(shown)
+                [f"> - ...and {len(title_only) - len(shown)} more"]
+                if len(title_only) > len(shown)
                 else []
             ),
             "",
@@ -2959,6 +3185,7 @@ def pr_body(
         (path, text) for path, kind, text in bindings if kind == "changed constructor"
     ]
     unread_locals = [(path, text) for path, kind, text in bindings if kind == "unread local"]
+    untyped_nulls = [(path, text) for path, kind, text in bindings if kind == "untyped null"]
     kept_argument_locals = [
         (path, text) for path, kind, text in bindings if kind == "kept argument local"
     ]
@@ -3066,7 +3293,9 @@ def pr_body(
     ]
     constant_conditions = [(path, text) for path, kind, text in bindings if kind == CONSTANT_CONDITION]
     flipper_unset = tuple(b for b in bindings if b[1] in (FLIPPER_UNSET_DEFAULT, TITLED_OFF_TEST))
-    left_pins = tuple(b for b in bindings if b[1] in (LEFT_PIN, RED_TEST))
+    overriding = [(path, text) for path, kind, text in bindings if kind == OVERRIDING_TEST]
+    replacing = [(path, text) for path, kind, text in bindings if kind == REPLACING_TEST]
+    left_pins = tuple(b for b in bindings if b[1] in LEFT_PINS)
     tests_to_run = [(path, text) for path, kind, text in bindings if kind == TEST_TO_RUN]
     bindings = tuple(b for b in bindings if b[1] not in REPORTED_BINDING_KINDS)
     lines += _unread_parameter_lines(unread_parameters)
@@ -3108,10 +3337,14 @@ def pr_body(
     lines += _kept_ivar_lines([(path, text) for path, kind, text in bindings if kind == KEPT_IVAR])
     lines += _constant_condition_lines(constant_conditions)
     lines += _left_pin_lines(candidate, left_pins)
+    lines += _overriding_test_lines(candidate, overriding)
+    lines += _replacing_test_lines(candidate, replacing)
     lines += _flipper_unset_lines(candidate, flipper_unset)
     lines += _removed_attribute_lines([(path, text) for path, kind, text in bindings if kind == REMOVED_ATTRIBUTE])
+    lines += _stored_attribute_lines(bindings)
     lines += _kept_argument_local_lines(kept_argument_locals)
     lines += _unread_local_lines(unread_locals)
+    lines += _untyped_null_lines(untyped_nulls)
     lines += _declared_call_lines(declared_calls)
     lines += _handle_constructor_lines(handle_constructors)
     lines += _readiness_lines(readiness)
@@ -3776,6 +4009,7 @@ def pr_body(
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
+    lines += route_gate_lines(unresolved)
     competing, unproven = split_competing(unresolved)
     if unproven:
         count = len(unproven)
@@ -3827,7 +4061,7 @@ def pr_body(
         ]
     lines += _enum_lines(enum_findings, residue.enum_held)
     if deleted_tests:
-        count = len(deleted_tests)
+        count = ts_title_state.count_of(deleted_tests)
         noun = "test was" if count == 1 else "tests were"
         lines += [
             f"> **⚠️ {count} {noun} deleted.** Each ran the flag's "
@@ -3843,15 +4077,12 @@ def pr_body(
             "like any other entry: their tests are about something that holds "
             "either way.",
             ">",
-            *[
-                f"> - {_md_code(path)} — {_md_code(title)}"
-                for path, title in deleted_tests[:20]
-            ],
-            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            *_deleted_test_rows(deleted_tests),
             "",
         ]
     lines += _off_branch_test_lines(off_branch_tests, deleted)
     lines += _key_module_mock_lines(key_module_mocks)
+    lines += _other_flags_test_lines(other_flags_tests)
     lines += _removed_default_lines(removed_defaults, kept, deleted, bool(deleted_tests))
     lines += _inert_override_lines(inert_overrides, kept, deleted)
     lines += _renamed_test_lines(renamed_tests, kept)
@@ -4489,6 +4720,17 @@ def note_removed_defaults(bindings: tuple[tuple[str, str, str], ...]) -> None:
         )
 
 
+def note_untyped_nulls(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log the variables :func:`pr_body` lists as left a ``null`` with no type;
+    the dry run's only outlet for it besides the diff."""
+    untyped = [(path, name) for path, kind, name in bindings if kind == "untyped null"]
+    if untyped:
+        logger.warning(
+            "variables that have lost their type: %s",
+            "; ".join(f"{path}: {name} {_untyped_advice(path)}" for path, name in untyped),
+        )
+
+
 def note_enum_entries(bindings: tuple[tuple[str, str, str], ...]) -> None:
     """Log the deleted enum entries and the stored-data warning :func:`pr_body` gives for each;
     the dry run's only outlet for it besides the diff."""
@@ -4530,6 +4772,29 @@ def note_key_module_mocks(bindings: tuple[tuple[str, str, str], ...]) -> None:
         )
 
 
+def note_other_flags_tests(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log what :func:`_other_flags_test_lines` says: a dry run's only outlet for it."""
+    for path, line, everywhere in _other_flags_tests(bindings):
+        said = _OTHER_FLAGS_SETUP if everywhere else _OTHER_FLAGS
+        logger.warning("%s (line %s): %s: run %s", path, line, said, "the tests" if everywhere else "it")
+
+
+def note_stored_attributes(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log what :func:`_stored_attribute_lines` says: a dry run's only outlet for it."""
+    module = python_stored_attributes
+    for kind, what in (
+        (module.STORED_KIND, "partial removal: %d attribute(s) that store the flag are kept, now with the literal: %s"),
+        (module.USE_KIND, "%d file(s) name a kept attribute that stores the flag, and are left as they are: %s"),
+        (module.TEST_KIND, "%d file(s) of test code name the flag; they, and tests using their fixtures, may now fail: run them: %s"),
+        (module.REACH_KIND, "%d other test file(s) use the module the flag is read through: %s"),
+        (module.OWN_TESTS_KIND, "%d test file(s) of a trusted accessor are kept as written; run them before merging: %s"),
+    ):
+        if rows := _stored_attribute_rows(bindings, kind):
+            logger.warning(
+                what, len(rows), "; ".join(f"{path}{': ' if text else ''}{_one_line(text)}" for path, text in rows)
+            )
+
+
 def note_renamed_tests(bindings: tuple[tuple[str, str, str], ...]) -> None:
     """Log the test titles this run rewrote; the dry run's only outlet besides
     the diff."""
@@ -4539,6 +4804,18 @@ def note_renamed_tests(bindings: tuple[tuple[str, str, str], ...]) -> None:
             "%d test title(s) naming this flag's kept branch rewritten: %s",
             len(renamed),
             "; ".join(f"{path}: {_one_line(old)} -> {_one_line(new)}" for path, old, new in renamed),
+        )
+
+
+def note_off_branch_tests(bindings: tuple[tuple[str, str, str], ...]) -> None:
+    """Log each kept test whose title may describe the removed branch: the
+    pull request names the first few only."""
+    rows = [(path, text) for path, kind, text in bindings if kind == OFF_BRANCH_TEST]
+    if rows:
+        logger.info(
+            "%d kept test(s) may describe the removed branch: %s",
+            len(rows),
+            "; ".join(f"{path}: {_one_line(title)}" for path, title in rows),
         )
 
 
@@ -4710,14 +4987,15 @@ def note_deleted_tests(deleted_tests: tuple[tuple[str, str], ...]) -> None:
     test's title and what it asserts, and a reviewer should confirm each one.
     """
     if deleted_tests:
+        count = ts_title_state.count_of(deleted_tests)
         logger.warning(
             "%d test%s deleted or cut because %s title and assertions say %s the "
             "branch this removal deletes — check %s: %s",
-            len(deleted_tests),
-            " was" if len(deleted_tests) == 1 else "s were",
-            "its" if len(deleted_tests) == 1 else "their",
-            "it tests" if len(deleted_tests) == 1 else "they test",
-            "it" if len(deleted_tests) == 1 else "them",
+            count,
+            " was" if count == 1 else "s were",
+            "its" if count == 1 else "their",
+            "it tests" if count == 1 else "they test",
+            "it" if count == 1 else "them",
             "; ".join(f"{path}: {_one_line(title)}" for path, title in deleted_tests),
         )
 
@@ -4741,7 +5019,7 @@ _DECLARATION_SITE = (KEPT, LEFT, LEFT_COMPETING, ENUM_UNPROVEN)
 
 #: Why an entry was left in place, as one clause after its name.
 _LEFT_BECAUSE = {
-    LEFT: "some reads through it could not be resolved and are listed above.",
+    LEFT: "the places listed above may still need it.",
     LEFT_COMPETING: (
         "another declaration with the same name exists, so no read through it "
         "was resolved. Those reads still evaluate the flag and are not listed: "
@@ -4807,11 +5085,20 @@ def _enum_lines(
         ]
 
     if refused:
+        # Not told apart: a row may be a read or only keep the entry. Nor is the list
+        # complete: a read through an entry that was not proven has no row.
+        one = len(refused) == 1
         lines += [
-            f"> **⚠️ {len(refused)} reference(s) to this flag through an enum entry "
-            "or class attribute could not be resolved**, so those places were left as they are and "
-            "still evaluate the flag. Each line names the place and the reason. "
-            "Rewrite them by hand before archiving the flag:",
+            "> **⚠️ The enum entry or class attribute stays.** "
+            + (
+                "1 place uses the enum or class as a whole, loads a file this run can't name, or could "
+                "not be resolved. It may still read this flag, and so may a place that is not listed. "
+                if one else
+                f"{len(refused)} places use the enum or class as a whole, load a file this run can't name, or "
+                "could not be resolved. Some may still read this flag, and so may a place that is not listed. "
+            )
+            + "Before you archive the flag, check each place listed, search for the entry's name, and "
+            "rewrite every read of the flag. Then delete the entry by hand:",
             ">",
             *listed(
                 f"> - {_md_code(f'{path}:{line}')} — `{reason}`"
@@ -4920,13 +5207,50 @@ def split_competing(
 ) -> tuple[
     tuple[tuple[str, int, str, str], ...], tuple[tuple[str, int, str, str], ...]
 ]:
-    """``unresolved`` as (competing declarations, every other refusal).
+    """``unresolved`` as (competing declarations, every other refusal but the
+    route gates: :func:`route_gate_lines`).
 
     A competing declaration is a build variant or a second module, not a
     reference anyone has to rewrite, so it is reported apart.
     """
     competing = tuple(u for u in unresolved if u[2] == NAME_NOT_UNIQUE)
-    return competing, tuple(u for u in unresolved if u[2] != NAME_NOT_UNIQUE)
+    return competing, tuple(u for u in unresolved if u[2] not in (NAME_NOT_UNIQUE, *_ROUTE_GATES))
+
+
+_ROUTE_GATES = (ROUTE_GATE, ROUTE_GATE_UNREAD)
+
+
+def route_gate_lines(unresolved: tuple[tuple[str, int, str, str], ...]) -> list[str]:
+    """The pull request's paragraph about a route middleware naming the flag
+    that stays."""
+    lines: list[str] = []
+    unread = [u for u in unresolved if u[2] == ROUTE_GATE_UNREAD]
+    if unread:
+        lines = [
+            "> **⚠️ Route middleware this run can't read may still ask for this "
+            "feature.** So the class that defines it was kept. If none of these "
+            "lines asks for it, delete the class before you archive the flag:",
+            ">",
+            *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}" for path, line, _reason, text in unread[:20]],
+            *([f"> - ...and {len(unread) - 20} more"] if len(unread) > 20 else []),
+            "",
+        ]
+    gates = [u for u in unresolved if u[2] == ROUTE_GATE]
+    if not gates:
+        return lines
+    count = len(gates)
+    noun, verb = ("route gate", "names") if count == 1 else ("route gates", "name")
+    return [
+        f"> **⚠️ {count} {noun} still {verb} this flag.** Laravel Pennant's "
+        "`EnsureFeaturesAreActive` keeps asking for it there. A class that defines "
+        "the feature stays with it. Before you archive the flag, decide each one: "
+        "take the middleware off, or delete the routes behind it:",
+        ">",
+        *[f"> - {_md_code(f'{path}:{line}')} — {_md_code(text)}" for path, line, _reason, text in gates[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+        *lines,
+    ]
 
 
 def note_enum_findings(
@@ -4999,6 +5323,20 @@ def note_unresolved_references(unresolved: tuple[tuple[str, int, str, str], ...]
     WARNING, like :func:`note_declined_entries`: a kept declaration is not in
     the diff, so without this a dry run could not show why it stayed.
     """
+    gates = [u for u in unresolved if u[2] == ROUTE_GATE]
+    if gates:
+        logger.warning(
+            "%d route gate(s) still name the flag: %s",
+            len(gates),
+            "; ".join(f"{path}:{line} {_one_line(text)}" for path, line, _reason, text in gates),
+        )
+    unread = [u for u in unresolved if u[2] == ROUTE_GATE_UNREAD]
+    if unread:
+        logger.warning(
+            "the feature class was kept: route middleware this run can't read may still ask for this feature: %s",
+            "; ".join(f"{path}:{line} {_one_line(text)}" for path, line, _reason, text in unread),
+        )
+    unresolved = tuple(u for u in unresolved if u[2] not in _ROUTE_GATES)
     if unresolved:
         logger.warning(
             "%d reference%s to the flag's key constant could not be resolved, so "

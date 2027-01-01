@@ -92,11 +92,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import inert_calls, ts_option_params, ts_tests
+from flag_cleanup import inert_calls, ts_option_params, ts_tests, ts_title_state
 from flag_cleanup.ts_param_pins import _calls as _pin_calls
 from flag_cleanup.ts_param_pins import find_parameter_pins, pinned_calls
 from flag_cleanup.ts_syntax import _parse, _walk
@@ -125,6 +126,10 @@ from flag_cleanup.ts_tests import (
     _titled_tests,
     _words,
 )
+
+if TYPE_CHECKING:
+    from flag_cleanup import ts_shared_pins
+    from flag_cleanup.ts_shared_pins import Imported
 
 
 @dataclass(frozen=True)
@@ -269,6 +274,10 @@ UNSPLITTABLE = (
     "it runs both branches, asserts what only the deleted one does, and the "
     "part that runs the deleted branch cannot be cut out on its own"
 )
+SHARED = (
+    "it takes the value this removal deletes from {name!r}, which it shares with other tests, and nothing "
+    "proves that it only tests that value, so it may fail once the removal lands"
+)
 NOT_DELETED = (
     "it shares a line with other code, so it cannot be deleted on its own; move that code to a line of its own"
 )
@@ -336,6 +345,7 @@ def decide(
     flag_key: str,
     untreated: str,
     default: FlagDefault = FlagDefault(),
+    imported: Imported | None = None,
 ) -> list[Decision]:
     """Every test in ``source`` to delete, trim or refuse over, in source order.
 
@@ -344,8 +354,17 @@ def decide(
     delete, is not judged again here. A test
     :func:`~flag_cleanup.ts_tests.find_named_tests` names is named
     (:class:`ReportedTest`) unless this module decides it on its own.
+
+    A test still undecided that takes the removed value from a constant it
+    shares (:mod:`flag_cleanup.ts_shared_pins`; ``imported`` names those the
+    file imports) refuses the flag: the run empties the constant, and nothing
+    in the test says what that does to it. Not one that only hands the
+    constant to a setter once it has asserted everything
+    (:mod:`flag_cleanup.ts_last_handoff`).
     """
-    chosen, named = ts_tests.choose_tests(source, language, flag_key, untreated, default)
+    from flag_cleanup import ts_shared_pins
+
+    chosen, named = ts_tests.choose_tests(source, language, flag_key, untreated, default, imported)
     data = source.encode("utf-8")
     root = _parse(source, language)
     titled = _titled_tests(root, data)
@@ -377,10 +396,59 @@ def decide(
                 )
             )
     decided = {(d.callee, d.title, d.ordinal) for d in decisions}
+    reads = ts_shared_pins.readers(root, data, flag_key, untreated, imported)
+    refused = _shared_refusals(root, data, reads, {node.id for node in taken}) if reads else []
+    decisions += [d for d in refused if (d.callee, d.title, d.ordinal) not in decided]
+    decided |= {(d.callee, d.title, d.ordinal) for d in refused}
     decisions.extend(
         ReportedTest(n.callee, n.title, n.ordinal) for n in named if (n.callee, n.title, n.ordinal) not in decided
     )
     return decisions
+
+
+def decide_importer(source: str, language: str, flag_key: str, untreated: str, imported: Imported) -> list[Decision]:
+    """:func:`decide` for a file that never names the flag, only imports a
+    constant holding its removed value: nothing but the tests reading that
+    constant is judged. A title saying "off" in it is no more about this flag
+    than in any other file."""
+    from flag_cleanup import ts_shared_pins
+
+    data = source.encode("utf-8")
+    root = _parse(source, language)
+    reads = ts_shared_pins.readers(root, data, flag_key, untreated, imported)
+    if not reads:
+        return []
+    titled = _titled_tests(root, data)
+    titles = {node.id: title for node, _c, title in titled}
+    gone = {
+        read.test.id for read in reads
+        if read.test.id in titles and ts_shared_pins.proves(read, titles[read.test.id], flag_key, untreated)
+    }
+    chosen = [ts_tests._identity(node, titled) for node, _c, _t in titled if node.id in gone]
+    return [*chosen, *_shared_refusals(root, data, reads, gone)]
+
+
+def _shared_refusals(root: Node, data: bytes, reads: list[ts_shared_pins.Read], gone: set[int]) -> list[UndecidedTest]:
+    """The tests ``reads`` sit in that stay, ``gone`` being those that go."""
+    from flag_cleanup import ts_last_handoff
+
+    every = _titled_tests(root, data, parametrised=True)
+    handoffs = ts_last_handoff.Handoffs(root, data)
+    left: dict[int, str] = {}
+    for read in reads:
+        up: Node | None = read.test
+        while up is not None and up.id not in gone:
+            up = up.parent
+        if up is None and read.test.id not in left and not handoffs.after_every_assertion(read.node, read.test):
+            left[read.test.id] = read.name
+    refused = []
+    for node, _callee, title in every:
+        if node.id in left and not ts_tests.hedged(title):
+            identity = ts_tests._identity(node, every)
+            refused.append(
+                UndecidedTest(identity.callee, identity.title, identity.ordinal, SHARED.format(name=left[node.id]))
+            )
+    return refused
 
 
 def premise_titles(decisions: list[Decision]) -> frozenset[str]:
@@ -523,7 +591,12 @@ def apply(
     # be cut out of it, and left silently it would fail. One not found at all
     # was deleted already, by the rules or another pass.
     reasons += [f"{d.title!r}: {NOT_DELETED}" for d in stuck if d not in twins]
-    titles = [d.title for d in deleted if d not in twins and d not in switched and d not in title_only] + trimmed
+    inside = {d: d.inside for d in whole}
+    titles = [
+        title
+        for d in deleted if d not in twins and d not in switched and d not in title_only
+        for title in ts_title_state.rows_of(d.title, inside.get(d, ()))
+    ] + trimmed
     titles += [d.title + SWITCHED_SUFFIX for d in deleted if d in switched]
     titles += [d.title + TITLE_ONLY_SUFFIX for d in deleted if d in title_only]
     titles += [d.title + DUPLICATE.format(sibling=twins[d]) for d in deleted if d in twins]

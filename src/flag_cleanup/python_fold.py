@@ -450,11 +450,9 @@ def _settled(
     for statement, name, value, owner, bindings, path in pending:
         if _confined_to_its_function(name, owner, analysis._function_scopes) is not None:
             continue
-        first, last = _span_lines(owner)
-        counted = sum(
-            1 for spelled, row in analysis.tokens if spelled == name and first <= row <= last
-        )
-        if counted == len(analysis.loads(name, owner)) + _unrelated_uses(owner, name) + bindings:
+        if analysis._spelled(
+            name, owner, len(analysis.loads(name, owner)) + _unrelated_uses(owner, name) + bindings
+        ):
             found.add((statement.lineno, statement.col_offset, path, name, value))
     return frozenset(found)
 
@@ -854,21 +852,28 @@ class _OwnerFacts:
 
 
 class _Analysis:
-    """One parse of a file: its ``ast``, its symbol table and its NAME tokens."""
+    """One parse of a file: its ``ast``, its symbol table and its NAME tokens,
+    read on first use where the text can answer for them (:meth:`_spelled`)."""
 
     def __init__(
         self,
         source: str,
         tree: ast.AST,
         table: symtable.SymbolTable,
-        tokens: list[tuple[str, int]],
         statements: list[tuple[ast.AST, tuple[str, ...], ast.AST]],
+        tokens: list[tuple[str, int]] | None = None,
     ) -> None:
+        """``tokens`` are given for a file whose text alone may not answer."""
         self.tree = tree
         self.table = table
-        self.tokens = tokens
+        self.source = source
         self.data = source.encode("utf-8")
         self.lines = _line_offsets(self.data)
+        self.plain = tokens is None
+        self._given = tokens
+        stray = _STRAY_RETURN.search(source)
+        #: The first line whose number ``ast`` and ``lines`` may not agree on.
+        self._misplaced = None if stray is None else source.count("\n", 0, stray.start()) + 1
         self.statements = statements
         self._facts: dict[int, _OwnerFacts] = {}
         self._unrelated: dict[int, Counter[str]] = {}
@@ -893,10 +898,20 @@ class _Analysis:
             table = symtable.symtable(analysed, "<inline>", "exec")
         except (SyntaxError, ValueError):
             return None
+        # Where the tree does not come from this very text, or reads a name or a
+        # line end differently from it, only the tokens can say what the text
+        # spells. The same for `f_locals`, which is looked for in them.
+        if (
+            analysed == source
+            and source.isascii()
+            and "f_locals" not in source
+            and not _STRAY_RETURN.search(source)
+        ):
+            return cls(source, tree, table, statements)
         tokens = _name_tokens(source)
-        if tokens is None:  # pragma: no cover - unparseable is caught above
+        if tokens is None:
             return None
-        return cls(source, tree, table, tokens, statements)
+        return cls(source, tree, table, statements, tokens)
 
     def candidates(
         self, preexisting: frozenset[tuple[tuple[str, ...], str]]
@@ -915,18 +930,38 @@ class _Analysis:
         why = _confined_to_its_function(name, owner, self._function_scopes)
         if why is not None:
             return why
-        first, last = _span_lines(owner)
-        rows = self._token_rows.get(name, [])
-        counted = bisect.bisect_right(rows, last) - bisect.bisect_left(rows, first)
         unrelated = self._unrelated.get(id(owner))
         if unrelated is None:
             unrelated = self._unrelated[id(owner)] = _unrelated_names(owner)
-        if counted != self.facts(owner).loads[name] + unrelated[name] + 1:
+        if not self._spelled(name, owner, self.facts(owner).loads[name] + unrelated[name] + 1):
             return (
                 "the function spells the name somewhere other than a plain read "
                 "(another binding, a `del`, a `global`/`nonlocal`, or a default)"
             )
         return None
+
+    def _spelled(self, name: str, owner: ast.AST, times: int) -> bool:
+        """Whether ``owner`` holds exactly ``times`` NAME tokens spelling ``name``,
+        ``times`` of which the caller has already found in the tree.
+
+        Tokenising the file costs more than parsing it, and the text alone mostly
+        answers: it spells the name at least once per token, so a text with no
+        more spellings than the tree has uses holds no other token. Only for a
+        ``plain`` file (:meth:`of`), whose tree and text spell a name alike.
+        A file that turns out not to tokenise answers no.
+        """
+        first, last = _span_lines(owner)
+        if self._misplaced is not None and last >= self._misplaced:
+            return False
+        if self.plain:
+            begin = self.lines[first - 1]
+            end = self.lines[last] if last < len(self.lines) else len(self.data)
+            if self.data.count(name.encode(), begin, end) == times:
+                return True
+        if self.tokens is None:
+            return False
+        rows = self._token_rows.get(name, [])
+        return bisect.bisect_right(rows, last) - bisect.bisect_left(rows, first) == times
 
     @staticmethod
     def loads(name: str, owner: ast.AST) -> list[ast.Name]:
@@ -978,6 +1013,8 @@ class _Analysis:
         )
 
     def _echoes(self, field: ast.FormattedValue) -> bool:
+        if self._misplaced is not None and field.value.end_lineno >= self._misplaced:
+            return True  # its text cannot be found; `refusal` refuses the function
         after = self.data[_offset(self.lines, field.value.end_lineno, field.value.end_col_offset) :]
         return re.match(rb"(?:[\s)\\]|#[^\n]*\n)*=(?!=)", after) is not None
 
@@ -988,9 +1025,14 @@ class _Analysis:
         )
 
     @cached_property
+    def tokens(self) -> list[tuple[str, int]] | None:
+        """``None`` if a ``plain`` file does not tokenise; :meth:`of` refuses any other."""
+        return _name_tokens(self.source) if self.plain else self._given
+
+    @cached_property
     def _token_rows(self) -> dict[str, list[int]]:
         found: dict[str, list[int]] = {}
-        for spelled, row in self.tokens:
+        for spelled, row in self.tokens or ():
             found.setdefault(spelled, []).append(row)
         for rows in found.values():
             rows.sort()
@@ -1006,7 +1048,8 @@ class _Analysis:
 
     @cached_property
     def _frame_lines(self) -> list[int]:
-        return sorted(row for spelled, row in self.tokens if spelled == "f_locals")
+        # A plain file does not spell it (`of`).
+        return [] if self.plain else self._token_rows.get("f_locals", [])
 
     def read_by_name(self, name: str, owner: ast.AST) -> bool:
         """Whether the function hands out its locals by name, so the binding
@@ -1217,6 +1260,11 @@ def _unrelated_uses(tree: ast.AST, name: str) -> int:
         if (isinstance(node, ast.Attribute) and node.attr == name)
         or (isinstance(node, ast.keyword) and node.arg == name)
     )
+
+
+#: A carriage return that is not half of ``\r\n``: ``ast`` ends a line there, and
+#: neither the tokeniser nor :func:`_line_offsets` does.
+_STRAY_RETURN = re.compile(r"\r(?!\n)")
 
 
 def _name_tokens(source: str) -> list[tuple[str, int]] | None:

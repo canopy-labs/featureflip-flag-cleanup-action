@@ -756,7 +756,7 @@ def _library_names(
     )
 
 
-def may_export(path: Path, root: Path, name: str) -> bool | None:
+def may_export(path: Path, root: Path, name: str, holder: Path | None = None) -> bool | None:
     """Whether the library at ``path`` may export the top-level ``name``:
     ``False`` only when it provably does not, ``None`` when that cannot be
     known.
@@ -765,11 +765,12 @@ def may_export(path: Path, root: Path, name: str) -> bool | None:
     export whose ``show`` leaves ``name`` out (or whose ``hide`` names it)
     cannot bring it, whatever library it names, even one outside the
     checkout. Extension members are not names here; a type is asked about.
+    With ``holder``, only the ``name`` which that library declares counts.
     """
-    return _may_export(path, root, name, set(), 0)
+    return _may_export(path, root, name, holder, set(), 0)
 
 
-def _may_export(path: Path, root: Path, name: str, seen: set[Path], depth: int) -> bool | None:
+def _may_export(path: Path, root: Path, name: str, holder: Path | None, seen: set[Path], depth: int) -> bool | None:
     if depth > _MAX_DEPTH:
         return None
     if path in seen:
@@ -782,7 +783,7 @@ def _may_export(path: Path, root: Path, name: str, seen: set[Path], depth: int) 
     if declared is None:
         return None
     if name in declared.names:
-        return True
+        return holder in (None, path)  # its own declaration, before any it exports
     unknown = False
     for child in program.named_children:
         if child.type == "part_directive":
@@ -790,7 +791,7 @@ def _may_export(path: Path, root: Path, name: str, seen: set[Path], depth: int) 
             if part is None:
                 return None
             if name in part.names:
-                return True
+                return holder in (None, path)
             continue
         if child.type != "import_or_export":
             continue
@@ -816,7 +817,7 @@ def _may_export(path: Path, root: Path, name: str, seen: set[Path], depth: int) 
             return None
         for uri in uris:
             target = locate(uri, path, root)
-            answer = None if target is None else _may_export(target, root, name, seen, depth + 1)
+            answer = None if target is None else _may_export(target, root, name, holder, seen, depth + 1)
             if answer:
                 return True
             unknown = unknown or answer is None

@@ -12,7 +12,9 @@ mocking a read:
         ...
 
 ``override_switch`` and ``override_sample`` (from ``waffle.testutils``) take
-the same ``(name, active)``. What is decided is what :mod:`flag_cleanup.mock_stubs`
+the same ``(name, active)``. The name may be a constant instead of a
+literal (``@override_flag(KEY, active=False)``): :mod:`flag_cleanup.python_pin_keys`
+tells what it holds. What is decided is what :mod:`flag_cleanup.mock_stubs`
 decides for a stub. A pin of the KEPT value is dead once the flag is gone: a
 decorator's line goes, and a ``with`` hands its body back to the block around
 it. A test holding a pin of the REMOVED value is about code this removal
@@ -59,11 +61,13 @@ left over does nothing and is only a remaining mention of the key.
 
 from __future__ import annotations
 
+import ast
+import bisect
 import os
 import re
 import subprocess
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from tree_sitter import Node
@@ -73,13 +77,14 @@ from flag_cleanup import (
     python_override_classes,
     python_override_values,
     python_patches,
+    python_pin_keys,
     source_index,
     syntax,
 )
 from flag_cleanup.mock_stubs import KEPT_VALUE_TEST, STUB, TEST, TEST_CLASS, Removal
 
 #: The pins ``waffle.testutils`` provides, all ``(name, active)``.
-_PINS = frozenset({"override_flag", "override_switch", "override_sample"})
+_PINS = python_pin_keys.PINS
 _LITERALS = {"true": True, "false": False}
 
 
@@ -112,27 +117,58 @@ def _text(node: Node | None) -> str:
     return "" if node is None else node.text.decode("utf-8", "replace")
 
 
-def _pin_name(call: Node) -> str | None:
+def _pin_name(call: Node, aliases: dict[str, str] | None = None) -> str | None:
+    """Which pin ``call`` is; ``aliases`` (:func:`python_pin_keys.aliases`) is
+    worked out from its file when not given."""
     function = call.child_by_field_name("function")
     if function is None:
         return None
     if function.type == "attribute":
-        function = function.child_by_field_name("attribute")
-    name = _text(function) if function is not None and function.type == "identifier" else None
-    return name if name in _PINS else None
+        name = _text(function.child_by_field_name("attribute"))
+        return name if name in _PINS else None
+    if function.type != "identifier":
+        return None
+    if aliases is None:
+        root = call
+        while root.parent is not None:
+            root = root.parent
+        aliases = python_pin_keys.aliases(root, root.text)  # root-text-ok: searched, never sliced
+    return aliases.get(_text(function))
 
 
-def _pins_key(call: Node, flag_key: str, key_texts: frozenset[str]) -> bool:
-    """A pin call whose name argument is this flag's key."""
-    if call.type != "call" or _pin_name(call) is None:
-        return False
+@dataclass(frozen=True)
+class _Keyed:
+    """How the pins of one file are asked whose they are."""
+
+    flag_key: str
+    #: Further spellings of the key there, proven by the cross-file resolution.
+    texts: frozenset[str]
+    keys: python_pin_keys.PinKeys
+    source: str
+    path: str | None
+
+    def pins(self, call: Node) -> bool | None:
+        """Whether the pin ``call`` names this flag; ``None`` when that is not proven."""
+        name = _key_of(call)
+        if name is None:
+            return None
+        if name.type == "string" and _text(name)[:1] in ("'", '"'):
+            written = python_patches._string(name)
+            if written == self.flag_key or "\\" not in _text(name):
+                return written == self.flag_key
+        if name.type in ("identifier", "attribute") and _text(name) in self.texts:
+            return True
+        if name.type == "identifier" and self.keys.another(_text(name)):
+            return False
+        value = self.keys.value(name, self.source, self.path)
+        return None if value is None else value == self.flag_key
+
+
+def _key_of(call: Node) -> Node | None:
+    """The argument a pin takes its name from; ``None`` for none, or a splat."""
     positional, keywords = python_patches._arguments(call)
     name = positional[0] if positional else keywords.get("name")
-    if name is None:
-        return False
-    if name.type == "string":
-        return python_patches._string(name) == flag_key and not _text(name)[:1].lower() in ("f", "b")
-    return name.type in ("identifier", "attribute") and _text(name) in key_texts
+    return None if name is None or name.type in ("list_splat", "dictionary_splat") else name
 
 
 def _answer(call: Node) -> Node | None:
@@ -153,8 +189,32 @@ def _value(call: Node) -> bool | None:
     return None if answer is None else _LITERALS.get(answer.type)
 
 
-def _calls(root: Node, flag_key: str, key_texts: frozenset[str]) -> list[Node]:
-    return [n for n in mock_stubs._walk(root) if _pins_key(n, flag_key, key_texts)]
+def _pin_calls(root: Node, keyed: _Keyed) -> tuple[list[Node], list[Node], list[Node]]:
+    """The pins of this flag, those not proven to name it or another one, and
+    another flag's."""
+    data = keyed.source.encode("utf-8")
+    aliases = python_pin_keys.aliases(root, data)
+    # Only what holds a pin's name is looked into.
+    names = re.compile(rb"\b(?:" + "|".join(map(re.escape, aliases)).encode() + rb")\b")
+    spelled = [m.start() for m in names.finditer(data)]
+    mine: list[Node] = []
+    unproven: list[Node] = []
+    others: list[Node] = []
+    work = [root]
+    while work:
+        node = work.pop()
+        at = bisect.bisect_left(spelled, node.start_byte)
+        if at == len(spelled) or spelled[at] >= node.end_byte:
+            continue
+        work.extend(reversed(node.children))
+        if node.type != "call" or _pin_name(node, aliases) is None:
+            continue
+        pins = keyed.pins(node)
+        if pins:
+            mine.append(node)
+        else:
+            (unproven if pins is None else others).append(node)
+    return mine, unproven, others
 
 
 def _with_item_of(call: Node) -> Node | None:
@@ -723,18 +783,22 @@ def resolve(
     key_texts: Iterable[str] = (),
     repo_dir: str | None = None,
     path: str | None = None,
+    keys: python_pin_keys.PinKeys | None = None,
 ) -> tuple[str, list[Removal]]:
     """``source`` with every decidable waffle pin of ``flag_key`` resolved; what went.
 
     ``repo_dir`` is the checkout, and ``path`` this file in it: a test class
     pinned to the removed value is looked up there before it is deleted, and
-    without them none is."""
-    if not any(name in source for name in _PINS) or flag_key not in source and not key_texts:
+    without them none is. ``keys`` tells what a key that is no literal holds
+    (:mod:`flag_cleanup.python_pin_keys`), kept by a caller with many files."""
+    if not any(name in source for name in _PINS):
         return source, []
-    texts = frozenset(key_texts)
+    keys = keys or python_pin_keys.PinKeys(flag_key, repo_dir)
+    if flag_key not in source and not key_texts and keys.settled(source):
+        return source, []
     data = source.encode("utf-8")
-    root = syntax._parse(source, "python")
-    calls = _calls(root, flag_key, texts)
+    root = keys.root(source)
+    calls, unproven, _ = _pin_calls(root, _Keyed(flag_key, frozenset(key_texts), keys, source, path))
     if not calls:
         return source, []
     tests = {
@@ -785,7 +849,14 @@ def resolve(
     helpers: list[_Test] = []
     dropped_class_pins: list[_Pin] = []
     for pin in loose:
-        whole = _removed_value_class(pin, calls, tests, treatment, repo_dir, path, root, flag_key)
+        # A pin in the class that may name this flag is one it cannot read.
+        doubtful = [
+            c for c in unproven
+            if pin.node.parent is not None
+            and pin.node.parent.start_byte <= c.start_byte < pin.node.parent.end_byte
+            and keys.reaches(_key_of(c), source, path)
+        ] if pin.node.type == "decorator" and pin.value is (not treatment) else []  # identity: bools
+        whole = _removed_value_class(pin, [*calls, *doubtful], tests, treatment, repo_dir, path, root, flag_key)
         if isinstance(whole, _Partial):
             for test in whole.drop:
                 if not any(t.outer.id == test.outer.id for t in deleted):
@@ -962,7 +1033,12 @@ def _owner(node: Node) -> str:
 
 
 def refusal_reason(
-    source: str, flag_key: str, treatment: bool, key_texts: Iterable[str] = ()
+    source: str,
+    flag_key: str,
+    treatment: bool,
+    key_texts: Iterable[str] = (),
+    keys: python_pin_keys.PinKeys | None = None,
+    path: str | None = None,
 ) -> str | None:
     """Why a pin of ``flag_key`` left in ``source`` stops the removal, or ``None``.
 
@@ -972,14 +1048,137 @@ def refusal_reason(
     """
     if not any(name in source for name in _PINS):
         return None
-    for call in _calls(syntax._parse(source, "python"), flag_key, frozenset(key_texts)):
+    keys = keys or python_pin_keys.PinKeys(flag_key, None)
+    calls, _, _ = _pin_calls(syntax._parse(source, "python"), _Keyed(flag_key, frozenset(key_texts), keys, source, path))
+    for call in calls:
         value = _value(call)
         if value is treatment:  # identity: bools
             continue
-        where = " ".join(_text(call).split())
-        what = "the removed value" if value is not None else "a value this run cannot read"
-        return (
-            f"{where}{_owner(call)} pins the flag to {what} outside a single test this run "
-            "can delete, so the tests it covers would fail once the branch is gone"
-        )
+        return _left_reason(call, value)
     return None
+
+
+def _left_reason(call: Node, value: bool | None) -> str:
+    where = " ".join(_text(call).split())
+    what = "the removed value" if value is not None else "a value this run cannot read"
+    return (
+        f"{where}{_owner(call)} pins the flag to {what} outside a single test this run "
+        "can delete, so the tests it covers would fail once the branch is gone"
+    )
+
+
+@dataclass(frozen=True)
+class Left:
+    """A pin the pass left that would keep a test on the removed branch: its
+    text, by which it is found again after the transform, what it is on or in
+    (:func:`_owner`), and why."""
+
+    text: str
+    owner: str
+    reason: str
+
+
+def left(
+    source: str, path: str, treatment: bool, keys: python_pin_keys.PinKeys, key_texts: Iterable[str] = ()
+) -> list[Left]:
+    """The pins of ``source`` whose key is no plain literal and which would
+    keep a test on the branch that goes: one proven to name this flag, and one
+    that may (:meth:`python_pin_keys.PinKeys.reaches`). Asked before the
+    transform, which may delete the constants they name."""
+    if keys.settled(source):
+        return []
+    root = keys.root(source)
+    keyed = _Keyed(keys.flag_key, frozenset(key_texts), keys, source, path)
+    calls, unproven, others = _pin_calls(root, keyed)
+    found = [
+        Left(" ".join(_text(call).split()), _owner(call), _left_reason(call, _value(call)))
+        for call in calls
+        if _value(call) is not treatment  # identity: bools
+    ]
+    for call in unproven:
+        if _value(call) is treatment:  # identity: bools
+            continue
+        handed = keys.reaches(_key_of(call), source, path)
+        if handed and None not in handed and all(_hands_kept(keys, c, call, treatment, source, path) for c in handed):
+            continue
+        if handed:
+            text = " ".join(_text(call).split())
+            found.append(Left(text, _owner(call), _doubt(text + _owner(call))))
+    written = {(c.start_point[0] + 1, c.start_point[1]) for c in (*calls, *unproven, *others)}
+    for call in keys.handed_on(source, path):
+        if (call.lineno, call.col_offset) in written:
+            continue
+        booleans = {n.value for n in ast.walk(call) if isinstance(n, ast.Constant) and isinstance(n.value, bool)}
+        if booleans == {treatment}:
+            continue
+        text = " ".join((ast.get_source_segment(source, call) or "").split())
+        found.append(Left(text, "", _doubt(text)))
+    return found
+
+
+def left_in(
+    repo_dir: str, treatment: bool, originals: dict[str, str], keys: python_pin_keys.PinKeys
+) -> dict[str, list[Left]]:
+    """:func:`left` for every file of the checkout, as the test-double pass
+    leaves it. ``originals`` holds the customer's text of each file it changed,
+    whose lines the reasons give."""
+    keys.edited(originals)
+    found: dict[str, list[Left]] = {}
+    for path, source in keys.pin_files():
+        pins = left(source, path, treatment, keys)
+        if not pins:
+            continue
+        before = originals.get(os.path.abspath(path), source)
+        lines = _pin_lines(before, keys.root(before), pins)
+        found[path] = [
+            replace(p, reason=f"line {lines[p.text, p.owner]}: {p.reason}") if (p.text, p.owner) in lines else p
+            for p in pins
+        ]
+    keys.release()
+    return found
+
+
+def _pin_lines(source: str, root: Node, pins: list[Left]) -> dict[tuple[str, str], int]:
+    """The first line in ``source`` of the call each of ``pins`` is, by its text and what it is
+    on or in (and by its text alone, under ``""``)."""
+    wanted = {pin.text for pin in pins}
+    starts = "|".join(re.escape(text.split("(")[0].strip()).replace(r"\ ", r"\s*") for text in wanted)
+    spelled = [m.start() for m in re.finditer(starts.encode(), source.encode("utf-8"))]
+    found: dict[tuple[str, str], int] = {}
+    work = [root]
+    while work:
+        node = work.pop()
+        at = bisect.bisect_left(spelled, node.start_byte)
+        if at == len(spelled) or spelled[at] >= node.end_byte:
+            continue
+        work.extend(node.children)
+        if node.type == "call" and (text := " ".join(_text(node).split())) in wanted:
+            line = node.start_point[0] + 1
+            for owner in {_owner(node), ""}:
+                found[text, owner] = min(line, found.get((text, owner), line))
+    return found
+
+
+def still_left(path: str, pins: list[Left]) -> str | None:
+    """The reason of the first of ``pins`` that ``path`` still holds."""
+    try:
+        text = " ".join(Path(path).read_text(encoding="utf-8").split())
+    except (OSError, UnicodeDecodeError):
+        return None
+    return next((pin.reason for pin in pins if pin.text in text), None)
+
+
+def _hands_kept(
+    keys: python_pin_keys.PinKeys, handed: ast.Call, pin: Node, treatment: bool, source: str, path: str
+) -> bool:
+    """Whether ``handed``, a call giving the key to the helper around ``pin``,
+    also gives it the kept value for ``active``."""
+    value = keys.parameter(handed, _answer(pin), source, path)
+    return isinstance(value, ast.Constant) and value.value is treatment  # identity: bools
+
+
+def _doubt(where: str) -> str:
+    return (
+        f"{where} may pin this flag, by a name this run cannot settle, to a value other than "
+        "the one it keeps, so the tests it covers may fail once the branch is gone"
+    )

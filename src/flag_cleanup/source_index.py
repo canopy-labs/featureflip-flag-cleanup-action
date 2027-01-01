@@ -70,6 +70,8 @@ _listings: dict[str, tuple[SourceFile, ...]] | None = None
 #: outside :func:`forgetting`; see :func:`forget`.
 _forgotten: set[str] | None = None
 _roots: dict[str, str] | None = None
+#: What git answered :func:`toplevel`, by absolute directory.
+_tops: dict[str, str | None] | None = None
 _links: dict[str, tuple[Path, ...]] | None = None
 #: Named per-run memos another module keeps (:func:`run_memo`), or ``None``
 #: outside :func:`run_scope`.
@@ -107,9 +109,9 @@ RUBY_SUFFIXES = frozenset(
 #: ``bin/``, and also every ``Makefile`` and ``LICENSE``. Listed only for a
 #: caller that asks, as above, which judges each by its name or first line.
 NO_SUFFIX = frozenset({""})
-#: VB and F# project files: a program a C# project is built into when one
-#: references it. Listed only for a caller that asks, as above.
-PROJECT_SUFFIXES = frozenset({".vbproj", ".fsproj"})
+#: VB and F# project files, a program a C# project is built into when one
+#: references it, and the items projects share. Listed only for a caller that asks, as above.
+PROJECT_SUFFIXES = frozenset({".vbproj", ".fsproj", ".projitems"})
 #: .NET resource files, whose build generates a type named after the file.
 #: Listed only for a caller that asks, as above.
 RESOURCE_SUFFIXES = frozenset({".resx"})
@@ -118,15 +120,15 @@ RESOURCE_SUFFIXES = frozenset({".resx"})
 @contextmanager
 def run_scope() -> Iterator[None]:
     """Reuse one listing per checkout until the outermost scope exits."""
-    global _listings, _roots, _links, _memos
+    global _listings, _roots, _tops, _links, _memos
     if _listings is not None:
         yield
         return
-    _listings, _roots, _links, _memos = {}, {}, {}, {}
+    _listings, _roots, _tops, _links, _memos = {}, {}, {}, {}, {}
     try:
         yield
     finally:
-        _listings, _roots, _links, _memos = None, None, None, None
+        _listings, _roots, _tops, _links, _memos = None, None, None, None, None
 
 
 def run_memo(name: str) -> dict | None:
@@ -163,6 +165,13 @@ def transform_memo(name: str) -> dict | None:
     if _transform_memos is None:
         return run_memo(name)
     return _transform_memos.setdefault(name, {})
+
+
+def within_transform(name: str) -> dict | None:
+    """:func:`transform_memo` inside a :func:`forgetting` scope, ``None``
+    outside one: for what also depends on configs. Nobody edits those while a
+    transform runs, but they may differ by the next flag of the run."""
+    return None if _transform_memos is None else transform_memo(name)
 
 
 def forget(paths: Iterable[str]) -> None:
@@ -225,6 +234,35 @@ def all_suffixes() -> frozenset[str]:
     return frozenset(suffixes)
 
 
+def toplevel(directory: str) -> str | None:
+    """The root of the checkout holding ``directory``, an absolute path that
+    exists, or ``None`` outside one: git's own answer, asked once per run.
+
+    ``None`` too when git could not answer. That is not remembered: one
+    failed call must not make the rest of the run look for other readers of a
+    declaration in ``directory`` alone."""
+    if _tops is not None and directory in _tops:
+        return _tops[directory]
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            # For the one message read below, whatever the job's language is.
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError:
+        return None
+    top = result.stdout.strip() or None if result.returncode == 0 else None
+    outside = result.returncode == 128 and "not a git repository" in result.stderr
+    if _tops is not None and (top is not None or outside):
+        _tops[directory] = top
+        if top is not None:
+            _tops[top] = top
+    return top
+
+
 def checkout_root(repo_dir: str) -> str:
     """:func:`piranha_runner.checkout_root`, asked of git once per run."""
     from flag_cleanup import piranha_runner
@@ -233,8 +271,16 @@ def checkout_root(repo_dir: str) -> str:
         return piranha_runner.checkout_root(repo_dir)
     root = _roots.get(repo_dir)
     if root is None:
-        root = _roots[repo_dir] = piranha_runner.checkout_root(repo_dir)
+        root = piranha_runner.checkout_root(repo_dir)
+        # ``repo_dir`` itself is also the answer when git could not say.
+        if root != repo_dir or _answered(repo_dir):
+            _roots[repo_dir] = root
     return root
+
+
+def _answered(directory: str) -> bool:
+    """Whether git has said in this run which checkout holds ``directory``, if any."""
+    return _tops is not None and os.path.realpath(directory) in _tops
 
 
 def files(
@@ -300,9 +346,7 @@ def _list(root: str) -> tuple[SourceFile, ...]:
     base = Path(root)
     resolved_base = base.resolve()
     try:
-        staged = _ls_files(root, "--cached", "--stage")
-        others = _ls_files(root, "--others", "--exclude-standard")
-        ignored = _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
+        staged, others, ignored = _listed(root)
     except (OSError, subprocess.CalledProcessError):
         return tuple(_walked(source_files(base, suffixes, _SKIP_DIRS), base, resolved_base))
 
@@ -388,9 +432,7 @@ def symlinks(repo_dir: str) -> tuple[Path, ...]:
         return cached
     base = Path(root)
     try:
-        staged = _ls_files(root, "--cached", "--stage")
-        others = _ls_files(root, "--others", "--exclude-standard")
-        ignored = _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
+        staged, others, ignored = _listed(root)
     except (OSError, subprocess.CalledProcessError):
         return ()
     found: list[str] = []
@@ -437,6 +479,24 @@ def _links_below(directory: Path, skip_dirs: frozenset[str]) -> list[Path]:
         except OSError:
             continue
     return found
+
+
+def _listed(root: str) -> tuple[list[str], list[str], list[str]]:
+    """What git lists below ``root``: the index's entries (``mode object stage``,
+    a tab, the path), the untracked files, and what it ignores, a directory
+    ignored whole as one entry.
+
+    The first two come from ONE call, told apart by ``-t``'s tag: ``?`` is an
+    untracked path, every other tag an entry of the index.
+    """
+    if _answered(root) and toplevel(os.path.realpath(root)) is None:
+        raise FileNotFoundError(f"not a git checkout: {root}")  # git said so earlier in this run
+    staged: list[str] = []
+    others: list[str] = []
+    for entry in _ls_files(root, "-t", "--cached", "--stage", "--others", "--exclude-standard"):
+        tag, _, rest = entry.partition(" ")
+        (others if tag == "?" else staged).append(rest)
+    return staged, others, _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
 
 
 def _ls_files(root: str, *args: str) -> list[str]:

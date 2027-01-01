@@ -57,6 +57,11 @@ GENERATED_BARREL = "generated-barrel"
 UNKNOWN_MODULE = "unknown-module"
 OTHER_LANGUAGE = "other-language"
 UNSUPPORTED_FORM = "unsupported-form"
+#: A PHP file spells the name and declares one built at run time
+#: (``define($name, 1)``, ``class_alias(A::class, $name)``), which may be it.
+COMPUTED_NAME = "computed-name"
+#: A PHP file spells the name and does not parse whole, so it may declare it.
+UNPARSED_FILE = "unparsed-file"
 #: A proven reader left unfolded because a declaration it reads is kept by
 #: another refusal (:attr:`Profile.readers_need_deletable`). Its own form is
 #: fine; the refusal that keeps the declaration is listed beside it.
@@ -64,6 +69,17 @@ DECLARATION_KEPT = "declaration-kept"
 #: A read the profile proves, in a file a refusal keeps from folding anything
 #: (:attr:`Profile.held_reads`): the read stays as it is, unfolded.
 HELD_READ = "held-read"
+
+#: The one row standing for every plain ``X::class`` of a class that holds a
+#: key constant (:func:`listed`), at the constant's own declaration.
+CLASS_NAMED = "class-named"
+
+#: PHP: a route middleware that names the flag and stays, by whatever it names
+#: it (:mod:`flag_cleanup.php_route_gates`). Reported apart from the constants.
+ROUTE_GATE = "route-gate"
+#: PHP: a mention of that middleware which may ask for the flag, and so kept
+#: the flag's feature class.
+ROUTE_GATE_UNREAD = "route-gate-unread"
 
 #: What a declaration is. A constant can be deleted once every mention of it is
 #: a proven read; an enum entry never is (see :func:`enum_findings`).
@@ -207,6 +223,11 @@ class Refusal:
     #: a constant's module in a package that may be published, which keeps the
     #: declaration and changes nothing the checkout reads.
     harmless: bool = field(default=False, compare=False)
+    #: TypeScript/JavaScript: an escape of an ``enum`` that says nothing of a
+    #: write (a load of a file whose name only the run knows). It voids the
+    #: entry's reads only when some file shows a write of the entry
+    #: (:attr:`Profile.enum_written`).
+    unread: bool = field(default=False, compare=False)
     #: C#: the key's text, when the mention is the key of a call DESCRIBED to a
     #: mock (``Setup(x => x.IsEnabled(Keys.X))``), an expression tree no reader
     #: rule folds. The test-double pass resolves the line by this text.
@@ -214,6 +235,16 @@ class Refusal:
     #: The byte span of the node refused, when one was: what a judged take
     #: is matched by (:attr:`Profile.enum_relays`), never the line.
     span: tuple[int, int] = field(default=(-1, -1), compare=False)
+    #: PHP: the file declaring the constant whose class is only named here
+    #: (``X::class``, outside any call that could read a constant by name).
+    #: Judged like any refusal, and counted rather than listed (:func:`listed`).
+    names_class_of: str = ""
+
+    @property
+    def weight(self) -> int:
+        """How much an escape says against the entry: of two on one line, the
+        heavier is kept."""
+        return 0 if self.harmless else 1 if self.unread else 2
 
 
 @dataclass(frozen=True)
@@ -257,6 +288,9 @@ class Resolution:
     #: inside a branch the fold keeps (:attr:`Profile.reads_beside_mentions`).
     #: Their mentions stay, so :func:`still_mentions` asks only about reads.
     kept_mentions: frozenset[str] = frozenset()
+    #: Readers proven although they also use an enum entry in a way that is no
+    #: read (:attr:`Profile.reads_beside_entries`). Those uses stay.
+    beside_entries: frozenset[str] = frozenset()
     #: Whether the only thing keeping a declaration is a setter no pass can
     #: decide (:attr:`Profile.reads_beside_setters`): every refusal is in such
     #: a file and every kept declaration is named there. The reads fold and the
@@ -437,6 +471,17 @@ class Profile:
         ]
         | None
     ) = None
+    #: :attr:`references` of a file whose only refused mentions are uses of an
+    #: enum entry that are no flag read, with those set aside (TypeScript's
+    #: ``enum``): the entry stays whatever the file does, so its proven reads
+    #: fold beside them. They stay refusals, and are listed.
+    reads_beside_entries: (
+        Callable[
+            [str, str, tuple[KeyDeclaration, ...], frozenset[str], str],
+            tuple[list[KeyReference], list[Refusal]],
+        ]
+        | None
+    ) = None
     #: Whether a mention in a block the fold keeps must itself be one
     #: :attr:`reads_beside_mentions` sets aside (C#: only a mention whose value
     #: cannot reach a read). Unset, every mention there is set aside.
@@ -464,6 +509,9 @@ class Profile:
     #: a kept declaration, each listed as :data:`DECLARATION_KEPT`. Off, an
     #: escape leaves only its own file (TypeScript's).
     escapes_void_readers: bool = False
+    #: ``(path, source, entries)``: the entries a file shows a write of,
+    #: through any object. Asked only for a :attr:`Refusal.unread` escape.
+    enum_written: Callable[[str, str, tuple["KeyDeclaration", ...]], set[str]] | None = None
     #: Whether :attr:`enum_escapes` takes a ``relays`` list and fills it with
     #: ``(module, exported name, entries, path, line)`` for each export of an entry's
     #: owner again (a barrel's ``export { Flags } from``, ``export default
@@ -500,10 +548,23 @@ class Profile:
     #: names on under (TypeScript's ``export { X as Y } from``), so a file that
     #: spells only ``Y`` is scanned too. None for a language with no rename.
     reexport_aliases: Callable[[dict[str, str], set[str]], set[str]] | None = None
+    #: ``(source, classifier)``: the 1-based line declaring one of a file's
+    #: :attr:`declared_classifiers`. None for a language whose first mention of
+    #: the name is close enough.
+    classifier_line: Callable[[str, tuple[str, str]], int | None] | None = None
 
 
 class DeclarationsUnreadable(Exception):
-    """A file's declarations cannot all be read, so it might declare anything."""
+    """A file's declarations cannot all be read, so it might declare anything.
+
+    ``reason`` and ``line`` (1-based) say what stands in the way, for a
+    language that knows; without a line the refusal is put at the first
+    mention of the name."""
+
+    def __init__(self, what: object = None, reason: str = UNSUPPORTED_FORM, line: int | None = None) -> None:
+        super().__init__(what)
+        self.reason = reason
+        self.line = line
 
 
 _PROFILES: dict[str, Profile] = {}
@@ -986,6 +1047,11 @@ def _line_of(path: str, needle: str) -> tuple[int, str]:
     return 1, ""
 
 
+def _line_text(source: str, line: int) -> str:
+    lines = source.split("\n")
+    return lines[line - 1].strip() if line <= len(lines) else ""
+
+
 #: ``(repo_dir, accessors)`` of the :func:`resolve` call in progress, for a
 #: profile's :attr:`Profile.entry_findings` that has to look past its file
 #: (Dart's entry NAMED like the key). Unset outside one, where such a profile
@@ -1126,6 +1192,7 @@ def _resolve(
     readers: dict[str, tuple[KeyReference, ...]] = {}
     kept_mentions: set[str] = set()
     kept_setters: set[str] = set()
+    beside_entries: set[str] = set()
     held: list[Refusal] = []
     # declaring files some mention stops from being deleted
     blocked: set[str] = set(kept_at_home)
@@ -1377,6 +1444,11 @@ def _resolve(
                     reads = setter_reads
                     kept_mentions.add(path)
                     kept_setters.add(path)
+            if refused and not reads and path not in kept_mentions and profile.reads_beside_entries is not None:
+                entry_reads, entry_refused = profile.reads_beside_entries(path, source, visible, accessor_set, repo_dir)
+                if entry_reads and not entry_refused:
+                    reads = entry_reads
+                    beside_entries.add(path)
         if reads:
             readers[path] = tuple(reads)
         elif refused and profile.held_reads is not None:
@@ -1478,9 +1550,18 @@ def _resolve(
             # Re-exported deeper than this follows: what the last ones reach
             # is not judged.
             mutated |= {d.entry for d in relayed.values()}
+        unread_entries = {e.entry for e in found_escapes if e.unread}
+        written: set[str] = set()
+        if unread_entries and profile.enum_written is not None:
+            asked = tuple(d for d in judged_entries if d.entry in unread_entries)
+            for path, source in sources.items():
+                if source is None or path in ignored:
+                    continue
+                if path.endswith(family_extensions) or Path(path).suffix in (unparsed or ()):
+                    written |= profile.enum_written(path, source, asked)
         for escape in found_escapes:
             escaped.add(escape.entry)
-            if not escape.harmless:
+            if not escape.harmless and (not escape.unread or escape.entry in written):
                 mutated.add(escape.entry)
             if (escape.path, escape.line, escape.entry) not in refused_at:
                 refused_at.add((escape.path, escape.line, escape.entry))
@@ -1578,12 +1659,33 @@ def _resolve(
         home_findings=home_findings,
         kept_reads_fold=kept_reads_fold,
         kept_mentions=frozenset(kept_mentions),
+        beside_entries=frozenset(beside_entries),
         kept_by_setters=bool(kept_setters)
         and not home_findings
         and all(r.path in kept_setters for r in refusals)
         and blocked | duplicated <= setter_blocked,
         held_reads=tuple(dict.fromkeys(held)),
     )
+
+
+def listed(resolution: Resolution) -> tuple[Refusal, ...]:
+    """The refusals as they are shown: those that only name a constant's class
+    (:attr:`Refusal.names_class_of`) as one row for each constant, with the
+    number of files. Presentation alone: every decision reads ``refusals``."""
+    naming: dict[str, set[str]] = defaultdict(set)
+    for refusal in resolution.refusals:
+        if refusal.names_class_of:
+            naming[refusal.names_class_of].add(refusal.path)
+    rows = [r for r in resolution.refusals if not r.names_class_of]
+    for decl in resolution.declarations:
+        files = len(naming.get(decl.path, ())) if decl.kind == CONSTANT else 0
+        if files:
+            line, text = _line_of(decl.path, decl.name)
+            count = "1 file names" if files == 1 else f"{files} files name"
+            rows.append(
+                Refusal(decl.path, line, CLASS_NAMED, f"{text} (its text is the key; {count} a class holding it)")
+            )
+    return tuple(rows)
 
 
 def _unnamed_elsewhere(
@@ -1934,11 +2036,11 @@ def _competing(
         profile = _profile_for(path)
         if profile is None:
             continue
-        found: list[tuple[KeyDeclaration, str, str]] = []
+        found: list[tuple[KeyDeclaration, str, str, int | None]] = []
         try:
             names = profile.declared_names(path, source)
             classifiers = profile.declared_classifiers(path, source)
-        except DeclarationsUnreadable:
+        except DeclarationsUnreadable as unreadable:
             for decl in unique:
                 spelled = [w for w in (decl.name, decl.owner) if w is not None]
                 flags = re.IGNORECASE if _case_insensitive(path) else 0
@@ -1951,29 +2053,29 @@ def _competing(
                     None,
                 )
                 if needle is not None:
-                    found.append((decl, needle, UNSUPPORTED_FORM))
+                    found.append((decl, needle, unreadable.reason, unreadable.line))
         else:
             for qualified in names:
                 decl = by_name.get(qualified)
                 if decl is not None:
-                    found.append((decl, decl.name, NAME_NOT_UNIQUE))
+                    found.append((decl, decl.name, NAME_NOT_UNIQUE, None))
                 module, owner, name = qualified
                 if owner is None:
                     found.extend(
-                        (d, name, NAME_NOT_UNIQUE) for d in by_owner.get((module, name), ())
+                        (d, name, NAME_NOT_UNIQUE, None) for d in by_owner.get((module, name), ())
                     )
             for classifier in classifiers:
-                found.extend(
-                    (d, classifier[1], NAME_NOT_UNIQUE)
-                    for d in (*by_owner.get(classifier, ()), *by_owner_prefix.get(classifier, ()))
-                )
+                competing = (*by_owner.get(classifier, ()), *by_owner_prefix.get(classifier, ()))
+                if competing:
+                    at = profile.classifier_line(source, classifier) if profile.classifier_line else None
+                    found.extend((d, classifier[1], NAME_NOT_UNIQUE, at) for d in competing)
         here: set[KeyDeclaration] = set()  # one refusal per declaration per file
-        for decl, needle, reason in found:
+        for decl, needle, reason, at in found:
             if decl.path == path or decl in here:
                 continue
             here.add(decl)
             voided.add(decl)
-            line, text = _line_of(path, needle)
+            line, text = _line_of(path, needle) if at is None else (at, _line_text(source, at))
             refusals.append(Refusal(path, line, reason, text, decl.entry))
     return voided
 
@@ -2109,6 +2211,8 @@ def still_mentions(
     if resolved in resolution.kept_mentions and profile.reads_beside_mentions is not None:
         # Its mentions stay with the kept declaration; only a read left unfolded counts.
         judge = profile.reads_beside_mentions
+    if resolved in resolution.beside_entries and profile.reads_beside_entries is not None:
+        judge = profile.reads_beside_entries
     reads, refused = judge(resolved, source, visible, frozenset(accessors), repo_dir)
     return bool(reads or any(not r.harmless for r in refused))
 

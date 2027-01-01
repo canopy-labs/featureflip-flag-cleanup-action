@@ -159,23 +159,8 @@ holes = ["treated", "stale_flag_name"]
 # Holes name `sentinel` and not `stale_flag_name`: a call-site file names no
 # key, and the engine skips a file holding none of a seed's hole values.
 #
-# The discarded-statement rule comes first, so a call made only for its value's
-# sake leaves nothing behind rather than a bare `true;`. It needs no argument
-# filter, because the wrapper pass refuses every call whose arguments do work.
-[[rules]]
-name = "delete_discarded_sentinel_statement"
-query = """(
-  (expression_statement
-    (call_expression
-      function: (identifier) @sdk_fn
-    ) @call
-  ) @stmt
-  (#eq? @sdk_fn "@sentinel")
-)"""
-replace_node = "stmt"
-replace = ""
-holes = ["sentinel"]
-
+# A call made for nothing becomes a bare literal here, and the engine deletes
+# that statement as it does for a direct read (0.83.0).
 [[rules]]
 name = "replace_sentinel_read_with_boolean_literal"
 query = """(

@@ -50,7 +50,9 @@ So a mention is set aside only when all three hold:
    its receiver is proven of a type no SDK read belongs to
    (:func:`cs_receiver_types.proven`), so a client handed over by another
    package's API or held as ``dynamic`` counts. A call through ``?.`` is a
-   call like any other.
+   call like any other. Where such a read exists, a logger call on a receiver
+   declared ``ILogger`` still counts while none can run in one process with
+   it (:func:`_logs_closed`).
 
 3. The call's value is not kept: it is a statement of its own, the ``=>``
    body of a ``void`` member, or only a condition (a logger scope may also be
@@ -61,8 +63,10 @@ Anything else is a mention as before.
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -85,10 +89,15 @@ _NOT_A_TYPE = frozenset(
 )
 
 
-def is_sink(node: Node, repo_dir: str, accessors: Iterable[str] = ()) -> bool:
+def is_sink(node: Node, repo_dir: str, accessors: Iterable[str] = (), beside_a_read: bool = True,
+            path: str | None = None) -> bool:
     """Whether the mention ``node`` (the constant's identifier, qualified or
     not) is set aside by the rule the module states. ``accessors``: the
-    run's configured accessors (the SDK reads always count)."""
+    run's configured accessors (the SDK reads always count).
+    ``beside_a_read``: the mention stands in the branch a folded read keeps.
+    Elsewhere an attribute argument may be a gate or a test's row and a
+    ``case`` may lead to a read, so neither counts. ``path``: the file
+    holding the mention; without it no read is proven apart from it."""
     reads = _read_names(accessors)
     expression = node
     while (
@@ -102,14 +111,14 @@ def is_sink(node: Node, repo_dir: str, accessors: Iterable[str] = ()) -> bool:
     if parent is None:
         return False
     if parent.type == "attribute_argument":
-        return True
+        return beside_a_read
     if parent.type == "constant_pattern":
-        return parent.parent is not None and parent.parent.type == "switch_section"
+        return beside_a_read and parent.parent is not None and parent.parent.type == "switch_section"
     if parent.type == "interpolation":
         string = parent.parent
         if string is None or string.type != "interpolated_string_expression" or _custom_handlers(repo_dir):
             return False
-        return _closed(repo_dir, reads) and _into_sink(string, repo_dir, reads)
+        return _settled(string.parent, repo_dir, reads, path) and _into_sink(string, repo_dir, reads)
     if parent.type != "argument":
         return False
     call = _call_of(parent)
@@ -120,8 +129,202 @@ def is_sink(node: Node, repo_dir: str, accessors: Iterable[str] = ()) -> bool:
         if function is not None and function.type == "identifier" and _text(function) == "nameof":
             return True
         if _is_format(function):
-            return _closed(repo_dir, accessors) and _into_sink(call, repo_dir, reads)
-    return _closed(repo_dir, accessors) and _sink_call(call, repo_dir, reads)
+            return _settled(call.parent, repo_dir, accessors, path) and _into_sink(call, repo_dir, reads)
+    return _settled(parent, repo_dir, accessors, path) and _sink_call(call, repo_dir, reads)
+
+
+def _settled(argument: Node | None, repo_dir: str, accessors: Iterable[str], path: str | None) -> bool:
+    """Condition 2 for the value handed over as ``argument``: no read in the
+    checkout takes a value handed to it, or the value goes to a logger and no
+    such read can run in one process with it."""
+    if _closed(repo_dir, accessors):
+        return True
+    call = _call_of(argument) if argument is not None and argument.type == "argument" else None
+    if call is None or call.type != "invocation_expression":
+        return False
+    function = call.child_by_field_name("function")
+    if function is None or function.type != "member_access_expression":
+        return False
+    name = function.child_by_field_name("name")
+    spelled = _method_name(name) if name is not None else ""
+    return (
+        spelled in _LOGGER_CALLS
+        and _ilogger_receiver(function, spelled, repo_dir)
+        and path is not None
+        and _logs_closed(path, accessors)
+    )
+
+
+#: What :func:`one_question` has worked out, ``None`` outside one.
+_ANSWERS: ContextVar[dict | None] = ContextVar("cs_mention_answers", default=None)
+
+
+@contextmanager
+def one_question() -> Iterator[None]:
+    """Judge every mention of one file against one state of the checkout: what
+    condition 2 finds is kept until it ends. No file changes meanwhile."""
+    token = _ANSWERS.set({})
+    try:
+        yield
+    finally:
+        _ANSWERS.reset(token)
+
+
+def _once(key: tuple, work: Callable[[], "bool"]) -> bool:
+    """``work()``, asked once per ``key`` in a :func:`one_question`."""
+    answers = _ANSWERS.get()
+    if answers is None:
+        return work()
+    if key not in answers:
+        answers[key] = work()
+    return answers[key]
+
+
+def _logs_closed(path: str, accessors: Iterable[str]) -> bool:
+    """Whether no read taking a value handed to it can run in one process with
+    the file ``path``: a log record then has no such read to come back into.
+    Only the accessors and the reads of an SDK in scope count. Two files run
+    together when some project references both of theirs (itself included), or
+    a file-based app does. A package is taken as published, whatever source
+    of it the checkout holds. Anything the project graph cannot tell counts as
+    together: an untrusted graph, a mention outside every project, and what
+    :func:`_programs` reports. A read outside every project is compiled by
+    none, so it runs in no program (a sample, a test's fixture)."""
+    repo_dir = str(Path(path).parent)
+    spellings = FLAG_SPELLINGS.get()
+    return _once(
+        ("logs", path, frozenset(accessors), spellings),
+        lambda: _reads_apart(path, _scoped_reads(repo_dir, accessors), spellings),
+    )
+
+
+def _reads_apart(path: str, scoped: frozenset[str], key: "frozenset[str] | None") -> bool:
+    """:func:`_logs_closed`, unmemoized."""
+    from flag_cleanup import cross_file_csharp, csharp_family
+
+    repo_dir = str(Path(path).parent)
+    root = source_index.checkout_root(repo_dir)
+    graph = csharp_family.project_graph(root)
+    if graph is None:
+        return False
+    projects = cross_file_csharp._project_dirs(root)
+
+    def homes(file: str) -> set[Path]:
+        return set(csharp_family._enclosing(str(Path(file).resolve()), projects, root))
+
+    def reached(start: Iterable[Path]) -> set[Path]:
+        seen: set[Path] = set()
+        pending = list(start)
+        while pending:
+            current = pending.pop()
+            if current not in seen:
+                seen.add(current)
+                pending.extend(graph.get(current, ()))
+        return seen
+
+    here = homes(path)
+    if not here:
+        return False
+    sites = {re.sub(r":\d+$", "", site) for site in variable_key_reads(repo_dir, scoped, key=key)}
+    if not sites:
+        return True
+    known, apps = _programs(root)
+    if not known:
+        return False
+    built = [reached((project,)) for project in {*projects, *graph}]
+    for app in apps:
+        modelled = csharp_family.file_app(root, app)
+        if modelled is None or modelled.refusal is not None or app in sites:
+            return False
+        built.append(reached(modelled.refs))
+    together = set().union(*(b for b in built if b & here))
+    return not any(homes(site) & together for site in sites)
+
+
+#: Files holding code a program may load an assembly from.
+_CODE = (".cs", ".razor", ".cshtml", ".fs", ".vb")
+#: Programs the project graph does not read: a C++/CLI project, a script.
+_UNREAD_PROGRAMS = (".vcxproj", ".csx", ".fsx")
+_MSBUILD_FILES = (".csproj", ".vbproj", ".fsproj", ".props", ".targets")
+#: Loads :data:`csharp_family._RUNTIME_LOAD` leaves out: one handed over as a
+#: method group, a type created by its assembly's name, a plugin library's.
+_OTHER_LOADS = re.compile(
+    r"\b(?:UnsafeLoadFrom|LoadFrom|LoadFile|LoadFromAssemblyPath|LoadFromAssemblyName|LoadFromStream|LoadWithPartialName)\b"
+    r"|\bAssembly\s*\.\s*Load\b(?!\s*\()|\bType\s*\.\s*GetType\b(?!\s*\()"
+    r"|\busing\s+\w+\s*=\s*(?:global::)?System\s*\.\s*Reflection\s*\.\s*Assembly\s*;"
+    r"|\b\w*[dD]omain\s*\.\s*Load\b|\bAppDomain\b[\s\S]*?\.\s*Load\s*\("
+    r"|\bActivator\s*\.\s*CreateInstance\s*\(\s*[@$]*\""
+    r"|HostingStartupAssemblies|HOSTINGSTARTUPASSEMBLIES"
+    r"|\b(?:DirectoryCatalog|AssemblyCatalog|ApplicationCatalog|PluginLoader|AssemblyDependencyResolver)\b"
+    r"|\b(?:CSharpScript|CSharpCodeProvider)\b"  # compiles and runs C#; a Roslyn compilation needs a load to run
+)
+#: A PowerShell script loading an assembly.
+_SCRIPT_LOAD = re.compile(r"\bAdd-Type\b|\.dll\b", re.IGNORECASE)
+#: A solution's website project, whose directory is compiled with no project file.
+_WEBSITE = re.compile(
+    r"""E24C65DC-7377-472B-9ABA-BC803B73C61A|\bType\s*=\s*["']Website["']""", re.IGNORECASE
+)
+#: A Razor file a project compiles from outside its directory.
+_OUTSIDE_RAZOR = re.compile(r"""\bInclude\s*=\s*["'][^"']*(?:\.\.|\$\()[^"']*(?:\.(?:razor|cshtml)\b|\*\s*["';])""", re.IGNORECASE)
+
+
+def _razor_link(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link to a Razor file or a directory
+    holding one; one that cannot be followed counts."""
+    if not path.is_symlink():
+        return False
+    try:
+        target = path.resolve()
+        found = [target] if target.is_file() else target.rglob("*") if target.is_dir() else ()
+        return any(f.suffix.lower() in (".razor", ".cshtml") for f in found)
+    except (OSError, RuntimeError):
+        return True
+
+
+def _programs(root: str) -> tuple[bool, list[str]]:
+    """Whether the project graph shows every program of the checkout, and the
+    C# files holding a ``#:`` directive, each a program of its own
+    (:func:`csharp_family.file_app`). It does not when code loads an assembly
+    at run time, a C# or Razor file is reached through a symbolic link, a project is
+    of a kind the graph does not read (a website a solution lists among them)
+    or its name is spelled in another case, or a project compiles a Razor file from outside its directory. Ignored
+    files included."""
+    from flag_cleanup import csharp_family
+
+    known, apps = not csharp_family._symlinked_source(root), []
+    for here, dirs, files in os.walk(root):
+        if not known:
+            break
+        dirs[:] = [d for d in dirs if d not in csharp_family._WALK_SKIPS]
+        if any(_razor_link(Path(here, name)) for name in (*dirs, *files)):
+            known = False
+        for name in files:
+            suffix = Path(name).suffix
+            lowered = suffix.lower()
+            if lowered in _UNREAD_PROGRAMS or (lowered in _MSBUILD_FILES and suffix != lowered) or (
+                name.lower() in ("directory.build.props", "directory.build.targets") and not name.startswith("Directory.Build.")
+            ):
+                known = False
+            elif lowered in _CODE or lowered in _MSBUILD_FILES or lowered in (".sln", ".slnx", ".ps1") or (
+                name == "launchSettings.json"
+            ):
+                file = Path(here, name)
+                try:
+                    text = file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    known = False
+                    continue
+                if lowered in (".ps1", ".json"):
+                    known = known and (_SCRIPT_LOAD if lowered == ".ps1" else _OTHER_LOADS).search(text) is None
+                    continue
+                if lowered not in _CODE:
+                    known = known and _OUTSIDE_RAZOR.search(text) is None and _WEBSITE.search(text) is None
+                    continue
+                if csharp_family._RUNTIME_LOAD.search(text) or _OTHER_LOADS.search(text):
+                    known = False
+                if lowered == ".cs" and re.search(r"^\ufeff?\s*#:", text, re.M):
+                    apps.append(str(file))
+    return known, apps
 
 
 def _closed(repo_dir: str, accessors: Iterable[str]) -> bool:
@@ -131,9 +334,13 @@ def _closed(repo_dir: str, accessors: Iterable[str]) -> bool:
     a private method's parameter every call fixes to values none of which is
     a spelling of the flag (:data:`FLAG_SPELLINGS`, :func:`_parameter_keys`)
     takes no value handed to it."""
-    scoped = _scoped_reads(repo_dir, accessors)
     key = FLAG_SPELLINGS.get()
-    return not variable_key_reads(repo_dir, _read_names(accessors) | scoped, _read_names(accessors) - scoped, key)
+
+    def judged() -> bool:
+        scoped = _scoped_reads(repo_dir, accessors)
+        return not variable_key_reads(repo_dir, _read_names(accessors) | scoped, _read_names(accessors) - scoped, key)
+
+    return _once(("closed", repo_dir, frozenset(accessors), key), judged)
 
 
 def _scoped_reads(repo_dir: str, accessors: Iterable[str]) -> frozenset[str]:

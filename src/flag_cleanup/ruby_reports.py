@@ -30,6 +30,11 @@ TITLED_OFF_TEST = "test titled for the removed state"
 #: A ``before`` pin of the removed value left in a spec, and a test under one.
 LEFT_PIN = "removed-value pin left in place"
 RED_TEST = "test still running the removed value"
+RED_TESTS = "tests still running the removed value"
+#: A definition that may make a test under a name put together at run time.
+UNREAD_TEST = "may be a test that runs with the removed value"
+#: What :func:`left_pin_rows` reports.
+LEFT_PINS = (LEFT_PIN, RED_TEST, RED_TESTS, UNREAD_TEST)
 
 _SPEC_NAME = re.compile(r"(?:_spec|_test)\.rb$")
 
@@ -143,10 +148,11 @@ def ruby_off_title(title: str, patterns: list[re.Pattern[str]]) -> bool:
 
 def left_pin_rows(
     originals: dict[str, str], current: dict[str, str], repo_dir: str, flag_key: str, treatment: bool,
-    accessors: tuple[str, ...], spellings: tuple[str, ...],
+    accessors: tuple[str, ...], spellings: tuple[str, ...], refused: dict[str, str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Rows naming the hook pins the run left in a spec, and the tests under
-    them that run the removed value (:func:`mock_stubs.ruby_left_pins`)."""
+    them that run the removed value (:func:`mock_stubs.ruby_left_pins`). Into ``refused`` goes, by
+    path, why a test the file makes at run time refuses the flag."""
     rows: list[tuple[str, str, str]] = []
     before = {os.path.realpath(path): text for path, text in originals.items()}
     after = {os.path.realpath(path): text for path, text in current.items()}
@@ -160,11 +166,17 @@ def left_pin_rows(
             continue
         if not any(spelling in text for spelling in (flag_key, *spellings)):
             continue
-        pins, tests = mock_stubs.ruby_left_pins(text, flag_key, treatment, accessors, spellings)
-        now = after.get(path, text)
+        pins, tests, groups = mock_stubs.ruby_left_pins(
+            text, flag_key, treatment, accessors, spellings, after.get(path, text)
+        )
         relative = os.path.relpath(spec.path, repo_dir)
         rows += [(relative, LEFT_PIN, pin) for pin in pins]
-        rows += [(relative, RED_TEST, test) for test in tests if test in now]
+        rows += [(relative, RED_TEST, test) for test in tests]
+        rows += [(relative, RED_TESTS, group) for group in groups]
+        reason, unread = mock_stubs.ruby_run_time_tests(text, after.get(path, text), flag_key, treatment, accessors, spellings)
+        if reason is not None and refused is not None:
+            refused[str(spec.path)] = reason
+        rows += [(relative, UNREAD_TEST, one) for one in unread]
     return rows
 
 

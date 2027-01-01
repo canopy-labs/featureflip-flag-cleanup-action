@@ -689,7 +689,8 @@ _INSTALLABLE: dict[str, frozenset[str]] = {}
 def installable_packages(repo_dir: str) -> frozenset[str]:
     """Every package a ``package.json`` in the checkout declares or one of its
     lockfiles lists, so possibly installed whether declared or not."""
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+    from flag_cleanup.source_index import checkout_root
 
     root = str(Path(checkout_root(repo_dir)).resolve())
     if root not in _INSTALLABLE:
@@ -734,7 +735,7 @@ def may_be_package(reader_path: str, spec: str, repo_dir: str) -> bool:
     bundler listing ``node_modules`` first, look there before the alias does:
     a Node built-in, a package the checkout declares or locks, or a
     ``node_modules/<name>`` above the reader."""
-    from flag_cleanup.piranha_runner import checkout_root
+    from flag_cleanup.source_index import checkout_root
 
     if spec.startswith("node:"):
         return True
@@ -838,7 +839,6 @@ _GLOBALS = frozenset(
         "sessionStorage", "performance", "crypto",
     }
 )
-_TRANSPARENT = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 
 
 def _reach(path: str, file: ts_scope.File, wrapper: wi.Wrapper, repo_dir: str, packages: Callable[[], frozenset[str]]) -> _Reach:
@@ -933,7 +933,8 @@ _MOCK_DIR = re.compile(r"(^|[/\\])(__mocks__|mocks)([/\\]|$)")
 
 def config_files(repo_dir: str) -> list[Path]:
     """Every ``package.json`` and Jest/Vite/Vitest config in the checkout."""
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+    from flag_cleanup.source_index import checkout_root
 
     return [
         p for p in source_files(Path(checkout_root(repo_dir)), _CONFIG_SUFFIXES, _SKIP_DIRS)
@@ -984,7 +985,8 @@ def setup_files(repo_dir: str, *, skip_comments: bool = False, skip_named: bool 
     option word that is no option (:func:`_not_an_option`: inside a path or on
     a comment line) is passed over; other callers keep the plain scan, where
     such a word leaves the list unknown."""
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+    from flag_cleanup.source_index import checkout_root
 
     listed = source_files(Path(checkout_root(repo_dir)), (*_CONFIG_SUFFIXES, ".yml", ".yaml", ".jsonc"), _SKIP_DIRS)
     configs = {
@@ -1443,7 +1445,7 @@ class Index:
     def build(cls, repo_dir: str, wrapper: wi.Wrapper, settled: Mapping[str, Settled] | None = None) -> Index:
         """``settled``: the class mocks a test-double round settled
         (:func:`settled_mocks`), passed over when this indexes the result."""
-        from flag_cleanup.piranha_runner import checkout_root
+        from flag_cleanup.source_index import checkout_root
 
         index = cls(repo_dir=repo_dir, files=ts_scope.Files(checkout_root(repo_dir)))
         declarations = cross_file_ts.declaration_file(wrapper.path)
@@ -2913,8 +2915,6 @@ _EACH_HOOKS = frozenset({"beforeEach"})
 _RESETS_ALL = re.compile(r"(?<![\w$])(?:resetAllMocks|restoreAllMocks)(?![\w$])")
 #: Declarations that run wherever their scope starts, before any statement.
 _HOISTED = frozenset({"function_declaration", "generator_function_declaration"})
-#: Nodes that hand on the value they wrap.
-_TRANSPARENT = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"})
 
 
 @dataclass(frozen=True)
@@ -3646,7 +3646,7 @@ def _every(results: Iterable[bool], files: ts_scope.Files) -> bool:
 def _global_name(file: ts_scope.File, name: str) -> bool:
     """Whether ``name`` in ``file`` means a global: nothing binds it, or only
     an ambient ``declare`` does (``declare const process: …``)."""
-    found = ts_scope.bindings(file.root, name)
+    found = file.bindings(name)
     return all(any(a.type == "ambient_declaration" for a in _ancestors(b)) for b in found)
 
 
@@ -4509,7 +4509,8 @@ def _names_package(spec: str | None, name: str) -> bool:
 
 
 def _scan_package_doubles(name: str, files: ts_scope.Files, accessors: frozenset[str], key: str = "") -> bool:
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+    from flag_cleanup.source_index import checkout_root
 
     repo_dir = files.repo_dir
     setups = setup_files(repo_dir)
@@ -5561,7 +5562,6 @@ _INERT_MATCHERS = frozenset(
         "toHaveReturnedWith", "toHaveReturnedTimes", "toHaveLastReturnedWith", "toHaveNthReturnedWith",
     }
 )
-_MOCKED = frozenset({"vi.mocked", "jest.mocked"})
 
 
 def _inert_position(node: Node) -> bool:
@@ -6267,7 +6267,8 @@ def _project_aliases(repo_dir: str) -> list | None:
     one cannot be read, or a list, an ``extends`` or a load is not spelled as
     paths this can follow (a variable, a call, a brace glob)."""
     from flag_cleanup import source_index, ts_driven_clients
-    from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+    from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+    from flag_cleanup.source_index import checkout_root
 
     memo = source_index.run_memo("ts_project_aliases")
     if memo is not None and repo_dir in memo:

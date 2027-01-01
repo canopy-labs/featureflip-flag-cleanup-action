@@ -16,10 +16,14 @@ The entry counts under every name it can be told by: ``(F.pane)``, ``.pane``,
 a constant or variable set to it, ``F.values.first``, ``byName``, and the
 variable of a loop or closure over ``F.values``.
 
+The value need not be a literal there: :mod:`flag_cleanup.dart_map_values`
+evaluates what always comes out the same (a constant, a function that only
+returns one, a field of the entry, what a loop takes from a literal).
+
 Which map the accessor reads is not asked: an unrelated ``{F.pane: false}``
-refuses too, unless its values are not ``bool``. The reverse is the known
-limit, by design: a removed value that is not a literal beside the entry (a
-parameter, a constant, a helper's answer, an inverted copy) is not seen.
+refuses too, unless its values are not ``bool`` or it is a variable nothing
+takes a value from. The reverse is the known limit, by design: a value that
+depends on a parameter, a branch or a variable is not seen.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from dataclasses import dataclass
 from tree_sitter import Node
 
 from flag_cleanup import dart_entry_accessors as dea
+from flag_cleanup import dart_map_values
 
 _named = dea._named
 _text = dea._text
@@ -43,7 +48,21 @@ _STORES_AN_ANSWER = frozenset({"putIfAbsent", "update"})
 _NOT_BOOL = frozenset({
     "string_literal", "decimal_integer_literal", "decimal_floating_point_literal", "list_literal", "set_or_map_literal",
 })
-_GESTURE = re.compile(r"on[A-Z]")
+#: A callback that runs when a user acts on a widget.
+_GESTURE = re.compile(r"on[A-Z]\w*")
+#: Those that run without one.
+_NO_GESTURE = frozenset({
+    "onReady", "onModelReady", "onInit", "onInitState", "onInitialized", "onStart", "onStarted", "onLoad", "onLoaded",
+    "onCreate", "onCreated", "onListen", "onData", "onDone", "onError", "onGenerateRoute",
+})
+#: A call that keeps what it is handed.
+_STORES = re.compile(r"_*(?:put|set|save|store|write|override|copyWith|with)(?![a-z])\w*")
+#: The labels of an argument that is the value stored.
+_VALUE = frozenset({"value", "enabled", "isEnabled", "on"})
+#: How many of a loop's elements that name the entry are looked at. One more counts as a write.
+_ELEMENTS = 2000
+#: What may be asked of a map without its values going anywhere.
+_QUIET = frozenset({"clear", "containsKey", "length", "isEmpty", "isNotEmpty"})
 
 
 @dataclass(frozen=True)
@@ -74,20 +93,22 @@ class _Writers:
         self.all_entries = re.compile(rf"(?<![\w$]){owner}\.values(?![\w$])")
         self.this_entry = re.compile(rf"(?<![\w$]){owner}\.{re.escape(entry.name)}(?![\w$])")
         self.path = ""
+        self.spelled = re.compile(rb"")
+        self.values = dart_map_values.Values(ctx, entry, self.is_entry, self.is_production)
 
     def found(self) -> list[tuple[str, bytes, Node]]:
         texts = dea._texts(self.ctx) or []
         self.find_aliases(texts)
         words = {self.entry.name, *(a.name for a in self.aliases)}
-        spelled = re.compile(
+        self.spelled = spelled = re.compile(
             rb"(?<![\w$])(?:" + b"|".join(sorted(re.escape(w.encode()) for w in words))
             + rb"|" + re.escape(self.entry.owner.encode()) + rb"\s*\.\s*values)(?![\w$])"
         )
         result = []
         for path, data in texts:
-            if (b"true" in data or b"false" in data) and spelled.search(data) and self.is_production(path):
+            if spelled.search(data) and self.is_production(path):
                 self.path = path
-                result += [(path, data, n) for n in dea._walk(dea._parse(self.ctx, path, data)) if self.writes(n)]
+                result += [(path, data, n) for n in dea._walk(dea._parse(self.ctx, path, data)) if self.is_write(n)]
         return result
 
     def is_production(self, path: str) -> bool:
@@ -129,7 +150,7 @@ class _Writers:
 
     def is_entry(self, nodes: list[Node]) -> bool:
         """Whether an expression may be this very entry."""
-        nodes = _unwrapped(nodes)
+        nodes = _unwrapped(self.values.substituted(_unwrapped(nodes)))
         if not nodes:
             return False
         text = _SPACE.sub("", "".join(_text(n) for n in nodes)).rstrip("!")
@@ -154,7 +175,7 @@ class _Writers:
         if alias.name != name:
             return False
         if alias.path:
-            return not qualified and alias.path == self.path and alias.scope[0] <= node.start_byte < alias.scope[1]
+            return not qualified and alias.path == self.values.path_of(node) and alias.scope[0] <= node.start_byte < alias.scope[1]
         return alias.holder == holder if alias.holder is not None else True
 
     @staticmethod
@@ -187,14 +208,27 @@ class _Writers:
     def holds(self, nodes: list[Node]) -> bool:
         """Whether a list of entries may hold this one."""
         text = _SPACE.sub("", "".join(_text(n) for n in nodes))
+        if len(nodes) == 1 and nodes[0].type == "identifier":
+            declared = self.values.declared(nodes[0])
+            text = "" if declared is None else _SPACE.sub("", "".join(_text(n) for n in declared.value or ()))
         return bool(self.all_entries.search(text) or self.this_entry.search(text))
 
     # -- the removed value beside it ---------------------------------------
 
     def is_removed(self, nodes: list[Node]) -> bool:
-        """Whether an expression is visibly the removed literal, or may answer
-        it by a branch of its own."""
+        """Whether an expression is the removed value, or may answer it by a
+        branch of its own."""
         nodes = _unwrapped(nodes)
+        if len(nodes) == 1 and nodes[0].type == "conditional_expression":
+            parts = _around(nodes[0], "?")[1]
+            cut = next((c for c in nodes[0].children if c.type == ":"), None)
+            branches = [[p for p in parts if cut is not None and (p.start_byte < cut.start_byte) == first] for first in (True, False)]
+            return any(self.is_removed(b) for b in branches)
+        return self.is_literally_removed(nodes) or self.values.value(nodes) == self.removed
+
+    def is_literally_removed(self, nodes: list[Node]) -> bool:
+        """The same, for the literal alone (or what a loop gives there)."""
+        nodes = _unwrapped(self.values.substituted(_unwrapped(nodes)))
         if len(nodes) != 1:
             return False
         node = nodes[0]
@@ -214,19 +248,54 @@ class _Writers:
             return self.is_removed(_named(body))
         return any(n.type == "return_statement" and self.is_removed(_named(n)) for n in dea._walk(body))
 
+    def is_write(self, node: Node) -> bool:
+        """Whether ``node`` pairs the entry with the removed value, as it
+        stands or for an element of the literal a loop around it runs over."""
+        if node.type not in ("pair", "assignment_expression", "cascade_section", "arguments"):
+            return False
+        if self.writes(node):
+            return True
+        environments = self.values.environments(node)
+        text = node.text
+        if not environments or not any(name.encode() in text for bound in environments[:1] for name in bound):
+            return False
+        named = self.spelled.search(text) is not None
+        tried = 0
+        for bound in environments:
+            # A loop's element that never names the entry cannot be its key.
+            if not named and not self.values.once(("names the entry", id(bound)), lambda bound=bound: any(
+                self.spelled.search(n.text) for _kind, held in bound.values() for h in held for n in h
+            )):
+                continue
+            tried += 1
+            if tried > _ELEMENTS:
+                return True
+            self.values.bound = bound
+            try:
+                if self.writes(node):
+                    return True
+            finally:
+                self.values.bound = {}
+        return False
+
     def writes(self, node: Node) -> bool:
         if node.type == "pair":
             key, value = _around(node, ":")
-            return self.is_removed(value) and self.is_entry(key) and not _not_bools(node)
+            self.stands_as(key)
+            return self.is_entry(key) and self.is_removed(value) and not self.not_bools(node) and not self.unread(_map_of(node))
         if node.type in ("assignment_expression", "cascade_section"):
             target, value = _around(node, "=", "??=")
             if target and target[-1].type == "assignable_expression":
                 target = _named(target[-1])
             index = _named(target[-1]) if target and target[-1].type in (*_INDEXED, "cascade_selector") else []
+            self.stands_as(_named(index[0]) if index else [])
             return bool(index) and index[0].type == "index_selector" and (
-                self.is_removed(value) and self.is_entry(_named(index[0]))
+                self.is_entry(_named(index[0])) and self.is_removed(value)
             )
         return node.type == "arguments" and self.call_writes(node)
+
+    def stands_as(self, key: list[Node]) -> None:
+        self.values.key = "".join(_text(n) for n in _unwrapped(key))
 
     def call_writes(self, arguments: Node) -> bool:
         positional = [_named(a) for a in _named(arguments) if a.type == "argument"]
@@ -240,27 +309,122 @@ class _Writers:
             return len(positional) == 2 and self.holds(positional[0]) and any(
                 n.type == self.removed for value in positional[1] for n in dea._walk(value)
             )
-        if not any(self.is_entry(p) for p in positional):
+        stores = _STORES.fullmatch(callee) is not None
+        given = [*positional, *labelled.values()] if stores else positional
+        key = next((p for p in given if self.is_entry(p)), None)
+        if key is None:
             return False
+        self.stands_as(key)
         if callee in _STORES_AN_ANSWER:
             return any(self.answers_removed(p) for p in (*positional, *labelled.values()))
-        return any(self.is_removed(p) for p in positional) and (callee == "MapEntry" or not _on_a_gesture(arguments))
+        if callee == "MapEntry":
+            return any(self.is_removed(p) for p in positional)
+        if _on_a_gesture(arguments):
+            return False
+        if any(key is p for p in positional):  # identity: the argument's own list
+            values = [p for p in positional if p is not key] or [p for label, p in labelled.items() if label in _VALUE]  # identity: the argument's own list
+        else:  # a named entry: the argument whose label says value, or the only other one
+            others = [("", p) for p in positional] + [(label, p) for label, p in labelled.items() if p is not key]  # identity: the argument's own list
+            values = [p for label, p in others if label in _VALUE or len(others) == 1]
+        return any(self.is_literally_removed(p) or stores and self.is_removed(p) for p in values)
+
+    def not_bools(self, pair: Node) -> bool:
+        """Whether the map ``pair`` stands in visibly holds other values than
+        ``bool``, and is not turned into a map of them by ``.cast()``."""
+        literal = _map_of(pair)
+        return literal is not None and self.values.once(("not bools", literal.id), lambda: self.holds_no_bools(literal))
+
+    def holds_no_bools(self, literal: Node) -> bool:
+        if not _not_bools(literal):
+            return False
+        after = literal.next_named_sibling
+        if after is not None and _SPACE.sub("", _text(after)) == ".cast":
+            return False
+        name = _name_given(literal)
+        return name is None or not any(
+            following is not None and dart_map_values._member(following) == "cast"
+            for following in (n.next_named_sibling for n in self.mentions(name))
+        )
+
+    def mentions(self, name: Node) -> list[Node]:
+        """Where production spells the variable ``name`` declares: in its
+        block, or for a top-level variable or field where no other of the name
+        is meant."""
+        block = _block_of(name)
+        spelled = dea._spellings(self.ctx, _text(name)) or []
+        if block is not None and block.type == "block":
+            return [n for p, n in spelled if p == self.path and block.start_byte <= n.start_byte < block.end_byte]
+        values = self.values
+        if block is not None and block.type in dea._BODIES:
+            holder = block.parent
+            return [n for p, n in spelled if p == self.path and block.start_byte <= n.start_byte < block.end_byte and not values.is_bound(n)] + [
+                n.parent.parent for p, n in spelled
+                if n.parent.type in _INDEXED and n.parent.parent.type == "selector"
+                and (n.parent.parent.prev_named_sibling is not None and _text(n.parent.parent.prev_named_sibling) == dea._name_of(holder))
+            ]
+        return [n for p, n in spelled if self.is_production(p) and values.sees(n, _text(n), self.path) and not values.is_bound(n)]
+
+    def unread(self, literal: Node) -> bool:
+        """Whether a map literal is given to a local or top-level variable
+        nothing reads: each other mention writes an entry, clears the map or
+        asks for its size or for a key."""
+        return literal is not None and self.values.once(("unread", literal.id), lambda: self.is_unread(literal))
+
+    def is_unread(self, literal: Node) -> bool:
+        name = _name_given(literal)
+        block = _block_of(name) if name is not None else None
+        spelled = dea._spellings(self.ctx, _text(name)) if block is not None and block.type not in dea._BODIES else None
+        if spelled is None:
+            return False
+        printed = re.compile(rb"\$" + re.escape(_text(name).encode()) + rb"(?![\w$])")
+        texts = [block.text] if block.type == "block" else [d for _p, d in dea._texts(self.ctx) or []]
+        if any(printed.search(data) for data in texts):
+            return False
+        if block.type == "block":
+            spelled = [(p, n) for p, n in spelled if p == self.path and block.start_byte <= n.start_byte < block.end_byte]
+        return all(n.id == name.id or _is_quiet(n) for _p, n in spelled)
 
 
-def _around(node: Node, *marks: str) -> tuple[list[Node], list[Node]]:
-    """The named children before and after the first child typed in ``marks``."""
-    at = next((i for i, c in enumerate(node.children) if c.type in marks), None)
-    if at is None:
-        return [], []
-    sides = node.children[:at], node.children[at + 1:]
-    before, after = ([c for c in side if c.is_named and c.type not in dea._COMMENTS] for side in sides)
-    return before, after
+_around = dart_map_values.around
+_unwrapped = dart_map_values.unwrapped
 
 
-def _unwrapped(nodes: list[Node]) -> list[Node]:
-    while len(nodes) == 1 and nodes[0].type == "parenthesized_expression":
-        nodes = _named(nodes[0])
-    return nodes
+def _map_of(pair: Node) -> Node | None:
+    literal = pair.parent
+    while literal is not None and literal.type != "set_or_map_literal":
+        literal = literal.parent
+    return literal
+
+
+def _name_given(literal: Node | None) -> Node | None:
+    """The variable whose whole value ``literal`` is."""
+    declaration = literal.parent if literal is not None else None
+    if declaration is None or declaration.type not in dart_map_values._VALUES:
+        return None
+    before, value = _around(declaration, "=")
+    names = [n for n in before if n.type == "identifier"]
+    return names[-1] if names and [v.id for v in value] == [literal.id] else None
+
+
+def _block_of(name: Node) -> Node | None:
+    """What a variable is declared in: a block, a type's body, the file."""
+    block = name.parent
+    while block is not None and block.type not in ("block", "program", *dea._BODIES):
+        block = block.parent
+    return block
+
+
+def _is_quiet(name: Node) -> bool:
+    """Whether a mention of a map takes none of its values anywhere."""
+    if name.parent.type in dart_map_values._VALUES and name.next_sibling is not None and name.next_sibling.type == "=":
+        return True
+    following = name.next_named_sibling
+    if following is None:
+        return False
+    if name.parent.type == "assignable_expression":
+        write = name.parent.parent
+        return write.type == "assignment_expression" and write.parent.type == "expression_statement" and len(_named(name.parent)) == 2
+    return dart_map_values._member(following) in _QUIET
 
 
 def _before(node: Node) -> list[Node]:
@@ -307,20 +471,17 @@ def _on_a_gesture(node: Node) -> bool:
     inside = False
     while current is not None:
         inside = inside or current.type == "function_expression"
-        if inside and current.type == "named_argument" and _GESTURE.match(_text(current)):
-            return True
+        if inside and current.type == "named_argument":
+            label = _text(_named(_named(current)[0])[0])
+            if _GESTURE.fullmatch(label) and label not in _NO_GESTURE:
+                return True
         current = current.parent
     return False
 
 
-def _not_bools(pair: Node) -> bool:
-    """Whether the map literal ``pair`` stands in visibly holds other values
-    than ``bool``: by its type arguments, its variable's type, or a value."""
-    literal = pair.parent
-    while literal is not None and literal.type != "set_or_map_literal":
-        literal = literal.parent
-    if literal is None:
-        return False
+def _not_bools(literal: Node) -> bool:
+    """Whether a map literal visibly holds other values than ``bool``: by its
+    type arguments, its variable's type, or a value."""
     current: Node | None = literal
     while current is not None:
         types = next((c for c in current.named_children if c.type == "type_arguments"), None)

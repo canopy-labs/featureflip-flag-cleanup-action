@@ -77,11 +77,12 @@ asserts).
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tree_sitter import Node
@@ -131,12 +132,16 @@ def apply(
     flag_key: str,
     accessors: tuple[str, ...],
     key_texts: dict[str, frozenset[str]],
+    to_run: list[tuple[str, str, int, str, str]],
 ) -> dict[str, list[str]]:
     """Delete, in every C# file of the checkout, the verifications of a call
     of ``accessors`` with any key that only the reads this run folds can have
     satisfied, recording each edit in ``stub_pass``; the ones it cannot
-    decide, as ``{path: ["line N: …"]}``, for the run to refuse."""
-    from flag_cleanup import cs_moq_reach, git_ops
+    decide, as ``{path: ["line N: …"]}``, for the run to refuse. A Moq setup
+    that a ``VerifyAll()`` in another file may check goes into ``to_run``, as
+    ``(path, text read, line index, statement, why)``, for the pull request to
+    list."""
+    from flag_cleanup import cs_moq_reach, cs_moq_tests, git_ops
 
     names = sorted({a.rsplit(".", 1)[-1] for a in accessors if a}, key=len, reverse=True)
     if not names:
@@ -184,6 +189,11 @@ def apply(
     verifications: list[_Verification] = []
     bases = _BaseChain(root)
     expectations = _Expectations(root)
+
+    @functools.cache
+    def tests() -> cs_moq_tests.Tests:
+        return cs_moq_tests.Tests(expectations.texts(), root)
+
     #: ``(path, accessor, line, text, why)``: what refuses whenever this flag's reads of the accessor go.
     held: list[tuple[str, str, int, str, str]] = []
     #: Moq setups for any key that nothing in their own file or bases verifies: ``(path, accessor, call, text, bytes)``.
@@ -202,6 +212,9 @@ def apply(
                 else "this" if any(classify(a) == "this" for a in arguments)
                 else classify(arguments[0])
             )
+            if keyed == "unknown" and arguments and (rows := tests().row_keys(path, call)):
+                # A `[Theory]`'s parameter whose every row is a literal: none this flag's.
+                keyed = "other" if all(classify(row) == "other" for row in rows) else "unknown"
             if kind == "read":
                 if keyed == "this":
                     reads_this.add(accessor)
@@ -222,7 +235,7 @@ def apply(
                 why = None
                 if how == "callback":
                     why = "answers it by running code, which may count the call this removal deletes"
-                elif how == "moq" and bases.verifies_all(text, call, data):
+                elif how == "moq" and bases.verifies_all(text, call, data, lambda: tests().verified_by_others(path, call)):
                     why = "is a Moq setup a `VerifyAll()` or `Verify()` of its mock may check, which fails once the last call goes"
                 elif how == "unplain":
                     why = (
@@ -279,9 +292,21 @@ def apply(
             unresolved.setdefault(path, []).append(f"line {line}: `{shown}` {why}")
     reach = cs_moq_reach.Reach(expectations.texts(), root) if any(s[1] in reads_this for s in setups) else None
     for path, accessor, call, shown, data in setups:
-        why = reach.why(path, call, data) if reach is not None and accessor in reads_this else None
+        if reach is None or accessor not in reads_this:
+            continue
+        why = reach.why(path, call, data)
         if why is not None:
             unresolved.setdefault(path, []).append(f"line {call.start_point[0] + 1}: `{shown}` {why}")
+        elif where := reach.may_check(path, call, data):
+            setup = call
+            while not (setup.type == "invocation_expression" and _callee(setup, data) in _MOQ_SETUPS):
+                setup = setup.parent
+            statement = _statement_of(setup)
+            file, shown_as, line = where
+            to_run.append((
+                path, texts[path], statement.start_point[0], " ".join(_text(statement, data).split()),
+                (file, expectations.texts()[file], line, shown_as),
+            ))
     if reads_this:
         # A count of every call a double received names no accessor: it
         # counts the reads this removal deletes unless its double cannot be
@@ -1927,9 +1952,9 @@ class _Expectations:
             self._texts = {}
             for file in source_index.files(self._root, (".cs", ".razor", ".cshtml"), with_ignored=True):
                 try:
-                    self._texts[os.path.abspath(str(file.path))] = Path(file.path).read_text(
-                        encoding="utf-8", errors="replace"
-                    )
+                    # Line endings as they are: the offsets of the trees must agree.
+                    with open(file.path, encoding="utf-8", errors="replace", newline="") as handle:
+                        self._texts[os.path.abspath(str(file.path))] = handle.read()
                 except OSError:
                     self._texts[os.path.abspath(str(file.path))] = ""
         return self._texts
@@ -2274,6 +2299,8 @@ _RESERVED = frozenset(
 _QUOTING = frozenset(
     {"comment", "string_literal", "verbatim_string_literal", "raw_string_literal", "interpolated_string_expression"}
 )
+#: An interface runs nothing (`IOFixture` and `IOBase` are no interface's names).
+_INTERFACE = re.compile(r"I[A-Z](?![A-Z])\w*")
 #: What may stand before ``class`` on the line of a head read from its text.
 _HEAD_PREFIX = re.compile(
     r"\s*(?:\[[^\]\n]*\]\s*)*"
@@ -2281,6 +2308,20 @@ _HEAD_PREFIX = re.compile(
 )
 #: ``where T : class`` on one line: the constraint, which heads nothing.
 _CONSTRAINT = re.compile(r"\bwhere[ \t]+@?\w+[ \t]*:[ \t]*\Z")
+#: A character written by its number, which an identifier may be.
+_ESCAPE = re.compile(r"(\\*)\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))")
+#: ``class`` with a directive between it and the name it heads, and what
+#: follows up to where the head ends.
+_HEADLESS = re.compile(r"\b(?:class|record)\b(?:\s|/\*(?:(?!\*/).)*\*/|//(?-s:.)*)*#[^{;]*", re.DOTALL)
+#: The names one base list is followed to through aliases; past them, ``_UNKNOWN``.
+_MOST_NAMES = 200
+_UNKNOWN = "?"
+#: What a file with a ``using`` alias holds.
+_ALIASING = re.compile(r"\busing\b[^;{}()]*=")
+#: ``allows ref struct``, which the grammar does not know.
+_ALLOWS_REF = re.compile(
+    r"(?:\bwhere\s+@?\w+\s*:\s*allows\s+ref\s+struct\b(?!\s*,))|(?:,\s*allows\s+ref\s+struct\b)"
+)
 _CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(?:if|elif|else|endif)\b", re.MULTILINE)
 
 
@@ -2315,6 +2356,21 @@ class _Declared:
     parts: tuple[_Part, ...] = ()
 
 
+def _unescaped(text: str) -> str:
+    """``text`` with each letter, digit or ``_`` written by its number read as
+    that character, so a name compares as the compiler reads it."""
+
+    def read(found: re.Match) -> str:
+        number = int(found.group(2) or found.group(3), 16)
+        char = chr(number) if number < 0x110000 else ""
+        # After an odd run of backslashes it is text, not a character.
+        if len(found.group(1)) % 2 or not (char.isalnum() or char == "_"):
+            return found.group(0)
+        return found.group(1) + char
+
+    return _ESCAPE.sub(read, text) if "\\" in text else text
+
+
 class _BaseChain:
     """Whether a Moq setup's class, or a base class of it, may verify every
     setup: a ``VerifyAll()``, a ``Verifiable()`` with a bare ``Verify()``, a
@@ -2331,9 +2387,15 @@ class _BaseChain:
         self._texts: list[str] | None = None
         self._files: dict[str, tuple] = {}
         self._names: dict[str, _Declared] = {}
+        self._shared: dict[str, set[str]] | None = None
+        self._usings: dict[str, tuple[dict[str, set[str]], dict[str, set[str]]]] = {}
+        self._classes: dict[str, bool] = {}
+        self._interfaces: dict[tuple, bool] = {}
 
-    def verifies_all(self, text: str, call: Node, data: bytes) -> bool:
-        if _VERIFIES_ALL.search(text):
+    def verifies_all(self, text: str, call: Node, data: bytes, elsewhere: Callable[[], bool] = lambda: False) -> bool:
+        """``elsewhere`` answers whether what ``text`` itself verifies is in
+        other tests, on mocks the call's test never sees."""
+        if _VERIFIES_ALL.search(text) and not elsewhere():
             return True
         root = owner = call
         while root.parent is not None:
@@ -2348,10 +2410,12 @@ class _BaseChain:
         bases = self._head_bases(owner, data)
         if bases is None:
             return True
+        # What another part's file wrote was read with that file's aliases.
+        others: set[str] = set()
         name = owner.child_by_field_name("name")
         if name is not None:
             # In a file that does not parse, ``#if`` branches may each write this head.
-            for twin in declarations.get(_text(name, data).lstrip("@"), ()):
+            for twin in declarations.get(_unescaped(_text(name, data)).lstrip("@"), ()):
                 held = self._head_bases(twin, data)
                 if held is None:
                     return True
@@ -2359,15 +2423,15 @@ class _BaseChain:
         if name is not None and any(c.type == "modifier" and _text(c, data) == "partial" for c in owner.children):
             # Another part may hold the base list. What a part's own code
             # verifies is :mod:`flag_cleanup.cs_moq_reach`'s to say.
-            declared = self._declared(_text(name, data).lstrip("@"))
+            declared = self._declared(_unescaped(_text(name, data)).lstrip("@"))
             if declared.unreadable:
                 return True
             mine = self._part(owner, data, self._file(text, root))
             for part in declared.parts:
                 if part.may_complete(mine):
-                    bases |= part.bases
+                    others |= part.bases
         seen: set[str] = set()
-        return any(self._base_verifies(base, seen) for base in sorted(bases))
+        return any(self._base_verifies(base, seen) for base in sorted(self._meant(bases, text) | others))
 
     def _head_bases(self, declaration: Node, data: bytes) -> set[str] | None:
         """The names one declaration's head derives from; ``None`` when it does not parse."""
@@ -2381,37 +2445,134 @@ class _BaseChain:
                     continue  # what a base's constructor is given
                 if entry.type == "primary_constructor_base_type":
                     entry = entry.named_children[0]
-                names.update(_base_names(_text(entry, data)))
+                names.update(_dotted_names(_unescaped(_text(entry, data))))
         return names
 
-    def _base_verifies(self, name: str, seen: set[str]) -> bool:
-        name = name.rsplit("::", 1)[-1]
-        if name in seen:
+    def _meant(self, bases: set[str] | frozenset[str], text: str) -> set[str]:
+        """``bases`` as ``text`` writes them, with each ``using`` alias of that
+        file and each ``global using`` one followed to everything it may stand
+        for: ``#if`` branches and namespace blocks may alias one name twice.
+        The written name of an alias stays only where the checkout declares a
+        class of it, which may be nearer than the alias."""
+        if self._shared is None:
+            self._shared = {}
+            for other in self._all_texts():
+                if "global" in other:
+                    for alias, targets in self._aliases_of(other)[1].items():
+                        self._shared.setdefault(alias, set()).update(targets)
+        local = self._aliases_of(text)[0]
+        meant: set[str] = set()
+        seen: set[tuple[str, frozenset[str]]] = set()
+        # Each name with the aliases already read through to reach it.
+        pending = [(base, frozenset()) for base in bases]
+        while pending:
+            base, used = pending.pop()
+            if (base, used) in seen:
+                continue
+            if len(seen) == _MOST_NAMES:
+                return {_UNKNOWN}
+            seen.add((base, used))
+            if base.startswith("global::"):
+                meant.add(base.removeprefix("global::"))  # no alias is read under it
+                continue
+            first, mark, rest = re.match(r"([^.:]*)(\.|::|)(.*)", base).groups()
+            targets = self._shared.get(first, set()) | local.get(first, set())
+            # `using App = App.Tests;` is not followed again from `App.Tests.X`,
+            # nor read into a base already written in full.
+            if not targets or first in used or any(
+                base.startswith(t.removeprefix("global::") + ".") for t in targets
+            ):
+                meant.add(base)
+                continue
+            joint = "." if mark else ""
+            pending += (
+                (name + joint + rest, used | {first}) for target in targets for name in _dotted_names(target)
+            )
+            # Before `::` the first word is an alias and no class.
+            if mark != "::" and self._names_a_class(first):
+                meant.add(base)
+        return meant
+
+    def _names_a_class(self, name: str) -> bool:
+        if name not in self._classes:
+            self._classes[name] = any(name in text and name in self._heads(text) for text in self._all_texts())
+        return self._classes[name]
+
+    def _aliases_of(self, text: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """Every target of each ``using X = T;`` of ``text``, and of each
+        ``global using`` one."""
+        if text not in self._usings:
+            local: dict[str, set[str]] = {}
+            shared: dict[str, set[str]] = {}
+            if _ALIASING.search(text):
+                data = text.encode("utf-8")
+                for node in _descendants(mock_stubs._PROFILES["csharp"].parse(text, "csharp")):
+                    named = node.child_by_field_name("name") if node.type == "using_directive" else None
+                    if named is None:
+                        continue
+                    target = [c for c in node.named_children if c.type != "comment"][-1]
+                    held = shared if any(c.type == "global" for c in node.children) else local
+                    held.setdefault(_unescaped(_text(named, data)).lstrip("@"), set()).add(
+                        _unescaped(_text(target, data))
+                    )
+            self._usings[text] = local, shared
+        return self._usings[text]
+
+    def _base_verifies(self, written: str, seen: set[str]) -> bool:
+        if written == _UNKNOWN:
+            return True
+        if written in seen:
             return False  # judged already
-        seen.add(name)
+        seen.add(written)
+        if "::" in written:
+            # Under an extern alias, which names an assembly the checkout need not hold.
+            return not _INTERFACE.fullmatch(re.split(r"\.|::", written)[-1])
+        *qualifier, name = written.split(".")
         declared = self._declared(name)
-        if not declared.found:
+        # A qualified name is a declared class only where one stands in such a
+        # namespace or type; a file that does not parse places none.
+        if not declared.found and self._declares_interface(name, qualifier):
+            return False
+        if not declared.found or qualifier and not any(
+            part.space is None or _stands_in(part.space, qualifier) for part in declared.parts
+        ):
             # An interface runs nothing; a library's base cannot be read.
-            return not re.fullmatch(r"I[A-Z]\w*", name)
+            return not _INTERFACE.fullmatch(name)
         if declared.unreadable or declared.verifies:
             return True
         return any(self._base_verifies(base, seen) for base in sorted(declared.bases))
+
+    def _declares_interface(self, name: str, qualifier: list[str]) -> bool:
+        """Whether the checkout declares an interface ``name``, where
+        ``qualifier`` says: ``IOBase`` and ``IUIDriver`` look alike."""
+        asked = (name, *qualifier)
+        if asked not in self._interfaces:
+            self._interfaces[asked] = self._finds_interface(name, qualifier)
+        return self._interfaces[asked]
+
+    def _finds_interface(self, name: str, qualifier: list[str]) -> bool:
+        for text in self._all_texts():
+            if "interface" not in text or name not in text:
+                continue
+            data = text.encode("utf-8")
+            file = self._file(text)
+            for node in _descendants(mock_stubs._PROFILES["csharp"].parse(text, "csharp")):
+                named = node.child_by_field_name("name") if node.type == "interface_declaration" else None
+                if named is None or _unescaped(_text(named, data)).lstrip("@") != name:
+                    continue
+                part = self._part(node, data, file) if qualifier else None
+                if not qualifier or part and part.space is not None and _stands_in(part.space, qualifier):
+                    return True
+        return False
 
     def _declared(self, name: str) -> _Declared:
         """Every declaration of the class or record ``name`` in the checkout."""
         if name in self._names:
             return self._names[name]
-        if self._texts is None:
-            self._texts = []
-            for file in source_index.files(self._root, (".cs",), with_ignored=True):
-                try:
-                    self._texts.append(Path(file.path).read_text(encoding="utf-8-sig", errors="replace"))
-                except OSError:
-                    continue
         found = unreadable = verifies = False
         bases: set[str] = set()
         every: list[_Part] = []
-        for text in self._texts:
+        for text in self._all_texts():
             if name not in text:
                 continue
             file = self._file(text)
@@ -2422,8 +2583,9 @@ class _BaseChain:
             found = True
             verifies = verifies or _VERIFIES_ALL.search(text) is not None
             if name in recovered:
-                every.append(_Part(False, None, recovered[name]))
-                bases |= recovered[name]
+                held = frozenset(self._meant(recovered[name], text))
+                every.append(_Part(False, None, held))
+                bases |= held
             elif name in lost:
                 unreadable = True
             for node in nodes:
@@ -2431,10 +2593,23 @@ class _BaseChain:
                 if part is None:
                     unreadable = True
                     continue
+                part = replace(part, bases=frozenset(self._meant(part.bases, text)))
                 every.append(part)
                 bases |= part.bases
         self._names[name] = _Declared(found, unreadable, verifies, frozenset(bases), tuple(every))
         return self._names[name]
+
+    def _all_texts(self) -> list[str]:
+        """Every C# file of the checkout, as the compiler reads its names."""
+        if self._texts is None:
+            self._texts = []
+            for file in source_index.files(self._root, (".cs",), with_ignored=True):
+                try:
+                    text = Path(file.path).read_text(encoding="utf-8-sig", errors="replace")
+                except OSError:
+                    continue
+                self._texts.append(_ALLOWS_REF.sub("", _unescaped(text)))
+        return self._texts
 
     def _part(self, node: Node, data: bytes, file: tuple) -> _Part | None:
         """One declaration; ``None`` when its head does not parse."""
@@ -2452,7 +2627,7 @@ class _BaseChain:
             elif above.type.endswith("_declaration") and named is not None and above.type != "file_scoped_namespace_declaration":
                 listed = next((c for c in above.named_children if c.type == "type_parameter_list"), None)
                 arity = 0 if listed is None else sum(c.type == "type_parameter" for c in listed.named_children)
-                space[:0] = [(_text(named, data).lstrip("@"), arity)]
+                space[:0] = [(_unescaped(_text(named, data)).lstrip("@"), arity)]
             above = above.parent
         return _Part(partial, None if namespace is None else (*namespace, *space), frozenset(bases))
 
@@ -2470,7 +2645,7 @@ class _BaseChain:
                 if node.type in ("class_declaration", "record_declaration"):
                     named = node.child_by_field_name("name")
                     if named is not None:
-                        declarations.setdefault(_text(named, data).lstrip("@"), []).append(node)
+                        declarations.setdefault(_unescaped(_text(named, data)).lstrip("@"), []).append(node)
                 elif node.type == "file_scoped_namespace_declaration":
                     scoped.append(node)
             lost: set[str] = set()
@@ -2479,8 +2654,10 @@ class _BaseChain:
             if root.has_error:
                 heads = self._heads(text)
                 lost = {name for name, at in heads.items() if len(at) > len(declarations.get(name, ()))}
+                # Any name of a head split by a directive may be the class's.
+                lost |= {word for head in _HEADLESS.findall(text) for word in re.findall(r"\w+", head)} - _RESERVED
                 for name in lost:
-                    if (len(heads[name]) == 1 and not declarations.get(name)
+                    if (len(heads.get(name, ())) == 1 and not declarations.get(name)
                             and self._written_as_code(text, root, heads[name][0])):
                         bases = self._read_head(text, heads[name][0], name)
                         if bases is not None:
@@ -2550,7 +2727,7 @@ class _BaseChain:
 def _namespace_parts(named: Node, data: bytes) -> tuple[str, ...]:
     """A namespace's name, one identifier at a time, as written."""
     found = sorted((n for n in _descendants(named) if n.type == "identifier"), key=lambda n: n.start_byte)
-    return tuple(_text(n, data).lstrip("@") for n in found)
+    return tuple(_unescaped(_text(n, data)).lstrip("@") for n in found)
 
 
 def _base_names(text: str) -> list[str]:
@@ -2569,6 +2746,32 @@ def _base_names(text: str) -> list[str]:
             part += ch
     parts.append(part)
     return [p.strip().rsplit(".", 1)[-1].lstrip("@") for p in parts if p.strip()]
+
+
+def _dotted_names(text: str) -> list[str]:
+    """The names of a base list, qualifiers kept and type arguments left out."""
+    depth, part, parts = 0, "", []
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(part)
+            part = ""
+            continue
+        if depth == 0 and ch not in "<>":
+            part += ch
+    parts.append(part)
+    found = (re.sub(r"/\*.*?\*/|\s|@", "", p) for p in parts)
+    return [p for p in found if p]
+
+
+def _stands_in(space: tuple, qualifier: list[str]) -> bool:
+    """Whether ``qualifier`` names the namespace and types around a
+    declaration whose ``space`` ends with its own name."""
+    around = [p if isinstance(p, str) else p[0] for p in space[:-1]]
+    return around[-len(qualifier):] == qualifier
 
 
 def _declared_strings(root: str, flag_key: str) -> frozenset[str]:

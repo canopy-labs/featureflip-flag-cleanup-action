@@ -14,7 +14,8 @@ shape keeps the old refusal:
 
 * **The assignment is the run's.** A single ``self.<name> = True|False``
   statement, directly in a method body of a top-level class, whose value was not
-  that literal before the run, and the method has other statements.
+  that literal before the run. Where it is all the method does, ``pass`` takes its place:
+  the method may be called with arguments or run in a subclass's chain, so it is not deleted.
 * **It runs at construction.** The method is ``__init__``, or a method of the
   class called as a bare ``self.<method>()`` statement directly in ``__init__``,
   the only definition of its name.
@@ -134,7 +135,7 @@ def _new_literals(klass: ast.ClassDef, previous: ast.Module):
 
 def _plan(klass, statement, method, name, literal, parents, data, lines, marker):
     """The byte edits that fold ``name``, or ``None`` when the class does not qualify."""
-    if klass.decorator_list or klass.bases or klass.keywords or len(method.body) < 2:
+    if klass.decorator_list or klass.bases or klass.keywords:
         return None
     if any(isinstance(n, ast.Name) and n.id in _HOOKS for n in ast.walk(klass)):
         return None
@@ -164,6 +165,15 @@ def _plan(klass, statement, method, name, literal, parents, data, lines, marker)
     if stores != 1 or counted != stores + len(reads):
         return None
     edits = [(*_span(node, lines), f"{marker}({literal})") for node in reads]
+    if len(method.body) == 1:
+        # The method may be called or overridden, so it stays, with a body that does nothing.
+        start, end = _span(statement, lines)
+        line = data[start : lines[statement.end_lineno] if statement.end_lineno < len(lines) else len(data)]
+        rest = line[end - start :]
+        if rest.strip() and not rest.lstrip().startswith(b"#"):
+            return None
+        edits.append((start, start + len(line.rstrip()), "pass"))
+        return edits
     removal = _statement_lines(statement, data, lines)
     if removal is None:
         return None

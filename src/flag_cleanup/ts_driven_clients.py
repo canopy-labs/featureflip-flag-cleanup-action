@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import json
 import bisect
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -62,10 +63,12 @@ from tree_sitter import Node
 
 from flag_cleanup import (
     cross_file_keys, cross_file_ts, mock_stubs, resolver_configs, rule_synthesis, source_bytes, ts_key_mocks, ts_mock_config,
-    ts_scope, ts_syntax,
+    ts_other_keys, ts_scope, ts_syntax, ts_test_packages,
 )
 from flag_cleanup import wrapper_ts as wt
 from flag_cleanup.ts_scope import text as _text
+
+logger = logging.getLogger(__name__)
 
 #: Reads the base rules fold whatever ``accessors`` says.
 _BUILT_IN_READS = frozenset({*wt._READ_CALLEES, "getBooleanValue"})
@@ -199,7 +202,8 @@ class _Checkout:
         return self.configs
 
     def _list_configs(self) -> None:
-        from flag_cleanup.piranha_runner import _SKIP_DIRS, checkout_root, source_files
+        from flag_cleanup.piranha_runner import _SKIP_DIRS, source_files
+        from flag_cleanup.source_index import checkout_root
 
         configs: list[Path] = []
         inputs: list[str] = []
@@ -275,7 +279,7 @@ class _Checkout:
 
     def _forget_config_memos(self) -> None:
         from flag_cleanup import source_index
-        from flag_cleanup.piranha_runner import checkout_root
+        from flag_cleanup.source_index import checkout_root
 
         for name in _CONFIG_MEMOS:
             memo = source_index.run_memo(name)
@@ -355,6 +359,8 @@ class Plan:
     readers: set[tuple[str, str]] = field(default_factory=set)
     #: The files holding a read: production code under test, not test support.
     read_files: set[str] = field(default_factory=set)
+    #: Each read's file and callee.
+    reads: list[tuple[str, Node]] = field(default_factory=list)
     #: Route modules that only re-export.
     barrels: set[str] = field(default_factory=set)
     #: Modules on the route or a hook's route only because they re-export one
@@ -519,6 +525,7 @@ def plan(
                 if found.site is None and (route.modules or route.globals or route.packages):
                     found.site = _Site(path, node.start_point[0] + 1)
                 found.read_files.add(file.path)
+                found.reads.append((file.path, callee))
                 holder = _top_declaration(node)
                 if holder is not None:
                     found.readers.add((file.path, holder))
@@ -853,6 +860,27 @@ def _span(node: Node) -> tuple[int, int]:
     return node.start_byte, node.end_byte
 
 
+#: ``\\1``, ``\\012``: an octal escape, or an error in strict code.
+_OCTAL_ESCAPE = re.compile(r"\\(?:[1-9]|0[0-9])")
+
+
+def _spelled_key(label: Node | None) -> str | None:
+    """The name an alias entry's key spells, a string's escapes decoded
+    (``'\\\\.svg$'`` is the pattern ``\\.svg$``), or ``None`` when it cannot be
+    read: a computed key, an octal escape."""
+    from flag_cleanup import ts_mock_env
+
+    if label is None:
+        return None
+    if label.type == "property_identifier":
+        return _text(label)
+    if label.type != "string" or any(
+        c.type == "escape_sequence" and _OCTAL_ESCAPE.match(_text(c)) for c in label.named_children
+    ):
+        return None
+    return ts_mock_env.js_string(label)
+
+
 def _aliases_in(config: Path) -> tuple[list[_Alias], bool] | None:
     """``(the alias entries, whether it turns automock on)`` of one runner
     config, or ``None`` when it cannot be read."""
@@ -907,9 +935,7 @@ def _aliases_in(config: Path) -> tuple[list[_Alias], bool] | None:
                         found.append(_Alias(config, "", True, None, span=_span(entry)))  # a spread: anything
                     continue
                 label = entry.child_by_field_name("key")
-                spelled = ts_mock_config.plain_string(label) if label is not None and label.type == "string" else (
-                    _text(label) if label is not None and label.type == "property_identifier" else None
-                )
+                spelled = _spelled_key(label)
                 if spelled is None:
                     found.append(_Alias(config, "", True, None, span=_span(entry)))
                     continue
@@ -976,7 +1002,7 @@ def _mapped(alias: _Alias, spec: str) -> str | None | bool:
     this cannot read."""
     if alias.regex:
         if not alias.key:
-            return True if alias.value is None else None
+            return True  # one this could not read, or the empty pattern: both match every name
         if set(alias.flags) - {"i"}:
             return True  # a flag this does not evaluate (`u`, `v`, `s`, `y`, ...): it may match
         # The key is the checkout's: run only when Python reads it as
@@ -2941,7 +2967,7 @@ def config_closure(repo_dir: str, starts: list[Path]) -> tuple[frozenset[Path], 
     ``import``/``require`` counting as one this cannot follow. Kept for the
     run with the checkout's other answers."""
     from flag_cleanup import ts_workspace
-    from flag_cleanup.piranha_runner import checkout_root
+    from flag_cleanup.source_index import checkout_root
 
     state = _state(repo_dir)
     key = tuple(sorted(str(p) for p in starts))
@@ -3639,7 +3665,7 @@ def _module_uses(file: ts_scope.File, bound: dict[str, _Bound], ctx: _Context, a
             continue
         name = _text(node)
         if name not in shadowed:
-            shadowed[name] = len(ts_scope.bindings(file.root, name)) > 1
+            shadowed[name] = len(file.bindings(name)) > 1
         binding = file.binding_of(node) if shadowed[name] else None
         if binding is not None and not _from_load(binding, api):
             continue  # another binding of the same name: a local of the test's own
@@ -5602,6 +5628,7 @@ def _refusals(
         found.read_files,
     )
     out: dict[str, str] = {}
+    judge: ts_other_keys.Judge | None = None
     if route.modules or found.stems or found.keys or found.hooks:
         configs, ctx.aliases = _config_refusals(ctx, _runner_configs(repo_dir))
         out.update(configs)
@@ -5693,6 +5720,8 @@ def _refusals(
             continue
         api = _MockApi(file)
         reasons: list[tuple[int, str]] = []
+        #: Whether one of them stands whatever flags the file sets.
+        stands = False
         # A module mock, a spy or a binding use in a test file acts in that
         # file's own module registry. When the runner isolates test files, it
         # matters only to a file whose imports may reach the read. A file
@@ -5741,6 +5770,7 @@ def _refusals(
                 reasons.append((line, f"line {line} replaces {rel(module)} (`{text}`), a module the read at {read} goes through"))
             bound, loose, ambiguous = _bound_from_loads(file, ctx, api)
             for node in ambiguous:
+                stands = True
                 line, text = _line(node, source)
                 reasons.append((
                     line,
@@ -5767,6 +5797,7 @@ def _refusals(
                 if line in lines:
                     continue
                 lines.add(line)
+                stands = True
                 reasons.append((
                     line,
                     f"line {line} may load a module by means the walk cannot read (`{text}`), "
@@ -5783,6 +5814,7 @@ def _refusals(
         if route.modules or found.stems or found.keys or found.hooks:
             # A load that substitutes acts on the module it loads, wherever the test's imports go.
             for node, module in _substitutions(file, ctx, found.read_files, reach):
+                stands = True
                 line, text = _line(node, source)
                 reasons.append((
                     line,
@@ -5791,6 +5823,7 @@ def _refusals(
                 ))
         if route.globals:
             for node in _global_writes(file, route.globals, api):
+                stands = True
                 line, text = _line(node, source)
                 reasons.append((line, f"line {line} writes a global the read at {read} goes through (`{text}`)"))
         if resolved in closure:
@@ -5813,8 +5846,167 @@ def _refusals(
                 ))
         if reasons:
             reasons.sort()
+            if listed is not None and not (stands or route.packages or route.globals or found.stems):
+                if judge is None:
+                    judge = _other_keys(state, repo_dir, flag_key, resolution, found, ctx, setups)
+                # A helper is no test: those that load it are judged, and named, instead.
+                rows, everywhere = _tests_loading(path, source, files, setups or frozenset())
+                kept = next((why for p in (resolved, *(t for t, _ in rows)) if (why := judge.against(p))), None)
+                if kept is None:
+                    # The flag is removed, and the test listed: it sets other flags only.
+                    named = [(test, line, "") for test, line in rows]
+                    if everywhere or not rows:
+                        named.append((path, reasons[0][0], mock_stubs.BEFORE_EVERY_TEST if everywhere else ""))
+                    listed.extend(
+                        (Path(os.path.relpath(p, repo_dir)).as_posix(), mock_stubs.OTHER_FLAGS_TEST, mock_stubs.MockedModule.of(when, line))
+                        for p, line, when in named
+                    )
+                    continue
+                logger.info("%s is not shown to set only other flags: %s", os.path.relpath(path, repo_dir), kept)
             out[path] = reasons[0][1] + (f" (and {len(reasons) - 1} more)" if len(reasons) > 1 else "")
     return out
+
+
+def _tests_loading(
+    path: str, source: str, files: ts_scope.Files, setups: frozenset[str]
+) -> tuple[list[tuple[str, int]], bool]:
+    """For a helper, the test files that load it, through other helpers too,
+    each with the line of its load; nothing for a file with tests of its own.
+    And whether a setup file is it or loads it: it then runs before every test."""
+    from flag_cleanup import ts_test_files, ts_tests
+
+    def is_test(file: str, text: str) -> bool:
+        # By its name too: every title in it may be computed.
+        return bool(ts_test_files.RUNNER_NAME.search(file)) or ts_tests.is_test_file(text, ts_scope.grammar(file))
+
+    if wt._setup_file(path, setups):
+        return [], True
+    if is_test(path, source):
+        return [], False
+    texts = _texts(files)
+    found: list[tuple[str, int]] = []
+    everywhere = False
+    seen, todo = {path}, [path]
+    while todo:
+        module = todo.pop()
+        for loader in sorted(_loaders_of(module, files) - seen):
+            seen.add(loader)
+            text = texts.get(loader, "")
+            if wt._setup_file(loader, setups):
+                everywhere = True
+                continue
+            if not loader.endswith(ts_scope.FAMILY_EXTENSIONS) or not is_test(loader, text):
+                todo.append(loader)
+                continue
+            specs = [s for s in _file_specs(loader, text, files) if (t := _resolve(loader, s, files.repo_dir)) and str(Path(t).resolve()) == module]
+            lines = [n for n, line in enumerate(text.splitlines(), 1) if any(s in line for s in specs)]
+            found.append((loader, lines[0] if lines else 1))
+    return sorted(found), everywhere
+
+
+def _other_keys(
+    state: _Checkout,
+    repo_dir: str,
+    flag_key: str,
+    resolution: cross_file_keys.Resolution,
+    found: Plan,
+    ctx: _Context,
+    setups: frozenset[str] | None,
+) -> ts_other_keys.Judge:
+    """What decides which tests set other flags only, for this flag."""
+    files = state.files
+    under_test = found.read_files | found.route.modules | found.hooks
+
+    loaded: dict[tuple[str, str], str | None] = {}
+
+    def load(reader: str, spec: str) -> str | None:
+        asked = (os.path.dirname(reader), spec)
+        if asked not in loaded:
+            loaded[asked] = loads(reader, spec)
+        return loaded[asked]
+
+    def loads(reader: str, spec: str) -> str | None:
+        # The runner's own aliases first, as it applies them.
+        mapped = False
+        for alias in ctx.aliases:
+            target = _apply(alias, spec)
+            if isinstance(target, str):
+                return str(Path(target).resolve())
+            if target is not None and ts_test_packages.installed(_mapped(alias, spec), spec):
+                mapped = True
+                break
+            if target is not None:
+                return None
+        else:
+            target = _resolve(reader, spec, repo_dir)
+            if target is not None:
+                return str(Path(target).resolve())
+        if spec in ts_other_keys.SDK and ts_test_packages.patched(spec, repo_dir):
+            return None
+        if mapped:
+            return ""
+        package = spec.startswith("node:") or _is_package(spec, reader, repo_dir)
+        return "" if package or (ts_test_packages.is_package(reader, spec, repo_dir) and not named_here(spec)) else None
+
+    tails = ts_test_packages.tails(state.listing)
+
+    def named_here(spec: str) -> bool:
+        """Whether a module of the checkout ends in ``spec``: a runner's module
+        directories (``modulePaths``, ``moduleDirectories``) may read it there."""
+        return spec in tails
+
+    def unmapped(spec: str) -> bool:
+        return all(_apply(alias, spec) is None for alias in ctx.aliases)
+
+    def mocks(file: ts_scope.File, api: _MockApi) -> list[tuple[Node, list[Node], str]]:
+        calls = []
+        for node in cross_file_keys.walk(file.root):
+            generic = _misparsed_generic_call(node)
+            if generic is not None:
+                function, arguments = generic
+            elif node.type == "call_expression" and (called := node.child_by_field_name("function")) is not None:
+                function, arguments = called, mock_stubs.ts_arguments(node)
+            else:
+                continue
+            method = api.method_of(function)
+            if method in _MODULE_MOCKS:
+                calls.append((node, arguments, method or ""))
+            elif "".join(_text(function).split()) in wt._PACKAGE_MOCKS:
+                calls.append((node, arguments, "mock"))
+        return calls
+
+    reaches: list[_Reach] = []
+
+    def reaching(path: str, modules: set[str]) -> bool:
+        if not reaches or reaches[0].targets != modules:
+            reaches[:] = [_Reach(files, repo_dir, set(modules))]
+        return reaches[0].reaches(path)
+
+    return ts_other_keys.Judge(
+        files=files,
+        texts=state.texts,
+        every=[p for p in state.listing if p.endswith(ts_scope.FAMILY_EXTENSIONS)],
+        key=flag_key,
+        names=frozenset(d.name for d in resolution.declarations),
+        holders=frozenset(d.owner for d in resolution.declarations if d.owner),
+        accessors=ctx.accessors,
+        route=frozenset(found.route.modules | found.hooks),
+        reads=found.reads,
+        setups=setups,
+        load=load,
+        outside=lambda reader, spec: unmapped(spec) and not named_here(spec) and ts_test_packages.outside(reader, spec, repo_dir),
+        variants=lambda reader, spec: ts_test_packages.variants(reader, spec, repo_dir) if unmapped(spec) else [],
+        # A module holding a read, or one it goes through, is the code under test.
+        test_code=lambda path: path not in under_test and (
+            _is_test_code(path, setups) or _test_only(path, files, setups)
+        ),
+        data=lambda reader, spec: _read(str(Path(reader).parent / spec.split("?", 1)[0])) if _data_file(reader, spec) else None,
+        api=_MockApi,
+        mocks=mocks,  # type: ignore[arg-type]
+        unescape=_unescape,
+        reaching=reaching,
+        doubtful=lambda file: bool(_known_loads(file.root, path=file.path)[1]),
+    )
 
 
 def confined(repo_dir: str, paths: list[str], targets: set[str]) -> list[str]:

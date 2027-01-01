@@ -50,6 +50,8 @@ class Whole:
     reach: object
     #: Only the default export is taken.
     default: bool = False
+    #: No name there says what is loaded (``require(path)``).
+    nameless: bool = False
 
 
 # --- where a specifier may lead ---------------------------------------------------
@@ -575,21 +577,23 @@ def _script_uses(path: str, text: str, repo_dir: str, language: str, markup: str
     marked = markup.split("\n")
     found: dict[tuple[int, bool], Whole] = {}
 
-    def add(row: int, reach: object, default: bool = False) -> None:
+    def add(row: int, reach: object, default: bool = False, nameless: bool = False) -> None:
         if not reach:
             return
         kept = found.get((row, default))
         if kept is not None:
             reach = True if True in (kept.reach, reach) else _Any((kept.reach, reach))
+            nameless = nameless and kept.nameless
         shown = next((part[row].strip() for part in (lines, marked) if row < len(part) and part[row].strip()), "")
-        found[(row, default)] = Whole(row + 1, shown, reach, default)
+        found[(row, default)] = Whole(row + 1, shown, reach, default, nameless)
 
     for load in _MARKUP_LOAD.finditer(markup):
         spec = load.group(2)
         before = markup[: load.start()]
         if path.endswith(".mdx") and before.count("{") <= before.count("}"):
             continue  # prose: MDX runs only what stands in braces
-        add(markup.count("\n", 0, load.start()), True if spec is None else place(path, spec, repo_dir))
+        reach = True if spec is None else place(path, spec, repo_dir)
+        add(markup.count("\n", 0, load.start()), reach, nameless=spec is None)
     # Only an Astro frontmatter can be cut short, its imports left in the markup.
     for load in cft._MARKUP_SPECIFIER.finditer(markup if path.endswith(".astro") else ""):
         spec = load.group().rstrip(load.group(1)).rpartition(load.group(1))[2]
@@ -662,7 +666,7 @@ def _script_uses(path: str, text: str, repo_dir: str, language: str, markup: str
             for spec in listed or ():
                 add(node.start_point[0], place(path, spec, repo_dir))
             if listed is None:
-                add(node.start_point[0], True)
+                add(node.start_point[0], True, nameless=_nameless(node))
     for taken in _MODULE_CLASS.finditer(text) if "module" in text and ("Module" in text or "default" in text) else ():
         add(text.count("\n", 0, taken.end()), True)
     for taken in _META_COMPUTED.finditer(text):
@@ -679,6 +683,35 @@ def _script_uses(path: str, text: str, repo_dir: str, language: str, markup: str
             elif escaped and node.type in _ESCAPABLE and "\\" in cft._text(node):
                 add(node.start_point[0], True)  # `r\u0065quire`: a name no word search reads
     return tuple(found[k] for k in sorted(found))
+
+
+_FILE_LOADER = re.compile(
+    r"(?:await\s+)?(?:import|(?:[\w$]+\s*\.\s*)?(?:require|(?:require|import)(?:Actual|Mock)|(createRequire)))\b"
+)
+
+
+def _nameless(doubt: Node) -> bool:
+    """Whether ``doubt`` loads a file by a name only the run knows, or takes
+    or makes a loader: not one given a plain string, not the registry of
+    loaded modules, and not code run from a string."""
+    if doubt.type == "property_identifier" and doubt.parent is not None and doubt.parent.type == "member_expression":
+        doubt = doubt.parent  # `module.require`
+    loader = _FILE_LOADER.match(cft._text(doubt))
+    if loader is None:
+        return False
+    parent = doubt.parent
+    if parent is not None and parent.type in ("member_expression", "subscript_expression") and (
+        parent.child_by_field_name("object") == doubt
+    ):
+        return cft._text(parent.child_by_field_name("property")) == "createRequire"
+    if loader.group(1):
+        return True
+    call = doubt if doubt.type == "call_expression" else parent
+    if call is None or call.type != "call_expression":
+        return True
+    arguments = call.child_by_field_name("arguments")
+    items = [c for c in arguments.named_children if c.type != "comment"] if arguments is not None else []
+    return not items or cft._literal(items[0]) is None
 
 
 def _taken(node: Node) -> tuple[str | None, bool]:
@@ -1079,12 +1112,12 @@ def _scan(repo_dir: str) -> tuple[tuple[str, Whole], ...]:
     return answer
 
 
-def takers(repo_dir: str, module: str, has_default: bool) -> list[tuple[str, int, str]]:
-    """``(path, line, text)`` of each place that may take the whole of
-    ``module`` through a specifier the run cannot follow; a default import
+def takers(repo_dir: str, module: str, has_default: bool) -> list[tuple[str, int, str, bool]]:
+    """``(path, line, text, nameless)`` of each place that may take the whole
+    of ``module`` through a specifier the run cannot follow; a default import
     only when ``has_default``."""
     return [
-        (path, use.line, use.text)
+        (path, use.line, use.text, use.nameless)
         for path, use in _scan(repo_dir)
         if (has_default or not use.default) and (use.reach is True or use.reach.reaches(module))
     ]

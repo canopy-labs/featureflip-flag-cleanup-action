@@ -51,7 +51,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_keys, key_const, mock_stubs, python_locals, source_bytes, syntax
+from flag_cleanup import cross_file_keys, key_const, mock_stubs, python_declared_key, python_locals, source_bytes, syntax
 from flag_cleanup import wrapper_inline as wi
 
 logger = logging.getLogger(__name__)
@@ -268,7 +268,7 @@ def _argument_local(definition: Node, statement: Node, read: Node) -> str | None
         (
             node
             for node in cross_file_keys.walk(definition)
-            if node.type == "identifier" and _text(node) == name and not _label(node)
+            if node.type == "identifier" and _text(node) == name and not _only_labels(node)
         ),
         key=lambda node: node.start_byte,
     )
@@ -282,7 +282,7 @@ def _argument_local(definition: Node, statement: Node, read: Node) -> str | None
     return None
 
 
-def _label(node: Node) -> bool:
+def _only_labels(node: Node) -> bool:
     """Whether an identifier only labels something: a keyword argument's
     name, or the member name of an attribute."""
     parent = node.parent
@@ -1284,7 +1284,8 @@ class KeyProfile:
         return found[0] if found is not None else None
 
     def hand_off_site(
-        self, path: str, spans, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]
+        self, path: str, spans, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int],
+        declared: "python_declared_key.Declared | None" = None,
     ) -> tuple[frozenset[int], frozenset[int], frozenset[str] | None]:
         """What :func:`key_proof.key_refusal` is asked of a call that may hand the key on in
         another value (:class:`python_key_reach.HandOff`, ``spans`` its references to the
@@ -1312,7 +1313,7 @@ class KeyProfile:
             name = function.child_by_field_name("attribute") if function.type == "attribute" else function
             if name is None or _text(name) != accessor:
                 continue
-            if any(_hands_key_py(value, key, constants, names) for value in _keyword_values(items)):
+            if _key_keywords(items, positions, key, constants, names, path, declared):
                 return frozenset(), arities, None
             positional = [c for c in items if c.type != "keyword_argument"]
             positions = frozenset(
@@ -1855,7 +1856,9 @@ class KeyProfile:
             return "hands the key to a call this cannot follow (by keyword, or beside a splat)"
         return f"uses the key in a `{kind}`" if kind else "uses the key where this cannot follow"
 
-    def key_calls(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], opaque: list | None = None):
+    def key_calls(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], opaque: list | None = None,
+        declared: "python_declared_key.Declared | None" = None,
+    ):
         text = _read(path)
         if text is None:
             return None
@@ -1880,10 +1883,9 @@ class KeyProfile:
                     continue
                 if _hands_key_py(positional[position], key, constants, names, opaque):
                     found.setdefault(position, set()).add(len(items))
-            for value in _keyword_values(items):
-                if _hands_key_py(value, key, constants, names, opaque):
-                    for position in range(8):  # by keyword: whichever parameter it names
-                        found.setdefault(position, set()).add(len(items))
+            if _key_keywords(items, positions, key, constants, names, path, declared, opaque):
+                for position in range(8):  # by keyword: whichever parameter it names
+                    found.setdefault(position, set()).add(len(items))
         return found
 
 
@@ -2200,6 +2202,17 @@ def _keyword_values(items: list[Node]) -> list[Node]:
         for value in (c.child_by_field_name("value") for c in items if c.type == "keyword_argument")
         if value is not None
     ]
+
+
+def _key_keywords(
+    items: list[Node], positions: frozenset[int], key: str, constants: frozenset[str], names: "python_locals.Lazy", path: str,
+    declared: "python_declared_key.Declared | None", opaque: list | None = None,
+) -> list[Node]:
+    """A call's keyword values that may hand the key: whatever fills the key's position, a keyword
+    may name the parameter the method reads as the key, unless the customer ``declared`` where it is
+    (:mod:`flag_cleanup.python_declared_key`)."""
+    handed = [v for v in _keyword_values(items) if _hands_key_py(v, key, constants, names, opaque)]
+    return python_declared_key.keywords(items, handed, positions, key, path, names, declared)
 
 
 def _hands_key_py(

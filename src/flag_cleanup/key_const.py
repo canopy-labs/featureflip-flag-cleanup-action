@@ -282,9 +282,22 @@ def withheld_reason(
     sink = _KEPT_SINK.get()
 
     def set_aside(node: Node) -> bool:
-        return dead_branches.inside(node, blocks) or (
-            dead_branches.inside(node, kept_blocks) and (sink is None or sink(node))
-        )
+        if dead_branches.inside(node, blocks):
+            return True
+        # A mention whose value cannot reach a read keeps the constant wherever
+        # it stands, in a `catch` around the read as in the branch kept.
+        if sink is not None:
+            return kept_branches and sink(node, dead_branches.inside(node, kept_blocks))
+        return dead_branches.inside(node, kept_blocks)
+
+    def left_gate(node: Node) -> bool:
+        """An accessor's attribute goes by a delete rule, which a run keeping
+        the constant drops, so the gate would stay."""
+        if sink is None or not kept_branches:
+            return False
+        while node is not None and node.type != "attribute":
+            node = node.parent
+        return node is not None
 
     declared_ids = {node.id for const in consts for node in const.name_nodes}
     # Computed once for the whole file rather than per candidate node.
@@ -337,7 +350,11 @@ def withheld_reason(
             (
                 node
                 for node in references
-                if not (profile.is_removable_read(node, accessor_names) or set_aside(node))
+                if not (
+                    dead_branches.inside(node, blocks)
+                    if profile.is_removable_read(node, accessor_names) and left_gate(node)
+                    else profile.is_removable_read(node, accessor_names) or set_aside(node)
+                )
             ),
             None,
         )

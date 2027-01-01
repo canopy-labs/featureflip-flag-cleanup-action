@@ -117,7 +117,7 @@ import tree_sitter_swift
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
-from flag_cleanup import cross_file_csharp, cross_file_ts, dart_namespace, inert_load, source_index, ts_syntax
+from flag_cleanup import cross_file_csharp, cross_file_ts, dart_namespace, inert_load, source_index, ts_fold, ts_syntax
 
 #: ``js`` maps to the TSX grammar deliberately, for the same reason
 #: ``ts_syntax._parser`` does: the engine rewrote with it, and JSX in a ``.js``
@@ -2346,6 +2346,7 @@ def _variable_candidates_of(source: str, language: str) -> tuple[Candidate, ...]
     root = _shared_parse(source, language)
     top_level_is_private = _top_level_bindings_are_private(root, language)
     php_memo: dict = {}
+    evals = ts_fold.direct_evals(root, source_bytes) if language in _TS_MODULE_LANGUAGES else []
     candidates = []
     for node in _walk(root):
         if node.type != declaration_type:
@@ -2376,6 +2377,8 @@ def _variable_candidates_of(source: str, language: str) -> tuple[Candidate, ...]
             pair = _ruby_declared_name_and_value(node)
         else:
             if language in _TS_MODULE_LANGUAGES:
+                if evals and ts_fold.in_scope(evals, node.parent):
+                    continue  # its string may read the name
                 candidates += _require_pattern_candidates(node, source_bytes, source, language)
             pair = _declared_name_and_value(node, name_field, value_field)
             if pair is not None:

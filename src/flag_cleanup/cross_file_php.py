@@ -528,20 +528,190 @@ def _arguments(call: Node) -> list[Node | None]:
     return values
 
 
+#: What starts a scope of local variables.
+_FUNCTIONS = frozenset({"anonymous_function", "arrow_function", "method_declaration", "function_definition"})
+#: Calls that write local variables they do not name.
+_WRITES_LOCALS = frozenset({"extract", "parse_str", "mb_parse_str", "eval", "assert"})
+#: What makes the closed world of :func:`_alias_keys` open: a variable or code
+#: not written there, and a jump into the guarded block.
+_OPEN_SCOPE = frozenset(
+    {
+        "dynamic_variable_name", "include_expression", "include_once_expression",
+        "require_expression", "require_once_expression", "named_label_statement",
+    }
+)
+
+
+def _function_of(node: Node) -> Node | None:
+    """The function whose local variables ``node`` uses."""
+    current = node.parent
+    while current is not None and current.type != "declaration_list":
+        if current.type in _FUNCTIONS:
+            return current
+        current = current.parent
+    return None
+
+
+def _called(call: Node | None) -> str:
+    if call is None or call.type != "function_call_expression":
+        return ""
+    return _text(call.child_by_field_name("function")).rsplit("\\", 1)[-1].strip().lower()
+
+
+def _assigned(variable: Node) -> bool:
+    """Whether ``variable`` is what an ``=`` writes."""
+    parent = variable.parent
+    return parent.type == "assignment_expression" and _field(parent, variable) == "left"
+
+
+def _renames_functions(root: Node) -> bool:
+    """Whether the file imports a function under another name
+    (``use function extract as pull;``), or one of its own as ``class_alias``:
+    a call may then be another than its name says."""
+    for clause in _typed(root, {"namespace_use_clause"}, None):
+        around = [clause, clause.parent, clause.parent.parent]
+        if any(c.type == "function" for node in around if node.type != "program" for c in node.children):
+            words = [_text(c).lower() for c in clause.children]
+            if "as" in words or words[-1].rsplit("\\", 1)[-1] == "class_alias":
+                return True
+    return False
+
+
+def _only_read_locally(function: Node) -> bool:
+    """Whether a local variable of ``function`` is only written where it is named."""
+    return not any(n.type in _OPEN_SCOPE or _called(n) in _WRITES_LOCALS for n in xk.walk(function))
+
+
+def _plain_key(node: Node) -> str | None:
+    """:func:`_literal`, without a double-quoted escape other than ``\\\\``."""
+    if _text(node)[:1] == '"' and "\\" in _text(node).replace("\\\\", ""):
+        return None
+    return _literal(node)
+
+
+def _alias_keys(call: Node) -> list[tuple[str, Node]] | None:
+    """The names ``class_alias($map[$name], $name)`` can make an alias, each
+    with the key saying so, when they are written in the same function::
+
+        $map = ['Old\\Name' => NewName::class];
+        spl_autoload_register(static function (string $name) use ($map): void {
+            if (isset($map[$name])) {
+                class_alias($map[$name], $name);
+            }
+        });
+
+    The call runs only inside that ``if``, so ``$name`` is a key of ``$map``
+    there. Neither can have changed: every mention of either variable is
+    listed here, and nothing in the functions can write one without naming it.
+    None for anything else.
+    """
+    values = _arguments(call)
+    alias = values[1] if len(values) > 1 else None
+    inner = _function_of(call)
+    if alias is None or alias.type != "variable_name" or inner is None:
+        return None
+    name = _text(alias)
+
+    def lookup(node: Node | None) -> str | None:
+        """``$map`` of ``$map[$name]``."""
+        if node is None or node.type != "subscript_expression" or len(node.named_children) != 2:
+            return None
+        base, index = node.named_children
+        if base.type != "variable_name" or index.type != "variable_name" or _text(index) != name:
+            return None
+        return _text(base)
+
+    table = None
+    child, parent = call, call.parent
+    while parent is not None and child.id != inner.id:
+        if parent.type == "if_statement" and _field(parent, child) == "body":
+            condition = parent.child_by_field_name("condition")
+            guard = condition.named_children if condition is not None else []
+            if len(guard) == 1 and _called(guard[0]) == "isset":
+                tested = _arguments(guard[0])
+                table = lookup(tested[0]) if len(tested) == 1 else None
+                if table is not None:
+                    break
+        child, parent = parent, parent.parent
+    if table is None:
+        return None
+
+    def read(node: Node) -> bool:
+        """Whether a mention of either variable in ``inner`` only reads it."""
+        parent = node.parent
+        if parent.type == "subscript_expression" and lookup(parent) == table:
+            parent = parent.parent
+        if parent.type != "argument" or _called(parent.parent.parent) not in ("isset", "class_alias"):
+            return False
+        # `\My\class_alias(…)` is the project's own, and may take it by reference.
+        return "\\" not in _text(parent.parent.parent.child_by_field_name("function")).lstrip("\\")
+
+    outer, assigned = inner, []
+    for node in xk.walk(inner):
+        if node.type != "variable_name" or _text(node) not in (name, table):
+            continue
+        parent = node.parent
+        if parent.type == "simple_parameter" and _text(node) == name:
+            if parent.child_by_field_name("reference_modifier") is not None:
+                return None
+        elif parent.type == "anonymous_function_use_clause" and _text(node) == table:
+            if parent.parent.id == inner.id:
+                outer = _function_of(inner)
+        elif _text(node) == table and _assigned(node):
+            assigned.append(node.parent)
+        elif not read(node):
+            return None
+    if outer is None or not _only_read_locally(outer):
+        return None
+    if outer.id != inner.id:
+        for node in xk.walk(outer):
+            if node.type != "variable_name" or _text(node) != table:
+                continue
+            if inner.start_byte <= node.start_byte < inner.end_byte:
+                continue
+            if not _assigned(node):
+                return None
+            assigned.append(node.parent)
+    if len(assigned) != 1 or assigned[0].parent.type != "expression_statement":
+        return None
+    literal = assigned[0].child_by_field_name("right")
+    if (
+        literal is None
+        or literal.type != "array_creation_expression"
+        or _function_of(assigned[0]).id != outer.id
+    ):
+        return None
+    keys: list[tuple[str, Node]] = []
+    for element in literal.named_children:
+        if element.type == "comment":
+            continue
+        pair = [c for c in element.named_children if c.type != "comment"]
+        key = _plain_key(pair[0]) if element.type == "array_element_initializer" and len(pair) == 2 else None
+        if not key:
+            return None
+        keys.append((key, pair[0]))
+    return keys
+
+
+def _computed(call: Node) -> xk.DeclarationsUnreadable:
+    return xk.DeclarationsUnreadable(call, xk.COMPUTED_NAME, call.start_point[0] + 1)
+
+
 def _runtime_names(
     root: Node,
     sections: list[_Section],
     imports: list[_Import],
     nodes: dict[str, list[Node]] | None = None,
-) -> tuple[set[xk.QualifiedName], set[tuple[str, str]]]:
+) -> tuple[set[xk.QualifiedName], dict[tuple[str, str], int]]:
     """What ``define()`` and ``class_alias()`` declare at run time.
 
     A constant ``define()``d, or a class aliased, under the owner's name can
     stand in for a declaration, so each counts against it. One whose name
-    cannot be read might be anything, and makes the file unreadable.
+    cannot be read might be anything, and makes the file unreadable. Each
+    class comes with the line naming it.
     """
     names: set[xk.QualifiedName] = set()
-    classes: set[tuple[str, str]] = set()
+    classes: dict[tuple[str, str], int] = {}
     for call in _typed(root, {"function_call_expression"}, nodes):
         written = _segments(call.child_by_field_name("function"))
         callee = written[1][-1].lower() if written is not None else ""
@@ -551,7 +721,7 @@ def _runtime_names(
         if callee == "define":
             target = _literal(values[0] if values else None)
             if not target:
-                raise xk.DeclarationsUnreadable(call)
+                raise _computed(call)
             *namespace, name = target.split("\\")
             names.add((_join("", namespace), None, name))
             continue
@@ -561,10 +731,12 @@ def _runtime_names(
             parts = alias.named_children
             if len(parts) == 2 and _text(parts[1]).lower() == "class":
                 target = _resolve_class(sections, imports, parts[0])
-        if not target:
-            raise xk.DeclarationsUnreadable(call)
-        *namespace, name = target.split("\\")
-        classes.add((_join("", namespace), name.lower()))
+        found = [(target, call)] if target else None if root.has_error or _renames_functions(root) else _alias_keys(call)
+        if found is None:
+            raise _computed(call)
+        for target, at in found:
+            *namespace, name = target.split("\\")
+            classes.setdefault((_join("", namespace), name.lower()), at.start_point[0] + 1)
     return names, classes
 
 
@@ -589,18 +761,33 @@ def _vendored_or_unreadable(read):
     return guarded
 
 
+#: An XML declaration or stylesheet line. The grammar takes its ``<?`` for a
+#: short open tag. PHP prints it, or, with short tags on, stops on the syntax
+#: error (``xml version="1.0"``) before anything of the file runs.
+_XML_TAG = re.compile(r"""<\?(?=xml(?:-stylesheet)?\s+[\w:-]+\s*=\s*\\?["'])""", re.IGNORECASE)
+
+
+def _parse_declaring(source: str) -> Node:
+    """``source``'s tree for what it declares, XML declarations read as the
+    text they are. Every line and byte stays where it was."""
+    return syntax._parse(_XML_TAG.sub("< ", source), "php")
+
+
 @functools.lru_cache(maxsize=1024)
-def _declared(source: str) -> tuple[frozenset[xk.QualifiedName], frozenset[tuple[str, str]]] | None:
-    """:func:`declared_names` and :func:`declared_classifiers` of one text,
-    from one parse and one walk, or None when they cannot all be read.
+def _declared(
+    source: str,
+) -> tuple[frozenset[xk.QualifiedName], dict[tuple[str, str], int]] | tuple[str, int]:
+    """:func:`declared_names` and :func:`declared_classifiers` (each with its
+    line) of one text, from one parse and one walk, or the reason and the line
+    when they cannot all be read.
 
     Cached by text: the competition check asks both of every file that spells
     a name or an owner, for every flag of a run, and on a real Laravel
     checkout that is hundreds of vendored files spelling ``keys``.
     """
-    root = syntax._parse(source, "php")
+    root = _parse_declaring(source)
     if root.has_error:
-        return None
+        return xk.UNPARSED_FILE, _first_error(root)
     nodes = _by_type(root)
     sections = _sections(root)
     class_likes = _class_likes(root, sections, nodes)
@@ -619,29 +806,48 @@ def _declared(source: str) -> tuple[frozenset[xk.QualifiedName], frozenset[tuple
                 names.add((section.namespace, None, _text(name)))
     try:
         defined, aliased = _runtime_names(root, sections, _imports(root, nodes), nodes)
-    except xk.DeclarationsUnreadable:
-        return None
-    classifiers = {(namespace, name.lower()) for namespace, name, _node in class_likes}
-    return frozenset(names | defined), frozenset(classifiers | aliased)
+    except xk.DeclarationsUnreadable as unreadable:
+        return unreadable.reason, unreadable.line
+    classifiers = dict(aliased)
+    for namespace, name, node in reversed(class_likes):
+        classifiers[(namespace, name.lower())] = node.child_by_field_name("name").start_point[0] + 1
+    return frozenset(names | defined), classifiers
+
+
+def _first_error(root: Node) -> int:
+    """The 1-based line of the first thing the parser could not read."""
+    lines, stack = [], [c for c in root.children if c.has_error or c.is_missing]
+    while stack:
+        node = stack.pop()
+        if node.type == "ERROR" or node.is_missing:
+            lines.append(node.start_point[0] + 1)
+        stack.extend(c for c in node.children if c.has_error or c.is_missing)
+    return min(lines, default=root.start_point[0] + 1)
+
+
+def _all_declared(path: str, source: str) -> tuple[frozenset[xk.QualifiedName], dict[tuple[str, str], int]]:
+    declared = _declared(source)
+    if isinstance(declared[0], str):
+        raise xk.DeclarationsUnreadable(path, *declared)
+    return declared
+
+
+def classifier_line(source: str, classifier: tuple[str, str]) -> int | None:
+    """The line declaring one of :func:`declared_classifiers`."""
+    return _all_declared("", source)[1].get(classifier)
 
 
 @_vendored_or_unreadable
 def declared_names(path: str, source: str) -> set[xk.QualifiedName]:
     """Every constant and enum case of every class-like here, every namespace
     constant, and every ``define()``, whatever its value or visibility."""
-    declared = _declared(source)
-    if declared is None:
-        raise xk.DeclarationsUnreadable(path)
-    return set(declared[0])
+    return set(_all_declared(path, source)[0])
 
 
 @_vendored_or_unreadable
 def declared_classifiers(path: str, source: str) -> set[tuple[str, str]]:
     """``(namespace, name)`` of every class-like here and every ``class_alias()``."""
-    declared = _declared(source)
-    if declared is None:
-        raise xk.DeclarationsUnreadable(path)
-    return set(declared[1])
+    return set(_all_declared(path, source)[1])
 
 
 # --- the class index --------------------------------------------------------------
@@ -732,7 +938,7 @@ _DECLARED = _declaring("class|trait|enum|interface")
 
 
 def _share(text: str) -> tuple[_Share, bool]:
-    root = syntax._parse(text, "php")
+    root = _parse_declaring(text)
     sections, imports = _sections(root), _imports(root)
     classes = tuple(
         _class_info(_join(namespace, [name]), node, sections, imports)
@@ -1317,6 +1523,24 @@ _PENNANT_WRITES = frozenset(
 )
 
 
+#: Pennant's route middleware, whose ``using(…)`` names flags.
+_ROUTE_GATE = "laravel\\pennant\\middleware\\ensurefeaturesareactive"
+
+
+def is_route_gate(call: Node, sections: list[_Section], imports: list[_Import]) -> bool:
+    """Whether ``call`` is ``EnsureFeaturesAreActive::using(…)``."""
+    if call.type != "scoped_call_expression":
+        return False
+    name, scope = call.child_by_field_name("name"), call.child_by_field_name("scope")
+    return (
+        name is not None
+        and scope is not None
+        and _text(name).lower() == "using"
+        and scope.type in _CLASS_NAMES
+        and _resolve_class(sections, imports, scope) == _ROUTE_GATE
+    )
+
+
 def written_key(reader: _Reader, value: Node) -> str:
     """``value``'s text when it is the key of a Pennant write standing as a
     statement or an arrow function's body, ``Feature::deactivate(Voucher::class);`` or, for one scope,
@@ -1324,8 +1548,21 @@ def written_key(reader: _Reader, value: Node) -> str:
 
     Such a write is no read, so it still keeps the declaration; in test code
     the test-double pass resolves it by this text, as it does a string key's.
-    Only in a file with one namespace, where one spelling means one thing."""
+    Only in a file with one namespace, where one spelling means one thing.
+
+    So is the key of a route gate, for :mod:`flag_cleanup.php_route_gates`."""
     argument = value.parent
+    if (
+        len(reader.sections) == 1
+        and argument is not None
+        and argument.type == "argument"
+        and argument.named_children[-1].id == value.id  # after its name, if it has one
+        and is_route_gate(argument.parent.parent, reader.sections, reader.imports)
+    ):
+        return _text(value)
+    if argument is not None and argument.type == "array_element_initializer" and len(argument.named_children) == 1:
+        # One of several flags: `Feature::deactivate([Voucher::class, …]);`.
+        argument = argument.parent.parent
     arguments = argument.parent if argument is not None and argument.type == "argument" else None
     call = arguments.parent if arguments is not None else None
     if (
@@ -1505,6 +1742,39 @@ def _lexical_class(node: Node) -> Node | None:
     return None
 
 
+#: Functions that can read a constant, or anything of a class, by its name.
+_BY_NAME_CALL = re.compile(
+    r"constant|defined|get_\w+|class_\w+|is_a|is_subclass_of|\w+_exists|call_user_func(?:_array)?", re.IGNORECASE
+)
+
+
+def _only_named(node: Node) -> bool:
+    """Whether ``Owner::class`` at ``node`` stands where nothing around it, up
+    to its statement, builds a name from it or reflects over the class: no
+    concatenation, no fetch from it, no argument of ``constant()`` or of a
+    reflection class or function. Nor is it held in a variable, which may."""
+    current = node.parent
+    if current is not None and current.type == "assignment_expression":
+        return False
+    while current is not None and not current.type.endswith(("_statement", "_declaration", "declaration_list")):
+        if current.type == "binary_expression" and any(c.type == "." for c in current.children):
+            return False
+        if current.type in ("class_constant_access_expression", "encapsed_string", "heredoc"):
+            return False
+        if current.type == "augmented_assignment_expression":
+            return False
+        if current.type == "function_call_expression":
+            written = _segments(current.child_by_field_name("function"))
+            if written is None or _BY_NAME_CALL.fullmatch(written[1][-1]):
+                return False
+        if current.type in ("object_creation_expression", "scoped_call_expression"):
+            named = current.child_by_field_name("scope") or next(iter(current.named_children), None)
+            if named is not None and "reflection" in _text(named).lower():
+                return False
+        current = current.parent
+    return True
+
+
 def constant_escapes(
     path: str, source: str, constants: tuple[xk.KeyDeclaration, ...], repo_dir: str
 ) -> list[tuple[str, xk.Refusal]]:
@@ -1661,6 +1931,7 @@ def constant_escapes(
     inline: list[tuple[str, int]] = []
     for node in xk.walk(root):
         held: set[str] = set()
+        named = False
         if node.type == "text":
             inline.append((_text(node), node.start_point[0]))
         elif node.type == "class_constant_access_expression" and len(node.named_children) == 2:
@@ -1672,6 +1943,7 @@ def constant_escapes(
                     held = relative(scope, "static")
                 elif scope.type in _CLASS_NAMES:
                     held = reaching(_resolve_class(sections, imports, scope))
+                    named = bool(held) and _text(member).lower() == "class" and _only_named(node)
         elif node.type in _STRINGS:
             text = _string_text(node)
             written, whole = text if text is not None else ("", True)
@@ -1726,7 +1998,8 @@ def constant_escapes(
             # The instance handed on: `register($this)`, `return $this`.
             held = by_instance(relative(node, "static"))
         for holder in held:
-            found.add((holder, xk.refusal(path, node, xk.UNSUPPORTED_FORM, source)))
+            refusal = xk.refusal(path, node, xk.UNSUPPORTED_FORM, source)
+            found.add((holder, replace(refusal, names_class_of=holder) if named else refusal))
     found |= _text_fetches(path, source, inline, owners, index)
     return sorted(found, key=lambda hit: (hit[0], hit[1].line, hit[1].text))
 
@@ -1997,6 +2270,7 @@ xk.register(
         references=references,
         declared_names=declared_names,
         declared_classifiers=declared_classifiers,
+        classifier_line=classifier_line,
         reaches=frozenset({"php_guest"}),
         entry_findings=entry_findings,
         enum_dynamic_uses=enum_dynamic_uses,

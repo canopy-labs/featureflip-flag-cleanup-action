@@ -2,7 +2,8 @@
 
 ``features: { ...Features, enabled }`` puts every member of the enum
 ``Features`` on the object, so ``ax.features.FollowSort`` reads
-``Features.FollowSort`` without spelling the enum. Such a read is not folded:
+``Features.FollowSort`` without spelling the enum. Unless the object's declared
+type says so (:mod:`flag_cleanup.ts_enum_types`), such a read is not folded:
 proving that nothing writes to the object or replaces a member before it is
 read takes a whole-repository proof this tool cannot close (any function the
 object holds can hand it out as ``this``, and the files that import it are not

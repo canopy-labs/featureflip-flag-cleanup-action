@@ -37,24 +37,40 @@ decided therefore depends on which reads it reaches.
 
 Only patches the run's folds can reach are judged: a module's binding when that
 module's read of the flag folded, anything else when the file holding the
-patch folded a read, imports a module that did, or spells the key. A test
-reaching a folded read only through a chain of imports is not seen; that is
+patch folded a read, imports a module that did, or spells the key, or when the
+module the patch names made the folded read through that name itself and the test
+makes a request through a client. A test
+reaching any other folded read only through a chain of imports is not seen; that is
 the edge of this check.
 """
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, python_overrides, python_patches, python_sdk_modules, rule_synthesis, source_index, syntax
+from flag_cleanup import (
+    mock_stubs,
+    python_overrides,
+    python_patches,
+    python_pin_keys,
+    python_sdk_modules,
+    rule_synthesis,
+    source_index,
+    syntax,
+)
+
+if TYPE_CHECKING:
+    from flag_cleanup.python_test_reach import Reach, _Texts
 from flag_cleanup.mock_stubs import STUB, TEST, VERIFICATION, Removal
 
 #: Calls patching a dotted string: ``patch("a.b.has", ...)``.
@@ -109,6 +125,22 @@ class Patch:
     reconfigured: bool = True
     #: The call also replaces names it does not spell (``patch.multiple(…, **fakes)``).
     unnamed: bool = False
+    #: A replacement handed to ``patch``, or a function or mock of the file's: read to keep a
+    #: test, never to delete one.
+    replaced: bool = False
+    #: The target is put together (``f"{MODULE}.has"``, ``MODULE + ".has"``).
+    built: bool = False
+    #: Something else sets the accessor's answer again in a test this covers.
+    again: bool = False
+    #: Test code puts :attr:`given` there itself (:mod:`flag_cleanup.python_assigned_pins`):
+    #: ``call`` is the assignment, and the real one is back after those at :attr:`ends`.
+    assigned: bool = False
+    given: Node | None = None
+    ends: frozenset[int] = frozenset()
+    #: Where the file puts anything else in the same place, and whether it never puts the real
+    #: one back: then the tests after the one that made it run with it too.
+    others: frozenset[int] = frozenset()
+    leaks: bool = False
 
     def answer_for(self, key: str) -> bool | None:
         """What this patch answers a read of ``key``; ``None`` when that
@@ -136,24 +168,30 @@ def accessor_names(accessors: Iterable[str]) -> frozenset[str]:
     return frozenset(n for n in names | mock_stubs._PROFILES["python"].reads if n.isidentifier())
 
 
+def keyed_later(accessors: Iterable[str]) -> frozenset[str]:
+    """Those of :func:`accessor_names` whose key is not their first argument."""
+    return frozenset(name.rsplit(".", 1)[-1] for name, at in rule_synthesis.positions_of(accessors).items() if at != 0)
+
+
 def _mentions(source: str, names: frozenset[str]) -> bool:
     """Whether ``source`` can hold a patch of one of ``names``: a string
-    ending in it, or a ``patch.multiple`` keyword."""
+    ending in it, a ``patch.multiple`` keyword, or one handed a dictionary."""
     if not names:
         return False
     alternation = "|".join(re.escape(n) for n in sorted(names))
     if re.search(rf"""["'.](?:{alternation})["']""", source) is not None:
         return True
-    return "multiple" in source and re.search(rf"\b(?:{alternation})\s*=", source) is not None
+    return "multiple" in source and re.search(rf"\b(?:{alternation})\s*=|\bmultiple\([^()]*\*\*", source) is not None
 
 
 # --- imports --------------------------------------------------------------
 
 
-def _bindings(root: Node) -> dict[str, str]:
-    """``name -> dotted module or object`` for every import binding of the file."""
+def _bindings(root: Node, imports: Iterable[Node] | None = None) -> dict[str, str]:
+    """``name -> dotted module or object`` for every import binding of the file, whose import
+    statements are ``imports`` when a caller has them."""
     found: dict[str, str] = {}
-    for node in mock_stubs._walk(root):
+    for node in mock_stubs._walk(root) if imports is None else imports:
         if node.type == "import_statement":
             for child in node.named_children:
                 if child.type == "dotted_name":
@@ -176,11 +214,25 @@ def _bindings(root: Node) -> dict[str, str]:
     return found
 
 
+def _python_files(repo_dir: str) -> list[str]:
+    """The checkout's Python files, links followed; each directory's are asked for once."""
+    real: dict[str, str] = {}
+    found = []
+    for f in source_index.files(repo_dir, (".py",)):
+        directory, name = os.path.split(str(f.path))
+        if directory not in real:
+            real[directory] = os.path.realpath(directory)
+        path = os.path.join(real[directory], name)
+        found.append(os.path.realpath(path) if os.path.islink(path) else path)
+    return found
+
+
 class Modules:
     """The checkout's Python modules by dotted name. A repository's import
     root (``src/``, ``backend/``) is not known, so a module is named from
     every directory that could be one: any that is not itself a package (no
-    ``__init__.py``). ``app.views`` is ``…/app/views.py`` or
+    ``__init__.py``), and the checkout itself for the names no other root has.
+    ``app.views`` is ``…/app/views.py`` or
     ``…/app/views/__init__.py`` under such a directory; a bare ``types`` is
     never ``app/inbox/types.py``."""
 
@@ -189,23 +241,32 @@ class Modules:
         root = Path(source_index.checkout_root(repo_dir)).resolve()
         listed: list[tuple[str, ...]] = []
         packages: set[tuple[str, ...]] = set()
-        for f in source_index.files(repo_dir, (".py",)):
-            try:
-                parts = Path(f.path).resolve().relative_to(root).parts
-            except ValueError:
+        inside = str(root).rstrip(os.sep) + os.sep
+        for path in _python_files(repo_dir):
+            if not path.startswith(inside):
                 continue
+            parts = tuple(path.removeprefix(inside).split(os.sep))
             listed.append(parts)
             if parts[-1] == "__init__.py":
                 packages.add(parts[:-1])
+        packaged: list[tuple[str, str]] = []
         for parts in listed:
             name = [*parts[:-1], parts[-1][: -len(".py")]]
             if name[-1] == "__init__":
                 name = name[:-1]
-            resolved = str(root.joinpath(*parts))
+            resolved = inside + os.sep.join(parts)
             for i in range(len(name)):
                 if tuple(parts[:i]) in packages:
+                    if i == 0:
+                        packaged.append((".".join(name), resolved))
                     continue  # inside a package: not an import root
                 self.by_name.setdefault(".".join(name[i:]), set()).add(resolved)
+        # A checkout with an `__init__.py` at its root is still where its tests run from, but
+        # a file a plain import root holds under the same name comes first.
+        taken = set(self.by_name)
+        for dotted, resolved in packaged:
+            if dotted not in taken:
+                self.by_name.setdefault(dotted, set()).add(resolved)
 
     def find(self, dotted: str) -> set[str]:
         return self.by_name.get(dotted, set())
@@ -232,6 +293,8 @@ def _object_namespace(node: Node, bindings: Mapping[str, str]) -> str | None:
 
 
 _MULTIPLE = frozenset({"patch.multiple", "mock.patch.multiple", "unittest.mock.patch.multiple", "mocker.patch.multiple"})
+#: Every call that patches something.
+_PATCHING = _STRING_PATCHES | _OBJECT_PATCHES | _SETATTR | _MULTIPLE
 #: Decorators handing the test positional arguments of their own, ahead of a
 #: patch's mock: with one in the stack, which parameter is the mock cannot be told.
 _INJECTING = re.compile(r"(?:^|\.)(?:expand|parameterized|data|unpack|idata|file_data|given|named_parameters|parameters)$")
@@ -265,27 +328,31 @@ def _constant_string(name: Node, root: Node) -> str | None:
 
 
 def _targets(
-    call: Node, callee: str, names: frozenset[str], bindings: Mapping[str, str], root: Node
+    call: Node, callee: str, names: frozenset[str], bindings: Mapping[str, str], root: Node,
+    string: Callable[[Node], str | None] | None = None,
 ) -> list[tuple[str, str | None, bool]]:
     """``(accessor, namespace, decidable)`` for each of ``names`` that ``call``
-    patches: one, but for ``patch.multiple``. Not decidable: a shape this
-    reads only to refuse (``patch.multiple``, an f-string target)."""
+    patches: one, but for ``patch.multiple``. Not decidable: a shape this reads
+    only to refuse (``patch.multiple``, a target it cannot spell out)."""
     positional, keywords = python_patches._arguments(call)
     if callee in _MULTIPLE:
-        target = python_patches._string(positional[0]) if positional else None
-        return [(name, target, False) for name in keywords if name in names]
+        first = positional[0] if positional else keywords.get("target")
+        target = None
+        if first is not None:
+            target = _spelled(first, root, bindings, string) or _object_namespace(first, bindings)
+        spread = [name for name in _spread(call, names, root) if name not in keywords] if _splats(call) else []
+        return [(name, target, False) for name in [*(k for k in keywords if k in names), *spread]]
     if callee in _STRING_PATCHES or (callee in _SETATTR and len(positional) == 2):
         argument = positional[0] if positional else keywords.get("target")
         if argument is None:
             return []
-        target = python_patches._string(argument)
-        if target is None and argument.type == "identifier":
-            target = _constant_string(argument, root)
+        target = _spelled(argument, root, bindings, string)
         if target is None:
             # `f"{MODULE}.has"`: the accessor, on something this cannot name.
-            text = _text(argument).rstrip("\"'")
+            text = _text(argument).rstrip("\"')")
             name = text.rsplit(".", 1)[-1]
-            return [(name, None, False)] if argument.type == "string" and "." in text and name in names else []
+            built = argument.type in ("string", "concatenated_string", "binary_operator", "call", "parenthesized_expression")
+            return [(name, None, False)] if built and "." in text and name in names else []
         if "." not in target:
             return []
         namespace, _, name = target.rpartition(".")
@@ -300,20 +367,169 @@ def _targets(
     return []
 
 
+def _is_built(call: Node, callee: str) -> bool:
+    """Whether ``call`` puts its target together, instead of a string or a constant."""
+    positional, keywords = python_patches._arguments(call)
+    target = positional[0] if positional else keywords.get("target")
+    if callee in _OBJECT_PATCHES or callee in _SETATTR and len(positional) == 3 or target is None:
+        return False
+    return target.type in ("binary_operator", "call") or target.type == "string" and python_patches._string(target) is None
+
+
+def _spelled(
+    node: Node, root: Node, bindings: Mapping[str, str], string: Callable[[Node], str | None] | None, depth: int = 6
+) -> str | None:
+    """The string ``node`` always is: a literal, a constant of the file or (``string``) of
+    another, a module's ``__name__``, and those put together."""
+    if depth == 0:
+        return None
+
+    def part(inner: Node | None) -> str | None:
+        return None if inner is None else _spelled(inner, root, bindings, string, depth - 1)
+
+    parts: list[str | None]
+    if node.type == "string":
+        plain = python_patches._string(node)
+        if plain is not None or _text(node)[:1] not in "fF":
+            return plain
+        parts = []
+        for child in node.named_children:
+            if child.type == "string_content":
+                parts.append(None if "{{" in _text(child) or "}}" in _text(child) else _text(child))
+            elif child.type == "interpolation":
+                parts.append(part(child.named_children[0]) if len(child.named_children) == 1 and "=" not in _text(child) else None)
+    elif node.type in ("concatenated_string", "parenthesized_expression"):
+        parts = [part(c) for c in node.named_children]
+    elif node.type == "binary_operator" and _text(node.child_by_field_name("operator")) == "+":
+        parts = [part(node.child_by_field_name("left")), part(node.child_by_field_name("right"))]
+    elif node.type == "call" and (function := node.child_by_field_name("function")).type == "attribute":
+        template = part(function.child_by_field_name("object"))
+        positional, keywords = python_patches._arguments(node)
+        if _text(function.child_by_field_name("attribute")) != "format" or template is None or keywords:
+            return None
+        pieces, given = template.split("{}"), [part(p) for p in positional]
+        if len(pieces) != len(given) + 1 or any("{" in p or "}" in p for p in pieces) or None in given:
+            return None
+        parts = [pieces[0], *(x for pair in zip(given, pieces[1:]) for x in pair)]
+    elif node.type in ("identifier", "attribute"):
+        if node.type == "attribute" and _text(node.child_by_field_name("attribute")) == "__name__":
+            return _object_namespace(node.child_by_field_name("object"), bindings)
+        found = _constant_string(node, root) if node.type == "identifier" else None
+        return found if found is not None or string is None else string(node)
+    else:
+        return None
+    return None if None in parts else "".join(parts)
+
+
+def _spread(call: Node, names: frozenset[str], root: Node) -> list[str]:
+    """Those of ``names`` a call may be handed as ``**fakes``: the keys of the one dictionary
+    the file writes out, or all of them when it does not say."""
+    found: set[str] = set()
+    for argument in call.child_by_field_name("arguments").named_children:
+        if argument.type != "dictionary_splat":
+            continue
+        held = argument.named_children[0]
+        if held.type == "identifier":
+            given = [n for n in mock_stubs._walk(root) if n.type == "identifier" and n.text == held.text and n.id != held.id]
+            stores = [n.parent for n in given if n.parent.type == "assignment" and n.parent.child_by_field_name("left") == n]
+            others = [n for n in given if n.parent.type not in ("assignment", "dictionary_splat")]
+            held = stores[0].child_by_field_name("right") if len(stores) == 1 and not others else held
+        pairs = [c for c in held.named_children if c.type != "comment"] if held is not None and held.type == "dictionary" else [None]
+        keys = [python_patches._string(c.child_by_field_name("key")) if c is not None and c.type == "pair" else None for c in pairs]
+        if None in keys:
+            return sorted(names)
+        found |= names & set(keys)
+    return sorted(found)
+
+
+def _function(name: Node) -> Node | None:
+    """The one plain ``def`` that the name read at ``name`` can mean: of the module or of a
+    function around it, with no decorator, and nothing else in the file binding the name."""
+    root = name
+    while root.parent is not None:
+        root = root.parent
+    found = None
+    for node in mock_stubs._walk(root):
+        if node.type == "wildcard_import":
+            return None  # it may bring another function of that name
+        if node.type != "identifier" or node.text != name.text or not _is_head(node):
+            continue
+        parent = node.parent
+        if parent is not None and parent.type == "function_definition" and parent.child_by_field_name("name") == node:
+            if found is not None or parent.children[0].type == "async" or parent.parent.type == "decorated_definition":
+                return None
+            found = parent
+        elif not _loaded(node):
+            return None
+    if found is None:
+        return None
+    scope = found.parent
+    if scope.type == "block":
+        scope = scope.parent
+        if scope.type != "function_definition":
+            return None  # a method, or one a condition decides
+    return found if scope.start_byte <= name.start_byte < scope.end_byte else None
+
+
+def _loaded(node: Node) -> bool:
+    """Whether the identifier ``node`` is only read: a call's argument or callee, a value."""
+    parent = node.parent
+    if parent.type in ("argument_list", "return_statement"):
+        return True
+    if parent.type in ("call", "attribute"):
+        return parent.child_by_field_name("function") == node or parent.child_by_field_name("object") == node
+    return parent.type in ("keyword_argument", "assignment") and (
+        parent.child_by_field_name("value") == node or parent.child_by_field_name("right") == node
+    )
+
+
+def _returned(function: Node) -> Node | None:
+    """What ``function`` returns, when that is all its body does."""
+    body = function.child_by_field_name("body")
+    statements = [c for c in body.named_children if c.type != "comment"]
+    if len(statements) == 2 and statements[0].type == "expression_statement" and statements[0].named_children[0].type == "string":
+        statements = statements[1:]
+    if len(statements) != 1 or statements[0].type != "return_statement" or not statements[0].named_children:
+        return None
+    return statements[0].named_children[0]
+
+
+def _mock_answer(call: Node) -> bool | None:
+    """What ``mock.Mock(return_value=True)`` answers."""
+    root = call
+    while root.parent is not None:
+        root = root.parent
+    head, _, rest = _callee(call).partition(".")
+    named = ".".join(p for p in (_bindings(root).get(head, ""), rest) if p)
+    if re.fullmatch(r"(?:unittest\.)?mock\.(?:mock\.)?(?:Magic)?Mock", named) is None:
+        return None
+    positional, keywords = python_patches._arguments(call)
+    if positional or set(keywords) != {"return_value"} or _splats(call):
+        return None
+    return _LITERALS.get(keywords["return_value"].type)
+
+
 def _answer(node: Node | None, flag_key: str) -> bool | None:
     """What a callable standing in for the accessor answers for ``flag_key``:
     ``lambda *a: False``, or one deciding by its first parameter alone
-    (``lambda name: name == "k"``, ``!=``, ``in (...)``, ``not in``).
+    (``lambda name: name == "k"``, ``!=``, ``in (...)``, ``not in``); a function of the file
+    that does no more than return that; a ``Mock(return_value=False)``.
     ``None`` for anything else."""
-    if node is None or node.type != "lambda":
-        return None
-    body = node.child_by_field_name("body")
-    if body is None:
+    if node is not None and node.type == "call":
+        return _mock_answer(node)
+    if node is not None and node.type == "identifier":
+        node = _function(node)
+        body = None if node is None else _returned(node)
+    else:
+        body = None if node is None or node.type != "lambda" else node.child_by_field_name("body")
+    if node is None or body is None:
         return None
     if body.type in _LITERALS:
         return _LITERALS[body.type]
     parameters = node.child_by_field_name("parameters")
     names = [] if parameters is None else [c for c in parameters.named_children if c.type != "comment"]
+    if names and names[0].type == "typed_parameter":
+        names[0] = names[0].named_children[0]
     if not names or names[0].type != "identifier" or body.type != "comparison_operator":
         return None
     operands = [c for c in body.named_children if c.type != "comment"]
@@ -373,7 +589,7 @@ def _configured(test: python_patches._Test | None, binding: str | None, flag_key
     if body is None:
         return found
     values: list[bool | None] = []
-    configured: set[int] = set()
+    configured = _switches(body, binding)
     for node in mock_stubs._walk(body):
         if node.type == "assignment":
             left = node.child_by_field_name("left")
@@ -403,6 +619,23 @@ def _configured(test: python_patches._Test | None, binding: str | None, flag_key
     return found
 
 
+def _switches(body: Node, binding: str) -> set[int]:
+    """The uses of a patcher that only start and stop it: ``patcher.start()`` on a line of its
+    own, ``patcher.stop()``, ``addCleanup(patcher.stop)``. None when nothing stops it."""
+    found: dict[str, set[int]] = {"start": set(), "stop": set()}
+    for node in mock_stubs._walk(body):
+        if node.type != "attribute" or _text(node.child_by_field_name("object")) != binding:
+            continue
+        member, around = _text(node.child_by_field_name("attribute")), node.parent
+        if member not in found or around is None:
+            continue
+        alone = around.type == "call" and around.parent is not None and around.parent.type == "expression_statement"
+        handed = around.type == "argument_list" and _text(around.parent.child_by_field_name("function")).endswith("addCleanup")
+        if alone or member == "stop" and handed:
+            found[member].add(node.child_by_field_name("object").id)
+    return found["start"] | found["stop"] if found["stop"] else set()
+
+
 def _binds(node: Node) -> bool:
     """Whether identifier ``node`` is where a patch's mock is bound
     (``with patch(...) as m``, ``m = mocker.patch(...)``), not a use."""
@@ -426,6 +659,8 @@ def _stated(call: Node, callee: str, name: str, flag_key: str) -> tuple[bool | N
         return _answer(keywords.get(name), flag_key), True
     wanted = 2 if callee in _OBJECT_PATCHES else 1
     says = bool(set(keywords) - {"autospec"}) or len(positional) != wanted
+    if (new := _replacement(call, callee)) is not None:
+        return (None if set(keywords) - {"new"} else _answer(new, flag_key)), True
     if len(positional) != wanted:
         return None, says
     if set(keywords) - {"autospec"} == {"side_effect"}:
@@ -436,6 +671,16 @@ def _stated(call: Node, callee: str, name: str, flag_key: str) -> tuple[bool | N
     return _LITERALS.get(answer.type), True
 
 
+def _replacement(call: Node, callee: str) -> Node | None:
+    """What ``patch`` or ``patch.object`` puts in the accessor's place itself: ``new=``, or
+    the argument after the target."""
+    positional, keywords = python_patches._arguments(call)
+    wanted = 2 if callee in _OBJECT_PATCHES else 1
+    if len(positional) == wanted + 1 and "new" not in keywords:
+        return positional[wanted]
+    return keywords.get("new") if len(positional) == wanted else None
+
+
 def _answer_node(call: Node, callee: str, name: str) -> Node | None:
     """The callable the call itself answers a read through ``name`` with, if any."""
     positional, keywords = python_patches._arguments(call)
@@ -443,7 +688,14 @@ def _answer_node(call: Node, callee: str, name: str) -> Node | None:
         return positional[-1] if positional else None
     if callee in _MULTIPLE:
         return keywords.get(name)
-    return keywords.get("side_effect")
+    return _replacement(call, callee) or keywords.get("side_effect")
+
+
+def _is_plain(call: Node, callee: str, name: str) -> bool:
+    """Whether the call puts a plain function in the accessor's place, so that there is no
+    mock to inspect, wherever the patch is started."""
+    given = python_patches._arguments(call)[1].get(name) if callee in _MULTIPLE else _replacement(call, callee)
+    return given is not None and (given.type == "lambda" or given.type == "identifier" and _function(given) is not None)
 
 
 def _splats(call: Node) -> bool:
@@ -496,6 +748,31 @@ def _mock_parameter(test: python_patches._Test, decorator: Node, bindings: Mappi
     if position >= len(names) or any(c.type != "identifier" for c in names[: position + 1]):
         return None
     return names[position]
+
+
+def _unused_by_class(decorator: Node, tests: list[python_patches._Test], bindings: Mapping[str, str]) -> bool:
+    """Whether no test of the class ``decorator`` patches looks at the mock it is handed: the
+    only patch on the class, so each gets it as its last parameter. A test the class inherits
+    gets it too, so its bases are ``TestCase``s or none."""
+    around = decorator.parent
+    cls = around.child_by_field_name("definition") if around is not None else None
+    if cls is None or cls.type != "class_definition" or sum(c.type == "decorator" for c in around.named_children) != 1:
+        return False
+    bases = cls.child_by_field_name("superclasses")
+    if bases is not None and any(
+        not re.match(r"(?:unittest|django|rest_framework)\.", bindings.get(_text(b).split(".", 1)[0], "") + ".") for b in bases.named_children
+    ):
+        return False
+    own = [t for t in tests if cls.start_byte <= t.node.start_byte < cls.end_byte]
+    for test in own:
+        parameters = test.node.child_by_field_name("parameters")
+        names = [c for c in parameters.named_children if c.type != "comment"] if parameters is not None else []
+        if len(names) < 2 or any(c.type != "identifier" for c in names):
+            return False
+        body = test.node.child_by_field_name("body")
+        if any(n.type == "identifier" and n.text == names[-1].text for n in mock_stubs._walk(body)):
+            return False
+    return bool(own)
 
 
 _DEFAULT_FILES = ("test_*.py", "*_test.py", "test*.py")
@@ -598,15 +875,160 @@ def _tests(root: Node, path: str | None, bindings: Mapping[str, str] | None = No
     return found
 
 
+def _tests_in(path: str) -> bool:
+    """Whether a runner collects tests from a file of this name."""
+    return _matches(Path(path).name, [f for f in _collection(path)[0] if any(c in f for c in "*?[")])
+
+
 def _owning_test(node: Node, tests: list[python_patches._Test]) -> python_patches._Test | None:
     """The innermost test whose statement holds ``node``."""
     inside = [t for t in tests if t.outer.start_byte <= node.start_byte < t.outer.end_byte]
     return min(inside, key=lambda t: t.outer.end_byte - t.outer.start_byte) if inside else None
 
 
-def patches(source: str, names: frozenset[str], flag_key: str, path: str | None = None) -> list[Patch]:
+#: Functions that only look at what they are handed.
+_LOOKING = re.compile(r"^(?:assert\w*|callable|isinstance|print|repr|id|type|bool)$")
+
+
+def _resets(root: Node, names: frozenset[str]) -> list[tuple[str, Node, Node | str]]:
+    """``(accessor, node, holder)`` for each place that changes what a patched accessor answers
+    without going through the name its patch binds: ``views.has.return_value = True``,
+    ``views.has = f``, ``views.has.configure_mock(...)``, ``setattr(views, "has", f)``, or a
+    hand-off of ``views.has`` itself. ``holder`` is what has the accessor: ``views``."""
+    found: list[tuple[str, Node, Node | str]] = []
+
+    def add(held: Node | None, node: Node) -> None:
+        if held is None or held.type not in ("identifier", "attribute"):
+            return
+        name = _text(held if held.type == "identifier" else held.child_by_field_name("attribute"))
+        if name in names:
+            found.append((name, node, held if held.type == "identifier" else held.child_by_field_name("object")))
+
+    for node in mock_stubs._walk(root):
+        if node.type in ("assignment", "augmented_assignment", "delete_statement"):
+            for stored in mock_stubs._walk(node.child_by_field_name("left") or node):
+                if stored.type == "attribute":
+                    answers = _text(stored.child_by_field_name("attribute")) in ("return_value", "side_effect")
+                    add(stored.child_by_field_name("object") if answers else stored, node)
+                elif stored.type == "subscript":  # `vars(views)["has"] = f`, `views.__dict__["has"] = f`
+                    name = python_patches._string(stored.child_by_field_name("subscript"))
+                    owner = _namespace_of(stored.child_by_field_name("value"))
+                    if name in names and owner is not None:
+                        found.append((name, node, owner))
+            value = node.child_by_field_name("right")
+            if value is not None and value.type == "attribute" and not _only_called(node):
+                add(value, node)  # `held = views.has`
+        elif node.type == "call":
+            function = node.child_by_field_name("function")
+            positional, keywords = python_patches._arguments(node)
+            member = _text(function.child_by_field_name("attribute")) if function.type == "attribute" else _text(function)
+            if function.type == "attribute" and (
+                member == "configure_mock" or member == "reset_mock" and (positional or keywords)  # alone, it keeps the answer
+            ):
+                add(function.child_by_field_name("object"), node)
+            elif function.type == "identifier" and member in ("setattr", "delattr") and len(positional) > 1:
+                if (name := python_patches._string(positional[1])) in names:
+                    found.append((name, node, positional[0]))
+            for argument in positional:  # `patch("app.views.has.return_value", True)`
+                namespace, _, rest = (python_patches._string(argument) or "").rpartition(".")
+                namespace, _, name = namespace.rpartition(".")
+                if namespace and name in names and rest in ("return_value", "side_effect"):
+                    found.append((name, node, namespace))
+            # `patch.dict(views.__dict__, {"has": f})`, `vars(views).update(has=f)`
+            for given in [*positional, *([function.child_by_field_name("object")] if function.type == "attribute" else [])]:
+                if (owner := _namespace_of(given)) is not None:
+                    found += [(name, node, owner) for name in sorted(names & _names_given(node))]
+            if not _LOOKING.match(member):
+                for argument in [*positional, *keywords.values()]:
+                    if argument.type == "attribute":
+                        add(argument, node)
+    return found
+
+
+def _only_called(assignment: Node) -> bool:
+    """Whether the function ``assignment`` is in does nothing with the local it gives a value but
+    call it: ``real = views.has`` with ``real(name)``."""
+    scope = assignment
+    while scope is not None and scope.type != "function_definition":
+        scope = scope.parent
+    held = assignment.child_by_field_name("left")
+    return scope is not None and held.type == "identifier" and all(
+        n == held or n.parent.type == "call" and n.parent.child_by_field_name("function") == n
+        for n in mock_stubs._walk(scope) if n.type == "identifier" and n.text == held.text
+    )
+
+
+_SET = re.compile(r"\s*(?:\.\s*(?:return_value|side_effect|configure_mock|reset_mock)\b|=(?!=))")
+_ENTRY = re.compile(r"\s*:")
+_SET_ITEM = re.compile(r"\[\s*$|(?<![\w.])setattr\([^)]*$")
+
+
+def _may_set(text: str, name: str) -> bool:
+    """Whether ``text`` spells a place that may set what the accessor ``name`` answers:
+    ``has.return_value``, ``has =``, ``["has"]``, ``"has":`` or ``setattr(…, "has"``. The name is
+    looked for first: a pattern that starts with anything else takes seconds on a large checkout."""
+    for found in re.finditer(rf"{re.escape(name)}(?!\w)", text):
+        start, end = found.span()
+        before, after = text[start - 1 : start], text[end : end + 1]
+        if before in ("'", '"') and before and after in ("'", '"') and after:
+            if _ENTRY.match(text, end + 1) or _SET_ITEM.search(text[max(0, start - 2000) : start - 1]):
+                return True
+        elif not (before == "_" or before.isalnum()) and _SET.match(text, end):
+            return True
+    return False
+
+
+def _namespace_of(node: Node) -> Node | None:
+    """The module or object whose names ``node`` holds: ``views`` of ``vars(views)`` or ``views.__dict__``."""
+    if node.type == "call" and _callee(node) == "vars":
+        return next(iter(python_patches._arguments(node)[0]), None)
+    return node.child_by_field_name("object") if node.type == "attribute" and _text(node).endswith(".__dict__") else None
+
+
+def _names_given(call: Node) -> set[str]:
+    """Every name ``call`` is handed as a string or a keyword, in a dictionary too."""
+    arguments = call.child_by_field_name("arguments")
+    found = {_text(n.child_by_field_name("name")) for n in mock_stubs._walk(arguments) if n.type == "keyword_argument"}
+    return found | {t for n in mock_stubs._walk(arguments) if n.type == "string" and (t := python_patches._string(n)) is not None}
+
+
+def _may_be_patched(holder: Node | str, patch: Patch, root: Node, bindings: Mapping[str, str], depth: int = 4) -> bool:
+    """Whether ``holder`` may be the module ``patch`` replaces the accessor in: an import of
+    it, one looked up (``sys.modules[...]``), or a name nothing in the file settles. Not what
+    the file makes itself (``thing = Thing()``), nor another module."""
+    if patch.namespace is None:
+        return True
+    last = patch.namespace.rsplit(".", 1)[-1]
+    if isinstance(holder, str):
+        return holder.rsplit(".", 1)[-1] == last
+    if holder.type == "identifier" and _text(holder) == patch.name:
+        return bindings.get(patch.name) == f"{patch.namespace}.{patch.name}"  # the accessor itself, imported
+    if holder.type == "call":
+        return not _callee(holder).rsplit(".", 1)[-1][:1].isupper()
+    if holder.type not in ("identifier", "attribute"):
+        return holder.type == "subscript"
+    dotted = _object_namespace(holder, bindings)
+    if dotted is not None:
+        return dotted.rsplit(".", 1)[-1] == last
+    given = [
+        n.child_by_field_name("right") for n in mock_stubs._walk(root)
+        if n.type == "assignment" and _text(n.child_by_field_name("left")) == _text(holder)
+    ]
+    if _text(holder) in ("self", "cls"):
+        return False  # `self.has = patcher.start()`
+    return not given or depth == 0 or any(v is None or _may_be_patched(v, patch, root, bindings, depth - 1) for v in given)
+
+
+def patches(
+    source: str,
+    names: frozenset[str],
+    flag_key: str,
+    path: str | None = None,
+    string: Callable[[Node], str | None] | None = None,
+) -> list[Patch]:
     """Every patch of one of ``names`` in ``source`` (the file at ``path``),
-    valued for ``flag_key``."""
+    valued for ``flag_key``; ``string`` reads a constant of another file. One whose accessor is
+    made to answer again (:func:`_resets`) in a test it covers has no value."""
     if not _mentions(source, names):
         return []
     root = syntax._parse(source, "python")
@@ -617,7 +1039,7 @@ def patches(source: str, names: frozenset[str], flag_key: str, path: str | None 
         if call.type != "call":
             continue
         callee = _canonical(call, bindings)
-        targets = _targets(call, callee, names, bindings, root)
+        targets = _targets(call, callee, names, bindings, root, string)
         if not targets:
             continue
         test = _owning_test(call, tests)
@@ -655,7 +1077,9 @@ def patches(source: str, names: frozenset[str], flag_key: str, path: str | None 
         configured = _configured(test, binding, flag_key)
         # A mock handed to code this cannot follow (a class's methods, a
         # fixture's caller) may be inspected anywhere.
-        unknown = injects and (binding is None or test is None)
+        unknown = injects and (binding is None or test is None) and not (
+            test is None and node.type == "decorator" and _unused_by_class(node, tests, bindings)
+        )
         unnamed = callee in _MULTIPLE and _splats(call)
         for name, namespace, decidable in targets:
             value, says = _stated(call, callee, name, flag_key)
@@ -665,14 +1089,30 @@ def patches(source: str, names: frozenset[str], flag_key: str, path: str | None 
                 # none, is read; anything else may answer both values.
                 value = configured.value if configured.count == 1 and not says else None
                 answer = configured.answer if configured.count == 1 and not says else None
+            decides = value is not None and answer is not None and answer.type not in _LITERALS
+            hidden = unknown and not (value is not None and _is_plain(call, callee, name))
             found.append(
                 Patch(
-                    node, call, name, namespace, value, None if unknown else configured.inspected, test, binding,
-                    decidable, answer if value is not None and answer is not None and answer.type == "lambda" else None,
-                    value if value is not None and (answer is None or answer.type != "lambda") else None,
-                    unknown or configured.reconfigured, unnamed,
+                    node, call, name, namespace, value, None if hidden else configured.inspected, test, binding,
+                    decidable, answer if decides else None, None if decides else value,
+                    hidden or configured.reconfigured, unnamed,
+                    callee not in _SETATTR | _MULTIPLE and _replacement(call, callee) is not None
+                    or answer is not None and answer.type in ("call", "identifier"),
+                    _is_built(call, callee),
                 )
             )
+    if not found:
+        return found
+    resets = _resets(root, frozenset(p.name for p in found))
+    for patch in found if resets else ():
+        ids = {t.outer.id for t in ([patch.test] if patch.test is not None else _covered(patch.call, tests))}
+        for name, node, holder in resets:
+            if name != patch.name or not _may_be_patched(holder, patch, root, bindings):
+                continue
+            # In a file no runner collects from, no test says which of them meet.
+            if not tests or ids & {t.outer.id for t in _covered(node, tests)}:
+                patch.value = patch.answer = patch.constant = None
+                patch.again = True
     return found
 
 
@@ -699,14 +1139,24 @@ class _Binding:
     keyed: int = 0
     #: Any other use of the name (another key, a callback, a non-literal key).
     other: int = 0
+    #: Those of the other uses whose key is a name the module gives the key to somewhere.
+    possible: int = 0
     imported: bool = False
     defined: bool = False
+
+
+def _possible_keys(source: str, flag_key: str) -> frozenset[str]:
+    """The names and attributes of ``source`` whose last name it gives the key somewhere."""
+    given = re.compile(rf"""(?<![\w.])(\w+)\s*(?::[^=\n]+)?=\s*["']{re.escape(flag_key)}["']""")
+    last = frozenset(given.findall(source))
+    return frozenset(t for t in re.findall(r"[\w.]+", source) if t.rsplit(".", 1)[-1] in last) if last else frozenset()
 
 
 def _module_binding(source: str, name: str, flag_key: str, key_texts: frozenset[str]) -> _Binding:
     """How the module ``source`` binds and uses ``name`` at module level."""
     result = _Binding()
     root = syntax._parse(source, "python")
+    holders = _possible_keys(source, flag_key)
     for node in mock_stubs._walk(root):
         if node.type == "import_from_statement":
             for child in node.children_by_field_name("name"):
@@ -733,6 +1183,7 @@ def _module_binding(source: str, name: str, flag_key: str, key_texts: frozenset[
                     result.keyed += 1
                 else:
                     result.other += 1
+                    result.possible += _key_argument(parent, flag_key, holders)
                 continue
             result.other += 1
     return result
@@ -802,7 +1253,29 @@ def _unit(patch: Patch, root: Node) -> Node:
     return root
 
 
-def _imported_names(root: Node, path: str, modules: Modules) -> dict[str, list[tuple[str, str | None]]]:
+def _relative_files(module: Node, here: Path) -> list[str]:
+    """The files the ``.a.b`` of a file in the directory ``here`` can be."""
+    text = _text(module)
+    dots = len(text) - len(text.lstrip("."))
+    directory = here
+    for _ in range(dots - 1):
+        directory = directory.parent
+    rest = [p for p in text[dots:].split(".") if p]
+    target = directory.joinpath(*rest)
+    return [str(target.with_suffix(".py")) if rest else str(target / "__init__.py"), str(target / "__init__.py")]
+
+
+def _module_files(statement: Node, path: str, modules: Modules) -> set[str]:
+    """The files that ``from module import *`` of the file at ``path`` can take its names from."""
+    module = statement.child_by_field_name("module_name")
+    if module.type == "relative_import":
+        return {f for f in _relative_files(module, Path(path).resolve().parent) if Path(f).is_file()}
+    return modules.find(_text(module))
+
+
+def _imported_names(
+    root: Node, path: str, modules: Modules, imports: Iterable[Node] | None = None
+) -> dict[str, list[tuple[str, str | None]]]:
     """``local name -> [(module file, member or None)]`` for every import of
     the file: what the name can be (a module, or a member of one). ``from a
     import b`` is both ``a.b`` the module and ``b`` of ``a``."""
@@ -814,7 +1287,7 @@ def _imported_names(root: Node, path: str, modules: Modules) -> dict[str, list[t
         for f in [*(modules.find(dotted) if dotted else ()), *files]:
             targets.append((f, member))
 
-    for node in mock_stubs._walk(root):
+    for node in mock_stubs._walk(root) if imports is None else imports:
         if node.type == "import_statement":
             for child in node.named_children:
                 if child.type == "aliased_import":
@@ -828,19 +1301,8 @@ def _imported_names(root: Node, path: str, modules: Modules) -> dict[str, list[t
             module = node.child_by_field_name("module_name")
             if module is None:
                 continue
-            files: list[str] = []
-            base: str | None = None
-            if module.type == "dotted_name":
-                base = _text(module)
-            elif module.type == "relative_import":
-                text = _text(module)
-                dots = len(text) - len(text.lstrip("."))
-                directory = here
-                for _ in range(dots - 1):
-                    directory = directory.parent
-                rest = [p for p in text[dots:].split(".") if p]
-                target = directory.joinpath(*rest)
-                files = [str(target.with_suffix(".py")) if rest else str(target / "__init__.py"), str(target / "__init__.py")]
+            base = _text(module) if module.type == "dotted_name" else None
+            files = _relative_files(module, here) if module.type == "relative_import" else []
             for child in node.children_by_field_name("name"):
                 name = child.child_by_field_name("name") if child.type == "aliased_import" else child
                 local = child.child_by_field_name("alias") if child.type == "aliased_import" else child
@@ -893,18 +1355,28 @@ def _scope_names(function: Node) -> set[str]:
         elif node.type == "as_pattern_target":
             target = node
         if target is not None:
-            names.update(_text(n) for n in mock_stubs._walk(target) if n.type == "identifier" and _is_head(n))
+            pending = [target]
+            while pending:
+                node = pending.pop()
+                if node.type == "identifier":
+                    names.add(_text(node))
+                elif node.type not in ("attribute", "subscript"):  # `views.has = f` binds no `views`
+                    pending.extend(node.children)
     return names
 
 
-def _references(node: Node, skip: list[tuple[int, int]] = ()) -> Iterable[Node]:
+def _references(
+    node: Node, skip: list[tuple[int, int]] = (), only: Callable[[str], bool] = lambda name: True
+) -> Iterable[Node]:
     """The identifiers in ``node`` that refer to something outside it: not
     an attribute's member, a keyword's name, a binding site, nor a name a
     function around it binds itself (a parameter ``checkout`` is not the
-    module's ``checkout``)."""
+    module's ``checkout``). Of the names ``only`` takes, when it is given."""
     scopes: dict[int, set[str]] = {}
     for n in mock_stubs._walk(node):
         if n.type != "identifier" or not _is_head(n) or any(a <= n.start_byte < b for a, b in skip):
+            continue
+        if not only(_text(n)):
             continue
         parent = n.parent
         if parent is not None and parent.type in _BINDING_PARENTS:
@@ -962,6 +1434,12 @@ class Context:
     key_texts: Mapping[str, frozenset[str]] = field(default_factory=dict)
     #: absolute path -> its text before this run (files the run changed).
     originals: Mapping[str, str] = field(default_factory=dict)
+    #: The accessors whose key is not their first argument.
+    keyed_later: frozenset[str] = frozenset()
+    #: What :mod:`flag_cleanup.python_flag_overrides` found of an accessor, by question.
+    told: dict[tuple, bool] = field(default_factory=dict)
+    #: The files of the checkout, asked for the words they spell.
+    words: _Texts | None = None
     _modules: Modules | None = None
     _sources: list[tuple[str, str]] | None = None
     _parsed: dict[str, tuple[Node, dict[str, Node], dict[str, list[tuple[str, str | None]]]] | None] = field(
@@ -969,6 +1447,27 @@ class Context:
     )
     _receivers: dict[str, list[tuple[str, str]]] | None = None
     _without: dict[tuple[str, str], bool] = field(default_factory=dict)
+    _own_texts: dict[str, frozenset[str]] = field(default_factory=dict)
+    _again: set[str] | None = None
+    _keyed: list[str] | None = None
+    _concerned: dict[tuple[str | None, str], bool] = field(default_factory=dict)
+    _looked: dict[tuple[str, str | None, str], bool] = field(default_factory=dict)
+    _on_objects: dict[tuple[str, str], bool] = field(default_factory=dict)
+    _scopes: dict[tuple[str | None, str], tuple[Scope, _Binding | None]] = field(default_factory=dict)
+    #: path -> its text before the run, parsed (:mod:`flag_cleanup.python_asserted_reads`).
+    trees: dict[str, ast.Module | None] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._pin_keys = python_pin_keys.PinKeys(self.flag_key, self.repo_dir)
+        self._reach: Reach | None = None
+
+    @property
+    def reach(self) -> Reach:
+        if self._reach is None:
+            from flag_cleanup.python_test_reach import Reach  # that module imports this one
+
+            self._reach = Reach(self)
+        return self._reach
 
     @property
     def modules(self) -> Modules:
@@ -987,18 +1486,130 @@ class Context:
     def sources(self) -> list[tuple[str, str]]:
         if self._sources is None:
             self._sources = []
-            for f in source_index.files(self.repo_dir, (".py",)):
-                path = str(Path(f.path).resolve())
+            for path in _python_files(self.repo_dir):
                 text = self.before(path)
                 if text is not None:
                     self._sources.append((path, text))
         return self._sources
 
+    def string(self, node: Node, text: str, path: str) -> str | None:
+        """The string the name or attribute ``node`` of ``text`` always is, when that is proven."""
+        return self._pin_keys.value(node, text, path) if node.type in ("identifier", "attribute") else None
+
+    def constant(self, node: Node, text: str, path: str) -> str | None:
+        """:meth:`string` of a name that is compared, not handed to a call."""
+        return self._pin_keys.constant(node, text, path)
+
+    def patches(self, source: str, path: str) -> list[Patch]:
+        """:func:`patches` of the file at ``path``; one in a test that runs a helper of another
+        file setting the accessor's answer again has no value."""
+        found = patches(source, self.names, self.flag_key, path, lambda node: self.string(node, source, path))
+        ran: dict[int, list[tuple[Node, str, Node, Node | str]]] = {}
+        for patch in found:
+            if patch.test is None or patch.again or not self._set_again() - {path} or not self.concerns(patch):
+                continue
+            outer = patch.test.outer.id
+            if outer not in ran:
+                ran[outer] = self.reach.set_again(path, patch.test, self._set_again())
+            for root, name, _, holder in ran[outer]:
+                if name == patch.name and _may_be_patched(holder, patch, root, _bindings(root)):
+                    patch.value = patch.answer = patch.constant = None
+                    patch.again = True
+        return found
+
+    def assigned(self, source: str, path: str) -> list[Patch]:
+        """What the test code ``source`` puts in an accessor's place itself."""
+        from flag_cleanup import python_assigned_pins  # that module imports this one
+
+        return python_assigned_pins.pins(source, self.names, self.flag_key, path)
+
+    def keyed(self) -> list[str]:
+        """The files that spell the key, by itself or through a constant."""
+        if self._keyed is None:
+            self._keyed = [p for p, text in self.sources() if p in self.key_texts or _spells_key(text, self.flag_key)]
+        return self._keyed
+
+    def _set_again(self) -> set[str]:
+        """The files with test support that may set what a patched accessor answers, for a test of another."""
+        if self._again is None:
+            spelled = [path for path, text in self.sources() if any(_may_set(text, name) for name in self.names)]
+            self._again = {path for path in spelled if self._resetting(path) and self.reach.lends(path)}
+        return self._again
+
+    def _resetting(self, path: str) -> bool:
+        file = self.reach.file(path)
+        return file is not None and file.followed and bool(_resets(file.root, self.names))
+
+    def concerns(self, patch: Patch) -> bool:
+        """Whether a read of this flag goes through the name ``patch`` replaces, in any file."""
+        key = (patch.namespace, patch.name)
+        if key not in self._concerned:
+            self._concerned[key] = any(self.looks_up(p, patch) for p in self.keyed())
+        return self._concerned[key]
+
+    def looks_up(self, module: str, patch: Patch) -> bool:
+        """:func:`_looks_up`, once per module and patched name."""
+        key = (module, patch.namespace, patch.name)
+        if key not in self._looked:
+            self._looked[key] = _looks_up(module, patch, self)
+        return self._looked[key]
+
+    def through_object(self, module: str, patch: Patch) -> bool:
+        """Whether ``module`` may read this flag through an object or a class that ``patch``
+        replaces the accessor on (``client.has``, ``Features.has``): one it calls the accessor on
+        that is no module, whichever the two are. A patching call is taken so too (:data:`GLOBAL`)."""
+        if patch.namespace is None or self.holders(patch.namespace):
+            return False
+        key = (module, patch.name)
+        if key not in self._on_objects:
+            self._on_objects[key] = _looks_up(module, patch, self, on_objects=True)
+        return self._on_objects[key]
+
+    def holders(self, namespace: str) -> set[str]:
+        """The files the dotted ``namespace`` can be: a module, or one another module
+        imports (``app.views.features`` after ``from app import features``)."""
+        found = self.modules.find(namespace)
+        above, _, member = namespace.rpartition(".")
+        if found or not above:
+            return found
+        reached: set[str] = set()
+        for path in self.holders(above):
+            parsed = self.parsed(path)
+            reached |= {f for f, inside in parsed[2].get(member, ()) if inside is None and Path(f).is_file()} if parsed is not None else set()
+        return reached
+
     def texts(self, path: str) -> frozenset[str]:
-        return self.key_texts.get(path, frozenset())
+        """What means the key where ``path`` reads the flag: the constants of other files the
+        run resolved, and those of its own (``KEY = "k"``, ``has(KEY)``) that hold it wherever
+        an accessor of the file is given them."""
+        if path not in self._own_texts:
+            known = self.key_texts.get(path, frozenset())
+            text = self.before(path)
+            held: dict[str, bool] = {}
+            for argument in self._named_keys(text) if text is not None and _spells_key(text, self.flag_key) else ():
+                spelled = _text(argument)
+                held[spelled] = held.get(spelled, True) and self._pin_keys.value(argument, text, path) == self.flag_key
+            self._own_texts[path] = known | {t for t, holds in held.items() if holds}
+        return self._own_texts[path]
+
+    def _named_keys(self, text: str) -> Iterator[Node]:
+        """The names and attributes handed to an accessor in ``text``."""
+        for call in mock_stubs._walk(syntax._parse(text, "python")):
+            if call.type != "call":
+                continue
+            function = call.child_by_field_name("function")
+            if function is not None and function.type == "attribute":
+                function = function.child_by_field_name("attribute")
+            if _text(function) not in self.names:
+                continue
+            positional, keywords = python_patches._arguments(call)
+            yield from (a for a in [*positional, *keywords.values()] if a is not None and a.type in ("identifier", "attribute"))
 
     def scope(self, patch: Patch) -> tuple[Scope, _Binding | None]:
-        return scope(patch, self.modules, self.before, self.sources, self.flag_key, self.texts)
+        key = (patch.namespace, patch.name)
+        if key not in self._scopes:
+            self._scopes[key] = scope(patch, self.modules, self.before, self.sources, self.flag_key, self.texts)
+        return self._scopes[key]
 
     def reads_without(self, module: str, name: str) -> bool:
         """Whether every read of the flag in ``module`` answers the same with ``name``
@@ -1095,18 +1706,17 @@ class Context:
 
 def candidate_files(repo_dir: str, names: frozenset[str]) -> list[str]:
     """The Python files under ``repo_dir`` that may hold a patch of ``names``."""
-    base = Path(repo_dir).resolve()
+    base = str(Path(repo_dir).resolve()).rstrip(os.sep) + os.sep
     found = []
-    for f in source_index.files(repo_dir, (".py",)):
-        path = Path(f.path).resolve()
-        if base != path and base not in path.parents:
+    for path in _python_files(repo_dir):
+        if not path.startswith(base):
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = Path(path).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         if _mentions(text, names):
-            found.append(str(path))
+            found.append(path)
     return found
 
 
@@ -1691,7 +2301,7 @@ def resolve(
 
     No test is deleted whose patch's mock it reads or answers again.
     """
-    found = patches(source, context.names, context.flag_key, path)
+    found = context.patches(source, path)
     tested = [p for p in found if p.test is not None]
     if not tested:
         return source, [], set()
@@ -1714,15 +2324,23 @@ def resolve(
     for outer, held in by_test.items():
         test = tests[outer]
         # A module binding read for other flags only never reaches this one.
-        elsewhere = [(p, s, b) for p, s, b in held if s.kind == MODULE and b is not None and b.keyed == 0]
+        elsewhere = [(p, s, b) for p, s, b in held if s.kind == MODULE and b is not None and b.keyed == 0 and not b.possible]
         this = [h for h in held if h not in elsewhere]
         if not this or any(not p.decidable or p.value is None for p, _, _ in this):
             continue
         values = {p.value for p, _, _ in this}
         if values == {removed}:
+            # It runs nothing that reads the flag: the patch goes, the test stays.
+            free = _kept_edits(test, [p for p, _, _ in this], data, bindings) if not elsewhere and all(
+                s.kind == MODULE and b is not None and not b.other for _, s, b in this
+            ) and context.reach.runs_no_read(path, test, [p for p, _, _ in this]) else None
+            if free is not None and not python_patches._overlap([*edits, *free[0]]):
+                edits += free[0]
+                removals += free[1]
+                continue
             if elsewhere or any(s.kind == MODULE and (b is None or b.other) for _, s, b in this):
                 continue  # it pins other flags too: deleting it drops what it tests about them
-            if any(p.reconfigured for p, _, _ in this):
+            if any(p.reconfigured or p.replaced for p, _, _ in this):
                 continue  # the mock may answer again (`configure_mock`, `setattr`) or cannot be followed
             if imported is None:
                 imported = _imported_names(root, path, context.modules)
@@ -1776,6 +2394,15 @@ def resolve(
         relied.update(s.module for _, s, _ in this)
     if not removals:
         return source, [], set()
+    result = _without(source, root, edits, deleted)
+    return (source, [], set()) if result is None else (result, python_patches._with_definitions(removals, root, deleted), relied)
+
+
+def _without(
+    source: str, root: Node, edits: list[tuple[int, int, bytes]], deleted: list[python_patches._Test]
+) -> str | None:
+    """``source`` with ``edits`` made and the tests ``deleted`` gone, unless it no longer parses."""
+    data = source.encode("utf-8")
     gone = [(t.outer.start_byte, t.outer.end_byte) for t in deleted]
     edits = [e for e in edits if not any(a <= e[0] < b for a, b in gone)]
     # A block every statement of which goes keeps a `pass` in place of its first test.
@@ -1805,8 +2432,8 @@ def resolve(
             encoded = result.encode("utf-8")
             result = (encoded[:start] + payload + encoded[end:]).decode("utf-8")
     if mock_stubs._parse_errors(syntax._parse(result, "python")) > mock_stubs._parse_errors(root):
-        return source, [], set()
-    return result, python_patches._with_definitions(removals, root, deleted), relied
+        return None
+    return result
 
 
 @dataclass
@@ -1828,7 +2455,10 @@ class Prepass(mock_stubs.Prepass):
             self.repo_dir, self.flag_key, self.treatment, names,
             {str(Path(p).resolve()): v for p, v in self.key_texts.items()},
         )
-        for path in candidate_files(self.repo_dir, names):
+        from flag_cleanup import python_assigned_pins  # that module imports this one
+
+        assigned = python_assigned_pins.decided(context)
+        for path in sorted({*candidate_files(self.repo_dir, names), *assigned}):
             key = os.path.abspath(path)
             if key in self.originals:
                 continue
@@ -1837,7 +2467,9 @@ class Prepass(mock_stubs.Prepass):
             except (OSError, UnicodeDecodeError):
                 continue
             found: list[tuple[str, frozenset[str], frozenset[str]]] = []
-            resolved, removed, relied = resolve(source, str(Path(path).resolve()), context, found)
+            text, gone, modules = python_assigned_pins.without(source, path, assigned.get(str(Path(path).resolve())))
+            resolved, removed, relied = resolve(text, str(Path(path).resolve()), context, found)
+            removed, relied = [*gone, *removed], modules | relied
             if not removed:
                 continue
             if found:
@@ -1859,65 +2491,234 @@ def _where(patch: Patch) -> str:
     return f"`{text}`{owner}"
 
 
-def refusal_reason(source: str, path: str, context: Context, folded: frozenset[str]) -> str | None:
+def refusal_reason(
+    source: str, path: str, context: Context, folded: frozenset[str], overriding: set[str] | None = None
+) -> str | None:
     """Why a patch of the accessor left in ``source`` stops the removal, or
     ``None``. Asked after the engine, of a run that folded a read in the
-    module files ``folded`` (resolved paths)."""
+    module files ``folded`` (resolved paths). ``overriding`` takes ``path`` when it holds a patch
+    that answers only for the flags its caller names (:mod:`flag_cleanup.python_flag_overrides`)."""
+    from flag_cleanup import python_flag_overrides  # that module imports this one
+
     resolved = str(Path(path).resolve())
-    found = patches(source, context.names, context.flag_key, resolved)
+    found = context.patches(source, resolved)
     if not found:
         return None
     root = syntax._parse(source, "python")
     spans = [(p.call.start_byte, p.call.end_byte) for p in found]
     imported: dict[str, list[tuple[str, str | None]]] | None = None
     for patch in found:
+        requested = ""
         # A patched `flag_is_active` changes no answer of `waffle.switch_is_active`. Asked of
         # every folded module: one may call another's read, whatever the test names.
         if folded and not patch.unnamed and all(context.reads_without(m, patch.name) for m in folded):
             continue
         scoped, binding = context.scope(patch)
         if scoped.kind == MODULE:
-            if scoped.module not in folded or binding is None or (binding.keyed == 0 and not patch.unnamed):
+            if scoped.module not in folded or binding is None or (
+                binding.keyed == 0 and not binding.possible and not patch.unnamed
+            ):
                 continue
-        elif resolved not in folded:
+        # A function that answers this flag as the real accessor does.
+        override = python_flag_overrides.override(patch, resolved, context, values=False) if patch.value is None else None
+        if override is not None and not override.asks:
+            if python_flag_overrides.is_unseen(patch, resolved, context):
+                continue
+            override = None
+        # A target put together is taken for a pin of the module only when its test gets to the
+        # read: a test of another flag of that module says nothing of this one.
+        if patch.built if scoped.kind == MODULE else resolved not in folded:
             if imported is None:
                 imported = _imported_names(root, resolved, context.modules)
             if not _reaches(_unit(patch, root), imported, folded, context, spans):
-                continue
-        if patch.value is None:
-            return (
-                f"{_where(patch)} patches `{patch.name}` with an answer this run cannot read, "
-                "and a read of the flag through it was folded, so the test may now run the other branch"
-            )
-        if patch.test is None and patch.value is not context.treatment:  # identity: bools
-            return (
-                f"{_where(patch)} pins `{patch.name}` to the value the flag no longer has outside a single "
-                "test this run can delete (a fixture, a helper, setUp, a class decorator), so the tests it "
-                "covers would run the removed branch"
-            )
-        if patch.value is not context.treatment:  # identity: bools
-            return (
-                f"{_where(patch)} pins `{patch.name}` to the value the flag no longer has"
-                + ("" if scoped.kind == MODULE else ", for every flag it reads")
-                + ", so the test runs the removed branch, which is gone"
-            )
-        if patch.inspected is None and patch.test is None:
-            return (
-                f"{_where(patch)} patches `{patch.name}` outside a single test (a fixture, a helper, setUp, "
-                "a class decorator), where its mock may be inspected, and the folded read no longer calls it"
-            )
-        if patch.inspected is None:
-            return (
-                f"{_where(patch)} patches `{patch.name}` and hands its mock to a parameter this run cannot "
-                "place (a decorator in the stack injects arguments of its own), where it may be inspected, "
-                "and the folded read no longer calls it"
-            )
-        if patch.inspected:
-            return (
-                f"{_where(patch)} patches `{patch.name}` and the test inspects the mock, "
-                "which the folded read no longer calls"
-            )
+                if override is not None:
+                    if overriding is not None and any(context.looks_up(m, patch) for m in folded):
+                        overriding.add(resolved)
+                    continue
+                left = _request_answered(patch, context, folded, resolved)
+                if left is None:
+                    continue
+                requested = _requested(left, resolved, context)
+        reason = _refused(patch, scoped, context)
+        if reason is not None:
+            return reason + requested
     return None
+
+
+def _refused(patch: Patch, scoped: Scope, context: Context) -> str | None:
+    """What is wrong with ``patch``, which reaches a folded read."""
+    if patch.value is None:
+        return (
+            f"{_where(patch)} patches `{patch.name}` with an answer this run cannot read, "
+            "and a read of the flag through it was folded, so the test may now run the other branch"
+        )
+    if patch.test is None and patch.value is not context.treatment:  # identity: bools
+        return (
+            f"{_where(patch)} pins `{patch.name}` to the value the flag no longer has outside a single "
+            "test this run can delete (a fixture, a helper, setUp, a class decorator), so the tests it "
+            "covers would run the removed branch"
+        )
+    if patch.value is not context.treatment:  # identity: bools
+        return (
+            f"{_where(patch)} pins `{patch.name}` to the value the flag no longer has"
+            + ("" if scoped.kind == MODULE else ", for every flag it reads")
+            + ", so the test may run the removed branch, which is gone"
+        )
+    if patch.inspected is None and patch.test is None:
+        return (
+            f"{_where(patch)} patches `{patch.name}` outside a single test (a fixture, a helper, setUp, "
+            "a class decorator), where its mock may be inspected, and the folded read no longer calls it"
+        )
+    if patch.inspected is None:
+        return (
+            f"{_where(patch)} patches `{patch.name}` and hands its mock to a parameter this run cannot "
+            "place (a decorator in the stack injects arguments of its own), where it may be inspected, "
+            "and the folded read no longer calls it"
+        )
+    if patch.inspected:
+        return (
+            f"{_where(patch)} patches `{patch.name}` and the test inspects the mock, "
+            "which the folded read no longer calls"
+        )
+    return None
+
+
+_SET_UPS = frozenset({"setUp", "asyncSetUp", "setUpClass", "setUpTestData", "setup_method", "setup_class"})
+
+
+def _covered(node: Node, tests: list[python_patches._Test]) -> list[python_patches._Test]:
+    """The ``tests`` of ``node``'s tree that may run with what ``node`` does: the one it is in;
+    for a decorator of a class, that class's; for one in ``setUp``, that class's and those of
+    the classes the file relates to it. Anything else (a fixture, a helper, a hook, a variable)
+    covers the whole file: who uses it, a library's base class or a plugin may decide."""
+    inside = _owning_test(node, tests)
+    if inside is not None:
+        return [inside]
+    decorated, method = False, ""
+    while node.parent is not None and node.type != "class_definition":
+        decorated = decorated or node.type == "decorator"
+        if node.type == "function_definition":
+            method = _text(node.child_by_field_name("name"))
+        node = _definition_of(node.parent) if decorated and node.parent.type == "decorated_definition" else node.parent
+    if node.type != "class_definition" or not (decorated and not method or method in _SET_UPS):
+        return tests
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    related = {_text(node.child_by_field_name("name"))}
+    if method:
+        headers = [
+            (_text(c.child_by_field_name("name")), {_text(n) for n in mock_stubs._walk(bases) if n.type == "identifier"})
+            for c in mock_stubs._walk(root)
+            if c.type == "class_definition" and (bases := c.child_by_field_name("superclasses")) is not None
+        ]
+        for _ in headers:
+            related |= {n for n, bases in headers if bases & related}
+        for _ in headers:  # and the bases whose tests they run
+            related |= {b for n, bases in headers if n in related for b in bases}
+    covered = []
+    for test in tests:
+        around = test.outer.parent
+        while around is not None and not (
+            around.type == "class_definition" and _text(around.child_by_field_name("name")) in related
+        ):
+            around = around.parent
+        if around is not None:
+            covered.append(test)
+    return covered
+
+
+def _looks_up(module: str, patch: Patch, context: Context, on_objects: bool = False) -> bool:
+    """Whether ``module`` reads this flag through the name ``patch`` replaces: looked up, when
+    the read runs, in the module the patch names. A bare ``has(...)`` is looked up in the
+    module it is written in, one a function imports itself where it imports it from, and
+    ``features.has(...)`` in ``features``. ``on_objects``: through anything that is no module."""
+    parsed = context.parsed(module)
+    if parsed is None:
+        return False
+    root, _, imported = parsed
+    named = context.holders(patch.namespace) if patch.namespace is not None else None
+    bindings = _bindings(root)
+    text = context.before(module) or ""
+    possible = _possible_keys(text, context.flag_key)
+    for call in mock_stubs._walk(root):
+        function = call.child_by_field_name("function") if call.type == "call" else None
+        if function is None or function.type not in ("identifier", "attribute"):
+            continue
+        spelled = function if function.type == "identifier" else function.child_by_field_name("attribute")
+        if _text(spelled) != patch.name or not (
+            _key_argument(call, context.flag_key, context.texts(module)) or _key_argument(call, context.flag_key, possible)
+        ):
+            continue
+        if named is None:
+            return True  # a patch of something this cannot name may be of anything
+        if function.type == "attribute":
+            holder = function.child_by_field_name("object")
+            dotted = _object_namespace(holder, bindings)
+            files = set(context.modules.find(dotted)) if dotted is not None else set()
+            files |= {f for f, member in imported.get(_text(holder), ()) if member is None and Path(f).is_file()}
+            if on_objects and not files:
+                return True
+        else:
+            files = _imported_inside(call, patch.name, module, context) or {module}
+        if files & named:
+            return True
+    return False
+
+
+def _imported_inside(call: Node, name: str, module: str, context: Context) -> set[str]:
+    """The files a function around ``call`` imports ``name`` from."""
+    current = call.parent
+    while current is not None:
+        if current.type == "function_definition":
+            files = {f for f, member in _imported_names(current, module, context.modules).get(name, ()) if member == name}
+            if files:
+                return files
+        current = current.parent
+    return set()
+
+
+@dataclass(frozen=True)
+class _Left:
+    """A test that runs with a patch and may run the read it answers."""
+
+    path: str
+    test: python_patches._Test
+    why: str
+
+
+def _request_answered(
+    patch: Patch, context: Context, folded: frozenset[str], path: str
+) -> _Left | None:
+    """The test that runs with ``patch`` in place and leaves for code it does not name
+    (:mod:`flag_cleanup.python_test_reach`), or, for a patch outside a test, that
+    names what reads the flag, when a folded read goes through the name ``patch`` replaces
+    (:func:`_looks_up`). The patch may answer other files too, but those calls it always
+    answers. A patch of the kept value outside a test changes nothing."""
+    if patch.test is None and patch.value is context.treatment:  # identity: bools
+        return None
+    if not any(context.looks_up(module, patch) for module in folded):
+        return None
+    if patch.test is not None:
+        why = context.reach.left(path, patch.test, patch, folded)
+        return None if why is None else _Left(path, patch.test, why)
+    found = context.reach.left_by_any(path, patch, folded)
+    return None if found is None else _Left(*found)
+
+
+def _requested(left: _Left, path: str, context: Context) -> str:
+    """Names the test and its line in the file as it was before the run."""
+    test = left.test
+    before = context.before(left.path)
+    label = python_patches._label(test.node, test.name)
+    same = [
+        t for t in _tests(syntax._parse(before, "python"), left.path)
+        if t.name == test.name and python_patches._label(t.node, t.name) == label
+    ] if before is not None else []
+    line = f"line {same[0].node.start_point[0] + 1}" if len(same) == 1 else ""
+    where = "" if left.path == path else os.path.relpath(left.path, Path(context.repo_dir).resolve())
+    at = ", ".join(part for part in (where, line) if part)
+    return f". Test {test.name}{f' ({at})' if at else ''} {left.why}"
 
 
 def _cut(node: Node, skip: Iterable[tuple[int, int]]) -> str:

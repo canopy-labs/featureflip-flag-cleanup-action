@@ -92,11 +92,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TypeVar
 
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import key_const, key_const_visibility, rule_synthesis, source_index, ts_barrels, ts_defaults_tables, ts_enum_spread, ts_flag_maps, ts_key_names, ts_saga_calls, ts_syntax
+from flag_cleanup import key_const, key_const_visibility, rule_synthesis, source_bytes, source_index, ts_barrels, ts_defaults_tables, ts_enum_spread, ts_enum_types, ts_flag_maps, ts_key_names, ts_saga_calls, ts_syntax
 
 #: Callees whose FIRST argument the reader rules rewrite. `getBooleanValue`
 #: only when awaited: the bare call is a `Promise<boolean>`, exactly as in
@@ -977,6 +978,29 @@ def probable_path(text: str) -> bool:
     return len(raw) <= _PATH_MAX and all(len(part) <= _NAME_MAX for part in raw.split(b"/"))
 
 
+_T = TypeVar("_T")
+
+
+def _settled(name: str, key: tuple, ask: Callable[[], _T]) -> _T:
+    """What ``ask`` gives or the :class:`_Unknown` it raises, kept for the
+    transform (:func:`flag_cleanup.source_index.within_transform`): for what
+    depends only on which files exist and on compiler configs, which no
+    removal writes. Every import of the program asks it, most of them of the
+    same few modules."""
+    memo = source_index.within_transform(name)
+    if memo is None:
+        return ask()
+    if key not in memo:
+        try:
+            memo[key] = True, ask()
+        except _Unknown as error:
+            memo[key] = False, error.args
+    found, answer = memo[key]
+    if not found:
+        raise _Unknown(*answer)
+    return answer
+
+
 def _candidates(base: str, beside_declarations: bool = False, suffixes: tuple[str, ...] = ("",)) -> list[str]:
     """The one existing file ``base`` names, as a one-item list, or ``[]``.
 
@@ -993,7 +1017,10 @@ def _candidates(base: str, beside_declarations: bool = False, suffixes: tuple[st
     if not probable_path(base):
         return []  # not a module: no file can have this name
     try:
-        return _probe_candidates(base, beside_declarations, suffixes)
+        return list(_settled(
+            "cross_file_ts.candidates", (base, beside_declarations, suffixes),
+            lambda: _probe_candidates(base, beside_declarations, suffixes),
+        ))
     except (OSError, ValueError):
         return []  # ENAMETOOLONG / ELOOP / ENOTDIR / EINVAL: the OS cannot stat it
 
@@ -1187,6 +1214,15 @@ def _config(
     alone, a nearest config with ``references`` is read only when it
     compiles the reader itself (:func:`_referencing_options`).
     """
+    asked = (reader_dir, stop, strict, solution, reader, suffixed, _SUFFIXED_READ.get(), _PACKAGE_EXTENDS.get())
+    return _settled(
+        "cross_file_ts.config", asked, lambda: _read_config(reader_dir, stop, strict, solution, reader, suffixed)
+    )
+
+
+def _read_config(
+    reader_dir: Path, stop: Path, strict: bool, solution: Path | None, reader: Path | None, suffixed: bool
+) -> _Options | None:
     current = reader_dir
     while True:
         present = [current / name for name in _CONFIG_NAMES if (current / name).is_file()]
@@ -1473,7 +1509,7 @@ def _stop_for(repo_dir: str) -> Path:
     # Asked of git once per run (:func:`flag_cleanup.source_index.run_scope`).
     from flag_cleanup.source_index import checkout_root
 
-    return Path(checkout_root(repo_dir)).resolve()
+    return _settled("cross_file_ts.stop", (repo_dir,), lambda: Path(checkout_root(repo_dir)).resolve())
 
 
 def resolve_specifier(
@@ -3269,6 +3305,54 @@ def _destructured(node: Node) -> bool:
     return True
 
 
+def _copied(node: Node) -> bool:
+    """Whether ``node`` (casts unwrapped) is spread directly into an object
+    literal, ``{ ...Flags }``: its properties are read into a fresh object,
+    which is never the object itself. Not an array's or an argument's spread,
+    which runs an iterator, and not JSX's."""
+    outer = _outer(node)
+    spread = outer.parent
+    literal = spread.parent if spread is not None and spread.type == "spread_element" else None
+    return (
+        literal is not None
+        and literal.type == "object"
+        and not (
+            literal.parent is not None
+            and literal.parent.type in ("assignment_expression", "for_in_statement")
+            and literal.parent.child_by_field_name("left") == literal
+        )
+    )
+
+
+def _plain_enum(decl: xk.KeyDeclaration, once: bool = False) -> bool:
+    """Whether the owner of ``decl`` is an ``enum`` in every declaration its
+    module has of the name (no namespace merged into it), in a file that gives
+    nothing a getter (:func:`_owner_runs_code`); with ``once``, in its only one."""
+    if _owner_runs_code(decl.path):
+        return False
+    try:
+        source = Path(decl.path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    owner = decl.entry.rpartition(".")[0]
+    root = ts_syntax._parse(source, _language(decl.path))
+    declared: list[Node] = []
+    for statement in root.named_children:
+        if statement.type == "export_statement":
+            statement = statement.child_by_field_name("declaration") or statement
+        while statement.type in ("ambient_declaration", "expression_statement") and statement.named_children:
+            statement = statement.named_children[0]
+        parts = statement.named_children if statement.type in ("lexical_declaration", "variable_declaration") else [statement]
+        named = [(p, p.child_by_field_name("name")) for p in parts]
+        declared += [p for p, name in named if name is not None and _text(name) == owner]
+    return (
+        not root.has_error
+        and bool(declared)
+        and all(d.type == "enum_declaration" for d in declared)
+        and not (once and len(declared) > 1)
+    )
+
+
 def _read_only_use(node: Node) -> bool:
     """Whether the whole-object use at ``node`` (casts unwrapped) only reads
     it, by an operator that calls no function: ``typeof``, ``'k' in``,
@@ -4088,7 +4172,11 @@ def references(
     declarations: tuple[xk.KeyDeclaration, ...],
     accessors: frozenset[str],
     repo_dir: str,
+    *,
+    beside: bool = False,
 ) -> tuple[list[xk.KeyReference], list[xk.Refusal]]:
+    """``beside``: hand on the reads although the file also uses an enum entry
+    in a way that is no read (:func:`_only_uses`); those uses are left out of the refusals."""
     root = ts_syntax._parse(source, _language(path))
     lines = source.splitlines()
     reads: list[xk.KeyReference] = []
@@ -4391,6 +4479,8 @@ def references(
             return False
         elif judge_owned(node, _text(node), target, plain, plain and _is_plain_member(parent)):
             return True
+        if typed_entry(node, parent):
+            return True
         if spread_roots().reaches(obj):
             # Read off an object that may spread the enum (`ax.features.X`,
             # `useAnalytics().features.X`): no fold follows it, so it is named
@@ -4399,6 +4489,35 @@ def references(
             for decl in sorted((m[_text(node)] for m in enums.values() if _text(node) in m), key=lambda d: d.entry):
                 refuse(node, xk.IMPORT_UNRESOLVED, decl.entry)
         return False
+
+    typed_cache: list[ts_enum_types.EnumTypes] = []
+
+    def typed_entry(node: Node, parent: Node) -> bool:
+        """Judge ``ax.features.X`` whose receiver's declared type is one of
+        the enums (:mod:`flag_cleanup.ts_enum_types`); True when it was."""
+        obj, member = parent.child_by_field_name("object"), _text(node)
+        if (
+            obj is None or obj.type != "member_expression" or not any(member in m for m in enums.values())
+            or not _is_plain_member(parent)
+        ):
+            return False
+        if not typed_cache:
+            typed_cache.append(ts_enum_types.EnumTypes(path, repo_dir))
+        types = typed_cache[0]
+        if types.file is None or source_bytes.of(types.file.root) != source_bytes.of(root):
+            return False
+        enum = types.enum_of(obj, member)
+        decl = enums.get(enum, {}).get(member) if enum is not None else None
+        if decl is None or decl.holder:
+            return False
+        if _within(node, _NAMESPACE_BLOCKS) is not None:
+            refuse(node, xk.UNSUPPORTED_FORM, decl.entry)
+        elif _is_read(parent, accessors, positioned=False):
+            reads.append(xk.KeyReference(path, _text(obj), member, "", decl))
+            judged.add(node.id)
+        else:
+            refuse(node, xk.NOT_A_READ, decl.entry)
+        return True
 
     roots_cache: list[ts_enum_spread.SpreadRoots] = []
 
@@ -4947,13 +5066,43 @@ def references(
             # name an export the same run deletes.
             refuse(binding.node, xk.NOT_A_READ)
 
-    if refused:
+    if refused and not (beside and _only_uses(refused, entries, root, accessors)):
         return [], refused
     if _refuse_spelled_key(root, declarations + entries, judged, refuse, namespace_locals, unproven_reason):
         # The file may still read the key off a flag map: folding its proven
         # reads would leave that one live in a file that looks rewritten.
         return [], refused
-    return reads, refused
+    return reads, [] if beside else refused
+
+
+def _only_uses(
+    refused: list[xk.Refusal], entries: tuple[xk.KeyDeclaration, ...], root: Node, accessors: frozenset[str]
+) -> bool:
+    """Whether every refusal is a use of an entry of a plain ``enum`` that is
+    no flag read (``other(Flags.X)``, ``case Flags.X:``). A call of an accessor
+    in a form no rule rewrites (``getFlag({ ...rest, key: Flags.X })``) is one,
+    and stays live."""
+    held = {d.entry for d in entries if _plain_enum(d, once=True)}
+    readers = _READ_CALLEES | accessors | set(rule_synthesis.positions_of(accessors))
+    return all(
+        r.reason == xk.NOT_A_READ and r.entry in held and r.span[0] >= 0
+        and not _handed_to(root.descendant_for_byte_range(*r.span), readers)
+        for r in refused
+    )
+
+
+def _handed_to(node: Node | None, names: frozenset[str] | set[str]) -> bool:
+    """Whether ``node`` is part of an argument of a call of one of ``names``."""
+    while node is not None and node.type not in ("statement_block", "program"):
+        call = node.parent
+        if node.type == "arguments" and call is not None and call.type == "call_expression":
+            function = _unwrap(call.child_by_field_name("function"))
+            if function is not None and function.type == "member_expression":
+                function = function.child_by_field_name("property")
+            if function is not None and _text(function) in names:
+                return True
+        node = call
+    return False
 
 
 def _key_spellings(root: Node, keys: frozenset[str]):
@@ -6231,13 +6380,32 @@ def _enum_escapes(
 
     escapes: dict[tuple[int, str], xk.Refusal] = {}
 
-    def escape(node: Node, decls: list[xk.KeyDeclaration], harmless: bool = False) -> None:
+    constants: dict[str, bool] = {}
+
+    def assumed(decl: xk.KeyDeclaration) -> bool:
+        """Whether ``decl`` is taken to keep its value (:mod:`ts_enum_constant`)."""
+        if decl.entry not in constants:
+            from flag_cleanup import ts_enum_constant
+
+            constants[decl.entry] = decl.owner != _NO_ENUM and ts_enum_constant.constant(decl)
+        return constants[decl.entry]
+
+    def listed(node: Node) -> bool:
+        from flag_cleanup import ts_enum_constant
+
+        return ts_enum_constant.listed(node, root)
+
+    def escape(node: Node, decls: list[xk.KeyDeclaration], harmless: bool = False, unread: bool = False) -> None:
+        """Report ``node`` for each of ``decls``: as a use that only reads the
+        owner (``harmless``), as one that says nothing of a write
+        (``unread``, of an enum only), else as one that may write it."""
         for decl in decls:
             found = xk.refusal(path, node, xk.UNSUPPORTED_FORM, source, decl.entry)
-            escapes.setdefault(
-                (node.start_point[0], decl.entry),
-                replace(found, harmless=True) if harmless else found,
-            )
+            found = replace(found, harmless=harmless, unread=not harmless and unread and assumed(decl))
+            key = (node.start_point[0], decl.entry)
+            if key not in escapes or found.weight > escapes[key].weight:
+                # One line may both read the owner and write it.
+                escapes[key] = found
 
     root = ts_syntax._parse(source, language)
     if root.has_error:
@@ -6386,16 +6554,18 @@ def _enum_escapes(
             node,
             decls,
             (member is not None and _hands_on_member(member)) or (member is None and owner_read(node, decls)),
+            member is None and listed(node),
         )
 
     def owner_read(node: Node, decls: list[xk.KeyDeclaration]) -> bool:
         """Whether the whole use at ``node`` of the owner of ``decls`` only
         reads it: :func:`_read_only_use`, or the value of a declaration's
         object pattern that takes only names of it (:func:`_destructured`):
-        each gets an entry's value, a string, and nothing the owner."""
+        each gets an entry's value, a string, and nothing the owner. A spread
+        into an object literal (:func:`_copied`) does the same, of an enum."""
         return _read_only_use(node) or (
             _destructured(node) and not any(_owner_runs_code(d.path) for d in decls)
-        )
+        ) or (_copied(node) and all(_plain_enum(d) for d in decls))
 
     def follow_module(local: str, binder: Node | None, module: str) -> None:
         """``local`` is the module object: only ``local.<export>`` may use it."""
@@ -6429,6 +6599,7 @@ def _enum_escapes(
                     taken_decls,
                     (taken is not None and _hands_on_member(taken))
                     or (taken is None and owner_read(above, taken_decls)),
+                    key is not None and taken is None and listed(above),
                 )
                 continue
             if member is None:
@@ -6457,6 +6628,7 @@ def _enum_escapes(
                     owners[owner],
                     (taken is not None and _hands_on_member(taken))
                     or (taken is None and owner_read(member, owners[owner])),
+                    taken is None and listed(member),
                 )
 
     def vitest_vi(name: Node) -> bool:
@@ -7183,11 +7355,25 @@ def _enum_escapes(
                 return
         escape(node, every(module))
 
+    def judge_configured(node: Node, spec: str) -> None:
+        """A typed load of a ``#`` name this scan does not resolve: of an
+        enum's file only where the checkout's configs may lead there."""
+        from flag_cleanup import ts_unresolved_modules
+
+        place = ts_unresolved_modules.place(path, spec, repo_dir)
+        for module in sorted(by_module):
+            leads = place is True or (place is not False and place.reaches(module))
+            globbed.add(module)
+            escape(node, [d for d in every(module) if leads or not assumed(d)])
+
     globbed: set[str] = set()
 
-    def reached(node: Node, reach: list[tuple[Path | None, bool]], also: str | None = None) -> None:
+    def reached(
+        node: Node, reach: list[tuple[Path | None, bool]], also: str | None = None, unread: bool = False
+    ) -> None:
         """Escape at ``node`` every module a ``(directory, recursive)`` of
-        ``reach`` can load (any, for a directory of None), and ``also``."""
+        ``reach`` can load (any, for a directory of None), and ``also``.
+        ``unread`` when no name there says what is loaded."""
         if not reach and also is None:
             return
         for module in sorted(by_module):
@@ -7198,7 +7384,7 @@ def _enum_escapes(
                 for target in targets
             ):
                 globbed.add(module)
-                escape(node, every(module))
+                escape(node, every(module), unread=unread)
 
     linked: list[_Links] = []
 
@@ -7253,6 +7439,7 @@ def _enum_escapes(
         args = call.child_by_field_name("arguments")
         items = [c for c in args.named_children if c.type != "comment"] if args is not None else []
         reach: list[tuple[Path | None, bool]] = []
+        unread = not items or _literal(items[0]) is None
         if loader == "context":
             recursive = not (len(items) > 1 and items[1].type == "false")
             reach.append((_relative_root(path, _literal(items[0]) if items else None), recursive))
@@ -7263,9 +7450,10 @@ def _enum_escapes(
             first = items[0] if items else None
             patterns = first.named_children if first is not None and first.type == "array" else [first]
             base = _base_option(items[1] if len(items) > 1 else None)
+            unread = all(_literal(pattern) is None for pattern in patterns)
             for pattern in patterns:
                 reach += pattern_reach(_literal(pattern), rooted=True, base=base)
-        reached(call, reach)
+        reached(call, reach, unread=unread)
 
     def judge_glob_specifier(node: Node, spec: str) -> None:
         """An import or require of a glob (``"./*.ts"``), as a bundler that
@@ -7298,7 +7486,7 @@ def _enum_escapes(
             holder = parent.parent
             if holder is not None and holder.type == "call_expression" and holder.child_by_field_name("function") == parent:
                 return  # judged as a glob loader
-        reached(node, [(None, True)])
+        reached(node, [(None, True)], unread=True)
 
     def judge_create_require(node: Node) -> None:
         """``createRequire`` spelled anywhere: bound under its own name (an
@@ -7325,16 +7513,16 @@ def _enum_escapes(
         if node.type == "property_identifier" and parent.type == "member_expression":
             reference = parent  # `require("module").createRequire`
         elif node.type != "identifier":
-            reached(node, [(None, True)])
+            reached(node, [(None, True)], unread=True)
             return
         call = reference.parent
         if call is not None and call.type == "call_expression" and call.child_by_field_name("function") == reference:
             if based_here(call):
                 judge_made_loader(call, set())
             else:
-                reached(call, [(None, True)])  # resolves from a base this scan does not read
+                reached(call, [(None, True)], unread=True)  # resolves from a base this scan does not read
             return
-        reached(node, [(None, True)])
+        reached(node, [(None, True)], unread=True)
 
     def based_here(call: Node) -> bool:
         """Whether ``createRequire(base)`` resolves from this file: ``base`` is
@@ -7373,7 +7561,7 @@ def _enum_escapes(
             items = [c for c in args.named_children if c.type != "comment"] if args is not None else []
             spec = _literal(items[0]) if len(items) == 1 else None
             if spec is None:
-                reached(parent, [(None, True)])
+                reached(parent, [(None, True)], unread=True)
             elif glob_named(spec):
                 judge_glob_specifier(parent, spec)
             return
@@ -7400,7 +7588,7 @@ def _enum_escapes(
                     if not _in_type(use):
                         judge_made_loader(use, followed)
                 return
-        reached(made, [(None, True)])
+        reached(made, [(None, True)], unread=True)
 
     # Direct `eval` reads the bindings around it, and `with` makes any name
     # an object's member: either can reach the enum, or a name bound to it,
@@ -7451,7 +7639,7 @@ def _enum_escapes(
             if not called and not _in_type(node):
                 split = _split_load(node) if language != "js" else None
                 if split is None:
-                    reached(node, [(None, True)])  # `const r = module.require`
+                    reached(node, [(None, True)], unread=True)  # `const r = module.require`
                 elif (
                     len(split) != 1
                     or (spec := _literal(split[0])) is None
@@ -7460,7 +7648,12 @@ def _enum_escapes(
                     # this scan does not read, unless an alias resolves it.
                     or (spec.startswith("#") and module_named(spec) is None and resolved.get(spec) is None)
                 ):
-                    reached(node, [(None, True)])  # a typed load of a file only the run knows
+                    named = _literal(split[0]) if len(split) == 1 else None
+                    if named is None or glob_named(named):
+                        # A typed load of a file only the run knows.
+                        reached(node, [(None, True)], unread=named is None)
+                    else:
+                        judge_configured(node, named)
         elif node.type in ("string", "template_string"):
             judge_specifier(node)
             # A string naming a package of the checkout whose entry is not
@@ -7507,7 +7700,7 @@ def _enum_escapes(
                     if glob_named(spec):
                         judge_glob_specifier(node, spec)
                     elif spec is None:
-                        reached(node, pattern_reach(_computed_pattern(first), rooted=False))
+                        reached(node, pattern_reach(_computed_pattern(first), rooted=False), unread=True)
                 continue
             if _in_type(node):
                 continue  # `typeof import("./flags")` is a type
@@ -7516,9 +7709,9 @@ def _enum_escapes(
                     escape(node, every(module))
             elif function.type == "identifier" and _text(function) == "require":
                 judge_require(node, module)
-    named = {m for m in resolved.values() if m in by_module} | globbed | ({path} if path in by_module else set())
+    reachable = {m for m in resolved.values() if m in by_module} | globbed | ({path} if path in by_module else set())
     for node in unseen:
-        for module in sorted(named):
+        for module in sorted(reachable):
             escape(node, every(module))
     found = [escapes[k] for k in sorted(escapes)]
     if relays is not None and bound is None and here in by_module:
@@ -7528,9 +7721,19 @@ def _enum_escapes(
         # this one, and what is done with it is never judged.
         from flag_cleanup import ts_unresolved_modules
 
-        for where, line, text in ts_unresolved_modules.takers(repo_dir, here, "default" in by_module[here]):
-            found += [xk.Refusal(where, line, xk.UNKNOWN_MODULE, text, d.entry) for d in every(here)]
+        for where, line, text, nameless in ts_unresolved_modules.takers(repo_dir, here, "default" in by_module[here]):
+            found += [
+                xk.Refusal(where, line, xk.UNKNOWN_MODULE, text, d.entry, unread=nameless and assumed(d))
+                for d in every(here)
+            ]
     return found
+
+
+def enum_written(path: str, source: str, entries: tuple[xk.KeyDeclaration, ...]) -> set[str]:
+    """The entries ``source`` shows a write of (:func:`ts_enum_constant.written`)."""
+    from flag_cleanup import ts_enum_constant
+
+    return ts_enum_constant.written(path, source, entries)
 
 
 def component_escapes(
@@ -7581,10 +7784,10 @@ def component_escapes(
 
     def refuse(line: int, decls) -> None:
         for decl in decls:
-            found.setdefault(
-                (line + 1, decl.entry),
-                xk.Refusal(path, line + 1, xk.UNSUPPORTED_FORM, lines[line].strip(), decl.entry),
-            )
+            key = (line + 1, decl.entry)
+            plain = xk.Refusal(path, line + 1, xk.UNSUPPORTED_FORM, lines[line].strip(), decl.entry)
+            if key not in found or plain.weight > found[key].weight:
+                found[key] = plain
 
     def escape(offset: int, local: str) -> None:
         refuse(source.count("\n", 0, offset), bound.get(local, ()))
@@ -7718,7 +7921,7 @@ def _unknown_takers(path: str, repo_dir: str) -> list[xk.Refusal]:
     return [
         xk.Refusal(where, line, xk.UNKNOWN_MODULE, text)
         for module in sorted(wrapper_ts.barrels_of(repo_dir, path))
-        for where, line, text in ts_unresolved_modules.takers(repo_dir, module, has_default)
+        for where, line, text, _nameless in ts_unresolved_modules.takers(repo_dir, module, has_default)
     ]
 
 
@@ -7912,15 +8115,29 @@ def reads_beside_mentions(path, source, declarations, accessors, repo_dir):
     return reads, [r for r in refused if r.reason != xk.NOT_A_READ]
 
 
+def reads_beside_entries(path, source, declarations, accessors, repo_dir):
+    """:func:`references` of a file that also uses an enum entry in a way that
+    is no read, with those uses set aside. The entry is never deleted and is
+    taken not to change, so such a use says nothing of a read beside it. In a
+    test it may: it can arrange the flag the read then checks."""
+    from flag_cleanup import ts_flag_map_keys, ts_tests
+
+    if ts_flag_map_keys.is_test_support(path, repo_dir) or ts_tests.is_test_file(source, _language(path)):
+        return references(path, source, declarations, accessors, repo_dir)
+    return references(path, source, declarations, accessors, repo_dir, beside=True)
+
+
 _PROFILE = xk.Profile(
     language_family=frozenset({"ts", "tsx", "js"}),
     declarations=declarations,
     references=references,
     reads_beside_mentions=reads_beside_mentions,
+    reads_beside_entries=reads_beside_entries,
     declared_names=declared_names,
     declared_classifiers=declared_classifiers,
     entry_findings=entry_findings,
     enum_escapes=enum_escapes,
+    enum_written=enum_written,
     enum_relays=True,
     enum_module_pattern=enum_module_pattern,
     enum_unparsed_suffixes=source_index.COMPONENT_SUFFIXES,

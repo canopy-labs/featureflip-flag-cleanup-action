@@ -74,7 +74,7 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import failing_assertions
+from flag_cleanup import failing_assertions, ruby_made_tests
 from flag_cleanup.unused import _parse
 
 LANGUAGES = frozenset({"ruby", "php", "swift"})
@@ -100,8 +100,6 @@ _RB_GROUPS = frozenset({
 })
 #: Groups whose examples run wherever they are included.
 _RB_SHARED = frozenset({"shared_examples", "shared_examples_for", "shared_context"})
-#: Calls that bring examples into a group.
-_RB_INCLUDES = frozenset({"it_behaves_like", "it_should_behave_like", "include_examples"})
 #: Named helpers: ``let(:x)``, ``subject(:x)``.
 _RB_NAMED = frozenset({"let", "let!", "subject", "subject!"})
 #: What a group may still hold and be left without a test: helpers, hooks
@@ -610,7 +608,7 @@ def _test_of(statement: Node, language: str) -> Node | None:
             call = owner.parent
             if call.child_by_field_name("block") is not None and call.child_by_field_name("block").id == owner.id:
                 name = _call_name(call)
-                if name in _RB_TESTS and not _shared(call):
+                if (name in _RB_TESTS or _is_rb_made_test(call)) and not _shared(call):
                     return call
             return None
         if owner.type == "method" and _is_rb_test_method(owner):
@@ -625,6 +623,11 @@ def _test_of(statement: Node, language: str) -> Node | None:
         if function is not None and function.type == "function_declaration" and _is_swift_test(function):
             return function
     return None
+
+
+def _is_rb_made_test(call: Node) -> bool:
+    """``define_method(:test_a) do`` directly in a class."""
+    return _in_class(call) and ruby_made_tests.name_of(call) is not None
 
 
 def _is_rb_test_method(method: Node) -> bool:
@@ -707,7 +710,7 @@ def _is_test(node: Node, language: str) -> bool:
     if language == "ruby":
         if node.type == "method":
             return _is_rb_test_method(node)
-        return _call_name(node) in _RB_TESTS and node.child_by_field_name("block") is not None
+        return (_call_name(node) in _RB_TESTS or _is_rb_made_test(node)) and node.child_by_field_name("block") is not None
     if language == "php":
         return node.type == "method_declaration" and _is_php_test(node)
     return node.type == "function_declaration" and _is_swift_test(node)
@@ -864,7 +867,7 @@ def _test_name(test: Node, language: str) -> str | None:
         if _call_name(test) == "test" and _in_class(test):
             title = _own_title(test, language)
             return "test_" + re.sub(r"\s+", "_", title) if title else None
-        return None
+        return ruby_made_tests.name_of(test)
     name = test.child_by_field_name("name")
     return name.text.decode("utf-8") if name is not None else None
 
@@ -1329,6 +1332,8 @@ def _title(test: Node, language: str, removed: list[Node]) -> str:
 
 
 def _own_title(test: Node, language: str) -> str:
+    if language == "ruby" and (made := ruby_made_tests.name_of(test)) is not None:
+        return made
     if language == "ruby" and test.type == "call":
         arguments = test.child_by_field_name("arguments")
         first = arguments.named_children[0] if arguments is not None and arguments.named_children else None

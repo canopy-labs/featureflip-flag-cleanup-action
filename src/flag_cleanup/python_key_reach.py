@@ -70,6 +70,8 @@ class HandOff:
     #: ``((line, column), (line, column))`` spans (0-based lines, byte columns) of the
     #: accessor as each reference to it is written; empty when none is written as code.
     accessors: tuple[tuple[tuple[int, int], tuple[int, int]], ...]
+    #: The call itself, as Python parses it.
+    call: ast.Call | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -340,6 +342,17 @@ def _file(path: str, text: str, accessors: frozenset[str], keep: bool = True) ->
     return found
 
 
+def span(node: ast.expr) -> tuple[int, int, int, int]:
+    return node.lineno - 1, node.col_offset, node.end_lineno - 1, node.end_col_offset
+
+
+def forget(accessors: frozenset[str]) -> None:
+    """Drop the files kept for ``accessors``, which nothing will ask for again."""
+    memo = source_index.run_memo("python_key_reach.file")
+    for key in [k for k in memo or () if k[1] == accessors]:
+        del memo[key]
+
+
 class Reach:
     """Where one flag's key may be, over the Python files of a checkout."""
 
@@ -349,7 +362,10 @@ class Reach:
         key: str,
         accessors: frozenset[str],
         is_test: Callable[[str], bool] = lambda path: False,
+        spellings: frozenset[str] = frozenset(),
     ) -> None:
+        """``spellings``: the key's other ones, where ``key-aliases`` gives it any."""
+        self._spellings = spellings | {key}
         self._sources = [(p, t) for p, t in sources if p.endswith(".py")]
         self._key = key
         self._accessors = accessors
@@ -440,8 +456,10 @@ class Reach:
             return False
         return path in holders or (not spreading and (not self._tests_only[name] or self._is_test(path)))
 
-    def _holds(self, path: str, file: _File, expression: ast.expr, spreading: bool = False) -> bool:
+    def _holds(self, path: str, file: _File, expression: ast.expr, spreading: bool = False, near: bool = False) -> bool:
+        """``near``: what an attribute of the same name holds in another file says nothing."""
         parts = file.parts(expression, whole=not spreading)
+        spreading = spreading or near
         if any(self._spells.search(s) for s in parts.strings):
             return True
         for name, base in parts.attributes:
@@ -449,12 +467,12 @@ class Reach:
                 return True
         if any(self._owned(path, name, ("",)) or self._attribute(path, name, spreading) for name in parts.spelled):
             return True
-        if parts.any_name and self._mentions(path, file.text):
+        if parts.any_name and self.mentions(path, file.text):
             return True
         own = self._own.get(path, set())
         return any(name in own or self._imported(path, file, name) for name in parts.names)
 
-    def _mentions(self, path: str, text: str) -> bool:
+    def mentions(self, path: str, text: str) -> bool:
         """Whether ``text`` spells the key or a name ``path`` may read it by: a file that
         does not is never parsed."""
         if self._key in text and self._spells.search(text):
@@ -479,9 +497,32 @@ class Reach:
             return argument.value == self._key
         return self._holds(path, file, argument)
 
-    def hand_offs(self, path: str, text: str, accessor: str, positions: frozenset[int]) -> list[HandOff]:
-        """The calls of ``path`` that may hand the key to ``accessor``, in the file's order."""
-        if not self._mentions(path, text):
+    def holds(self, path: str, text: str, argument: ast.expr) -> bool:
+        """Whether ``argument`` (of ``path``, from any parse of ``text``), handed as the
+        key, may be it."""
+        if isinstance(argument, ast.Constant):
+            return argument.value == self._key
+        if not self.mentions(path, text):
+            return False
+        file = _file(path, text, self._accessors)
+        if file is None:
+            return False
+        # Kept per node, by identity: a node of another parse may not outlive this call.
+        file._parts.pop((id(argument), True), None)
+        try:
+            return self._hands(path, file, argument)
+        finally:
+            file._parts.pop((id(argument), True), None)
+
+    def calls(self, path: str, text: str) -> dict[tuple[int, int, int, int], ast.Call] | None:
+        """The calls of ``path`` by where they are; ``None`` when it does not parse."""
+        file = _file(path, text, self._accessors)
+        return None if file is None else {span(c): c for c in file.calls}
+
+    def hand_offs(self, path: str, text: str, accessor: str, positions: frozenset[int], declared: bool = False) -> list[HandOff]:
+        """The calls of ``path`` that may hand the key to ``accessor``, in the file's order.
+        ``declared``: ``positions`` is the customer's word (:mod:`flag_cleanup.python_declared_key`)."""
+        if not self.mentions(path, text):
             return []
         file = _file(path, text, self._accessors, keep=len(self._accessors) > 1)
         if file is None:
@@ -502,7 +543,7 @@ class Reach:
                 # the key, or a name holding it, may hand it on.
                 run = re.compile(rf"(?<!\w){re.escape(accessor)}\s*\(")
                 if any(run.search(s) for a in every for s in file.parts(a).strings):
-                    found.append(HandOff(call.lineno, file.snippet(call), ()))
+                    found.append(HandOff(call.lineno, file.snippet(call), (), call))
                 continue
             elif name.startswith("assert"):
                 continue  # `m.has.assert_called_with(KEY)`: a test double's, never a call
@@ -513,8 +554,12 @@ class Reach:
                 else:
                     written = [r for a in every for r in file.references(a, names)]
                     handed = every if written else []
-            if any(self._hands(path, file, a) for a in handed):
-                found.append(HandOff(call.lineno, file.snippet(call), tuple(_span(w) for w in written)))
+            if declared and written == [call.func] and _another_flag(call, positions, self._spellings):
+                kept = any(self._holds(path, file, k.value, near=True) for k in call.keywords)
+            else:
+                kept = any(self._hands(path, file, a) for a in handed)
+            if kept:
+                found.append(HandOff(call.lineno, file.snippet(call), tuple(_span(w) for w in written), call))
         return sorted(found, key=lambda h: h.line)
 
 
@@ -534,6 +579,14 @@ def _at(call: ast.Call, positions: frozenset[int]) -> list[ast.expr]:
         if index in positions or splat:
             handed.append(argument)
     return handed
+
+
+def _another_flag(call: ast.Call, positions: frozenset[int], spellings: frozenset[str]) -> bool:
+    """Whether a plain string that is none of ``spellings`` fills every one of ``positions``, and nothing is splatted."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return False
+    held = [call.args[p] if p < len(call.args) else None for p in positions]
+    return all(isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value not in spellings for a in held)
 
 
 def _span(node: ast.expr) -> tuple[tuple[int, int], tuple[int, int]]:

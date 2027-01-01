@@ -102,10 +102,6 @@ _EXPRESSION_PARENTS = frozenset({
 })
 
 
-#: Statement lists, where a statement can be deleted on its own.
-_BLOCKS = frozenset({"compound_statement", "program", "colon_block", "case_statement", "default_statement"})
-
-
 def parse(source: str) -> Node:
     return syntax._parse(source, "php")
 
@@ -886,10 +882,6 @@ def _judge(path: str, node: Node, root: Node, wrapper: wi.Wrapper) -> wi.Occurre
         outer.type in ("assignment_expression", "augmented_assignment_expression")
         and outer.child_by_field_name("right") == call
     ):
-        return _occurrence(path, node, call, wi.RECEIVER_UNPROVEN)
-    if outer.type == "expression_statement" and (outer.parent is None or outer.parent.type not in _BLOCKS):
-        # A braceless body (`if ($x) $f->m();`): deleting the statement would
-        # hand the body to the next one.
         return _occurrence(path, node, call, wi.RECEIVER_UNPROVEN)
     top = call
     while top.parent is not None and top.parent.type == "parenthesized_expression":

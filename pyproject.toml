@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.34.0"
+version = "2.35.0"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -948,7 +948,26 @@ dependencies = [
     # `ref (ref a)`). PHP: the grammar moved to canopy-labs/tree-sitter-php
     # 79f6f77, 0.24.2 plus the two patches named at the tree-sitter-php pin below;
     # that wheel is the same commit, so the two pins go together.
-    "polyglot-piranha==0.81.0",
+    #
+    # 0.82.0. PHP: a `(bool)` cast and `== true`/`!= false` stay in front of a
+    # short ternary, which hands out its condition's own value (`(bool) $w ?: f()`).
+    # The PHP grammar moved to canopy-labs/tree-sitter-php 2b13e5f, so the
+    # tree-sitter-php pin below moves with it, to `0.24.2+canopy.2`.
+    #
+    # 0.83.0. PHP: a loose comparison that is a value keeps its bool, `$ok = $w ==
+    # <read>;` is `(bool) $w`, and `$w` only in a condition. PHP and Dart: a read
+    # that was a statement of its own is deleted, not left as `true;`. No grammar
+    # moved.
+    #
+    # 0.84.0. A kept branch keeps a later `else` with its `if`; a Kotlin line
+    # ending in `++`, `--` or `!!` ends its statement. A Dart or Swift `case` a
+    # deletion empties gets a `break`, and a Swift `switch` left doing nothing
+    # goes whole, outside a result builder. A Swift literal statement nothing
+    # takes the value of is deleted. No grammar moved.
+    #
+    # 0.85.0. Building the engine's arguments is faster: the built-in rules are
+    # parsed once per process. Nothing it rewrites changes. No grammar moved.
+    "polyglot-piranha==0.85.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.
@@ -1056,14 +1075,16 @@ dependencies = [
     "tree-sitter-python>=0.23,<0.26",
     # PHP. A canopy-labs/tree-sitter-php wheel, built from the commit the engine
     # bundles: Gate 1 and the engine have to read a file the same way. Move both
-    # together. It is upstream 0.24.2 plus two changes:
+    # together. It is upstream 0.24.2 plus three changes:
     #   - a nowdoc or heredoc ends before any character that cannot continue its
     #     closing word (`PROMPT.$x`, `PROMPT . 'y'`); stock 0.24 swallows the
     #     rest of the file, and the file was refused.
     #   - `clone($x, ['a' => 1])` (PHP 8.5).
+    #   - since `+canopy.2`, a typed constant or a named argument spelled like a
+    #     keyword (`const string DEFAULT`, `f(list: $a)`) and `(void) f();`.
     # Not a newer upstream: 0.25.2 to 0.26.0 refuse functions named like a cast
     # type (`string('x')`, `object(Foo::class)`), and 0.25.1 a class called `Binary`.
-    "tree-sitter-php==0.24.2+canopy.1",
+    "tree-sitter-php==0.24.2+canopy.2",
     # Ruby. Pinned EXACTLY, like tree-sitter-c-sharp and unlike the PHP entry
     # above: the engine's `crates/core/Cargo.toml` reads `tree-sitter-ruby =
     # "0.23.1"` and PyPI's top version is the same, so there is no skew to
@@ -1151,7 +1172,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
+    # 9.2: never gives two tests of one process the same `tmp_path`, also when
+    # the first one's is already deleted.
+    "pytest>=9.2.0",
     # `-n N` for parallel runs; CI uses `-n 2`. Not in `addopts`, so the worker
     # count stays a choice made per machine. The skip ledger enforces under it.
     "pytest-xdist>=3.5",

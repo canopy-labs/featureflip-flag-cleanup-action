@@ -2085,8 +2085,9 @@ def _swift_literal_ternaries(source: str) -> int:
 _ENTRY_ASSIGNMENTS = frozenset({"assignment", "augmented_assignment"})
 
 
-def _attribute_residues(source: str, language: str) -> int:
-    """Python boolean literals assigned to an attribute: ``self.on = True``.
+def _attribute_residues(source: str, language: str, stored: frozenset[tuple[int, int]] = frozenset()) -> int:
+    """Python boolean literals assigned to an attribute: ``self.on = True``, but for the
+    ``(line, column)`` of ``stored``.
 
     Counted by :func:`_literal_residues` as well. Asked first only so that the
     refusal names what is left, since nothing here inlines an attribute.
@@ -2099,6 +2100,8 @@ def _attribute_residues(source: str, language: str) -> int:
             continue
         left = node.child_by_field_name("left")
         right = node.child_by_field_name("right")
+        if (node.start_point[0] + 1, node.start_point[1]) in stored:
+            continue
         if left is not None and left.type == "attribute" and right is not None:
             count += _through_wrappers(right, _PROFILES[language]).type in _BOOLEAN_LITERALS
     return count
@@ -4340,6 +4343,7 @@ def refusal_reason(
     before: str, after: str, language: str, *, excused_initializers: int = 0,
     read_markers: tuple[str, ...] = (), blade_directives: Mapping[str, str | None] | None = None,
     engine_views: Sequence[tuple[str, str]] | None = None, served: bool | None = None,
+    stored: frozenset[tuple[int, int]] = frozenset(),
 ) -> str | None:
     """Which of :func:`transform_broke_syntax`'s checks refused; ``None`` if none.
 
@@ -4357,6 +4361,10 @@ def refusal_reason(
     each compiles to, ``None`` for one registered unreadably
     (:mod:`flag_cleanup.blade_directives`); the Blade checks decide each use of
     one themselves (:func:`blade_code.custom_kind`).
+
+    ``stored`` is where, in ``after``, the fold made a store to a Python attribute a
+    literal and the caller answers for the attribute's uses
+    (:mod:`flag_cleanup.python_stored_attributes`).
 
     ``engine_views`` are the ``(input, output)`` of each engine run over this
     file (:func:`engine_views_for`). A C# test the grammar misgroups is judged
@@ -4517,7 +4525,7 @@ def refusal_reason(
             )
     if _native_parse_fails(after, language) and not _native_parse_fails(before, language):
         return "the language's own compiler rejects the result"
-    if _attribute_residues(after, language) > _attribute_residues(before, language):
+    if _attribute_residues(after, language, stored) > _attribute_residues(before, language):
         return (
             "the removal stopped part-way: the flag read became a literal stored in an "
             "attribute (self.x = True), and the reads of that attribute are not folded"
@@ -4590,15 +4598,15 @@ def refusal_reason(
             "tuple or closure takes its type from the other branch) or move a trailing "
             "closure; give the value a declared type, or rewrite the ternary"
         )
-    residues = _literal_residues(after, language)
+    residues = _literal_residues(after, language, stored)
     if language == "python" and residues > _literal_residues(before, language):
         # A literal bound in one arm while another arm binds the name is a
         # finished fold; asked only once the count would refuse, since it
         # parses the file again.
         from flag_cleanup import python_fold
 
-        settled = python_fold.new_settled_bindings(before, after)
-        if settled:
+        settled = python_fold.new_settled_bindings(before, after) | stored
+        if settled != stored:
             residues = _literal_residues(after, language, settled)
     if residues > _literal_residues(before, language):
         if language == "python":

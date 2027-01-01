@@ -50,12 +50,16 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
 
 from tree_sitter import Node
 
 from flag_cleanup.ts_param_pins import pinned_calls
 from flag_cleanup.ts_syntax import _parse, _walk
+
+if TYPE_CHECKING:
+    from flag_cleanup.ts_shared_pins import Imported
 
 #: The callees that name a test or a group of tests.
 _TEST_CALLEES = frozenset(
@@ -202,6 +206,18 @@ def title_patterns(
     return [_removed_state_pattern(flag_key, untreated, generic=generic)], [words] if words else []
 
 
+def pin_title_patterns(
+    flag_key: str, untreated: str, generic: bool = True
+) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]]]:
+    """:func:`title_patterns` for a test that pins the flag itself."""
+    patterns = title_patterns(flag_key, untreated, generic)
+    if generic and untreated == "false":
+        # "While the compare flag is dark": off, said of a flag, where the
+        # test pins it off itself. Without the pin the word is too loose.
+        return [*patterns[0], _dark_pattern(flag_key)], patterns[1]
+    return patterns
+
+
 #: The languages this pass runs for: the ones parsed with the TypeScript
 #: grammars, whose entry rules strip every pin rather than declining one.
 _LANGUAGES = frozenset({"ts", "tsx", "js"})
@@ -223,6 +239,8 @@ class PinnedTest:
     callee: str
     title: str
     ordinal: int
+    #: The tests inside a deleted group, which the pull request lists with it (:meth:`flag_cleanup.ts_title_state.Titles.listed`).
+    inside: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -287,9 +305,13 @@ def choose_tests(
     flag_key: str,
     untreated: str,
     default: FlagDefault = FlagDefault(),
+    imported: Imported | None = None,
 ) -> tuple[list[PinnedTest], list[PinnedTest]]:
     """``(tests to delete, tests to name)``: see :func:`find_pinned_tests`
-    and :func:`find_named_tests`."""
+    and :func:`find_named_tests`. ``imported`` names the file's imports that
+    hold the removed value (:mod:`flag_cleanup.ts_shared_pins`)."""
+    from flag_cleanup import ts_shared_pins, ts_title_state
+
     data = source.encode("utf-8")
     root = _parse(source, language)
     titled = _titled_tests(root, data)
@@ -318,11 +340,7 @@ def choose_tests(
             named[node.id] = node
         return verdict == DELETE
 
-    generic = title_patterns(flag_key, untreated)
-    if untreated == "false":
-        # "While the compare flag is dark": off, said of a flag, where the
-        # test pins it off itself. Without the pin the word is too loose.
-        generic = ([*generic[0], _dark_pattern(flag_key)], generic[1])
+    generic = pin_title_patterns(flag_key, untreated)
     for pair in _walk(root):
         if not pins(pair, untreated):
             continue
@@ -341,12 +359,26 @@ def choose_tests(
     # the flag by its KEY, not just say "the flag", and the test must not pin
     # the key to the KEPT branch either, which would contradict its own title.
     treated = "true" if untreated == "false" else "false"
-    keyed = title_patterns(flag_key, untreated, generic=False)
-    for node, _callee, title in titled:
-        verdict = title_verdict(title, *keyed)
-        if verdict is None or any(pins(pair, treated) for pair in _walk(node)):
+    # Reading a constant that holds the removed value pins the flag too, but
+    # it proves less than the object written in the test: only the reading
+    # test itself can go, by its own title, and "the flag" is this one only
+    # where the constant sets no other. See :mod:`flag_cleanup.ts_shared_pins`.
+    for read in ts_shared_pins.readers(root, data, flag_key, untreated, imported):
+        if read.test.id in index and ts_shared_pins.proves(
+            read, titled[index[read.test.id]][2], flag_key, untreated
+        ):
+            choose(read.test, DELETE)
+    titles = ts_title_state.Titles(root, data, flag_key, untreated)
+    # Tests named for their own title alone, and those deleted for it.
+    by_title: dict[int, Node] = {}
+    for test in titles.tests:
+        verdict = titles.verdict(test) if test.judged else None
+        if verdict is None or any(pins(pair, treated) for pair in _walk(test.node)):
             continue
-        choose(node, verdict)
+        if verdict == NAME:
+            by_title[test.node.id] = test.node
+        elif test.node.id not in chosen:
+            choose(test.node, verdict)
 
     # A test can also reach the removed branch by never setting the flag at
     # all, when the registry's default IS that branch: `it('hides the link
@@ -366,7 +398,7 @@ def choose_tests(
         setup = _setup_scopes(root, data, flag_key)
         for node, _callee, title in titled:
             verdict = None if qualified is None else title_verdict(title, [qualified])
-            if verdict is None:
+            if verdict is None or node.id in by_title:
                 continue
             if any(_contains(scope, node) for scope in setup):
                 continue
@@ -393,9 +425,24 @@ def choose_tests(
         and not any(_contains(other, node) for other in chosen.values())
         and not any(_contains(node, other) for other in [*chosen.values(), *named.values()] if other != node)
     ]
+    # What a test's own title says of it holds wherever it stands.
+    seen = {node.id for node in named_left}
+    named_left += [
+        node
+        for node in by_title.values()
+        if node.id not in seen and not any(_contains(other, node) for other in chosen.values())
+    ]
+
+    every = [(test.node, test.callee, test.title) for test in titles.tests]
 
     def identities(nodes):
-        return [_identity(node, titled) for node in sorted(nodes, key=lambda n: n.start_byte)]
+        return [
+            replace(
+                _identity(node, titled if node.id in index else every),
+                inside=titles.listed(node),
+            )
+            for node in sorted(nodes, key=lambda n: n.start_byte)
+        ]
 
     return identities(outermost), identities(named_left)
 
@@ -1744,7 +1791,7 @@ def hands_callback(arguments: Node) -> bool:
     return len(named) >= 2 and named[1].type in _CALLBACKS
 
 
-def data_mention(source: str, language: str, flag_key: str) -> str | None:
+def data_mention(source: str, language: str, flag_key: str, *, computed_titles: bool = False) -> str | None:
     """The first line of a test file naming ``flag_key`` as DATA, or ``None``.
 
     Data is any mention that is not one of the three things the transform
@@ -1758,7 +1805,12 @@ def data_mention(source: str, language: str, flag_key: str) -> str | None:
     deleting its tests is only justified when nothing in it reads the flag any
     more; while something still does, those overrides are what drive it, and
     the file has to go back exactly as it was.
+
+    ``computed_titles`` counts a title worked out at run time (a template, a
+    concatenation) as a title too, for a caller that strips no override.
     """
+    from flag_cleanup import ts_title_state
+
     data = source.encode("utf-8")
     root = _parse(source, language)
     mention = re.compile(
@@ -1769,6 +1821,8 @@ def data_mention(source: str, language: str, flag_key: str) -> str | None:
         for node, _callee, _title in _titled_tests(root, data, parametrised=True)
         if (arguments := node.child_by_field_name("arguments")) is not None
     }
+    if computed_titles:
+        titles |= ts_title_state.computed_title_nodes(root, data)
     for node in _walk(root):
         if node.type not in ("string", "template_string"):
             continue

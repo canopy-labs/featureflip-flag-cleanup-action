@@ -498,13 +498,13 @@ def rebound_elsewhere(repo_dir: str, qualified: str) -> bool:
 
 def python_calls_trusted(
     path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], trusted: frozenset[str],
-    repo_dir: str | None = None,
+    repo_dir: str | None = None, declared=None,
 ) -> bool:
     """Whether ``path`` calls ``accessor`` handed the key (a literal or one of
     ``constants``, at one of ``positions`` or by keyword) at least once, and every such
     call resolves to one of the ``trusted`` qualified names."""
     from flag_cleanup import python_locals
-    from flag_cleanup.wrapper_python import _call_items, _hands_key_py, _keyword_values, _read, _text, _walk, parse
+    from flag_cleanup.wrapper_python import _call_items, _hands_key_py, _key_keywords, _read, _text, _walk, parse
 
     text = _read(path)
     if text is None:
@@ -528,7 +528,7 @@ def python_calls_trusted(
         positional = [c for c in items if c.type != "keyword_argument"]
         keyed = any(
             p < len(positional) and _hands_key_py(positional[p], key, constants, names) for p in positions
-        ) or any(_hands_key_py(value, key, constants, names) for value in _keyword_values(items))
+        ) or bool(_key_keywords(items, positions, key, constants, names, path, declared))
         if not keyed:
             continue
         qualified = python_qualified(node, root, path)

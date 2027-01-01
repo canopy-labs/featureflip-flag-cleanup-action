@@ -30,9 +30,9 @@ upstream:
   MISSING node on the empty tuple `()` as an expression, and parses
   `a == b || c` as `a == (b || c)`.
 * **tree-sitter-php**, Gate 1's PHP grammar, for the same reason. The engine
-  bundles 0.24.2 plus two patches, so a nowdoc closed by `PROMPT.$x` and
-  `clone($x, ['a' => 1])` parse; the stock grammar reads the first as text to
-  the end of the file.
+  bundles 0.24.2 plus three patches, so a nowdoc closed by `PROMPT.$x`,
+  `clone($x, ['a' => 1])` and `const string DEFAULT = 'x'` parse; the stock
+  grammar reads the first as text to the end of the file.
 
 Every `pip install` of this tool therefore needs `--find-links wheels`, and
 every Docker build bind-mounts the same directory; this script is the one

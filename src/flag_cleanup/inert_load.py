@@ -55,7 +55,7 @@ from pathlib import Path
 import tree_sitter_typescript
 from tree_sitter import Language, Node, Parser
 
-from flag_cleanup import cross_file_ts, ts_workspace
+from flag_cleanup import cross_file_ts, source_index, ts_workspace
 
 _DECLARATION_FILES = (".d.ts", ".d.mts", ".d.cts")
 #: The left side of a CommonJS export.
@@ -241,7 +241,7 @@ def is_inert(
     wherever the reader runs, or whose load it does not need: a load of one
     that no compiler config reads as a file ends the walk there, as an
     audited SDK does."""
-    from flag_cleanup.piranha_runner import checkout_root
+    from flag_cleanup.source_index import checkout_root
 
     stop = Path(checkout_root(repo_dir)).resolve()
     seen: set[str] = set()
@@ -347,29 +347,55 @@ def coverage(reader_path: str, repo_dir: str) -> Callable[[str, tuple[int, int],
     """
     stop = Path(_checkout_root(repo_dir)).resolve()
     reader = str(Path(reader_path).resolve())
-    files: dict[str, Node | None] = {}
+    files: dict[str, tuple[Node, list[_Entry]] | None] = {}
+    # Shared by every file of the pass: the text decides a file's entries, and
+    # which files exist decides what a specifier names.
+    shared = _shared("inert_load.files")
+    identities = _shared("inert_load.identities")
+    exports: dict[tuple[str, str, int], bool] = {}
+    loads: dict[str, list[str]] = {}
 
-    def parsed(path: str) -> Node | None:
+    def held(path: str) -> tuple[Node, list[_Entry]] | None:
         if path not in files:
             try:
                 source = Path(path).read_bytes()
             except OSError:
                 files[path] = None
             else:
-                root = _parser(_grammar(path)).parse(source).root_node
-                files[path] = None if root.has_error else root
+                if (path, source) not in shared:
+                    root = _parser(_grammar(path)).parse(source).root_node
+                    shared[path, source] = None if root.has_error else (root, _load_entries(root))
+                files[path] = shared[path, source]
         return files[path]
+
+    def parsed(path: str) -> Node | None:
+        file = held(path)
+        return None if file is None else file[0]
 
     def identity(importer: str, specifier: str) -> str | tuple[str, str] | None:
         """What loading ``specifier`` from ``importer`` loads, comparable
         across importers: a file's path, or a package with the directory its
         lookup starts from. ``None`` when that cannot be told."""
+        key = (importer, specifier, repo_dir)
+        if key not in identities:
+            identities[key] = named(importer, specifier)
+        return identities[key]
+
+    def named(importer: str, specifier: str) -> str | tuple[str, str] | None:
         target = cross_file_ts.resolve_specifier(importer, specifier, repo_dir, solution=True)
         if target is not None:
             # A declaration file is not what the runtime loads.
             return None if target.endswith(_DECLARATION_FILES) else str(Path(target).resolve())
         scope = cross_file_ts.package_scope(importer, specifier, repo_dir)
         return None if scope is None else (specifier, scope)
+
+    def certain(path: str) -> list[str]:
+        """:func:`_certain_loads` of a file other than the reader, whose text
+        is the one on disk."""
+        if path not in loads:
+            file = held(path)
+            loads[path] = [] if file is None else _certain_loads(file[1], None, partial(value_export, path))
+        return loads[path]
 
     def reached(source: str, own: tuple[int, int]) -> set[str | tuple[str, str]]:
         root = _parser(_grammar(reader)).parse(source.encode("utf-8")).root_node
@@ -378,7 +404,7 @@ def coverage(reader_path: str, repo_dir: str) -> Callable[[str, tuple[int, int],
         found: set[str | tuple[str, str]] = set()
         pending = [
             (reader, specifier)
-            for specifier in _certain_loads(root, own, lambda s, n: value_export(reader, s, n))
+            for specifier in _certain_loads(_load_entries(root), own, partial(value_export, reader))
         ]
         while pending:
             importer, specifier = pending.pop()
@@ -387,23 +413,23 @@ def coverage(reader_path: str, repo_dir: str) -> Callable[[str, tuple[int, int],
                 continue
             found.add(target)
             if isinstance(target, str) and target != reader and target.startswith(str(stop) + os.sep):
-                file = parsed(target)
-                if file is not None:
-                    values = partial(value_export, target)
-                    pending.extend((target, s) for s in _certain_loads(file, None, values))
+                pending.extend((target, s) for s in certain(target))
         return found
 
     def value_export(importer: str, specifier: str, name: str, depth: int = 0) -> bool:
         """Whether the module ``specifier`` names from ``importer`` exports
         ``name`` as a value, which is when a compiler keeps an
         ``export { name } from`` of it. False when unsure."""
-        target = cross_file_ts.resolve_specifier(importer, specifier, repo_dir, solution=True)
-        if target is None or target.endswith(_DECLARATION_FILES) or depth > _EXPORT_DEPTH:
+        target = identity(importer, specifier)
+        if not isinstance(target, str) or depth > _EXPORT_DEPTH:
             return False
-        file = parsed(str(Path(target).resolve()))
-        return file is not None and _exports_value(
-            file, name, lambda s, n: value_export(target, s, n, depth + 1)
-        )
+        key = (target, name, depth)
+        if key not in exports:
+            file = parsed(target)
+            exports[key] = file is not None and _exports_value(
+                file, name, lambda s, n: value_export(target, s, n, depth + 1)
+            )
+        return exports[key]
 
     def check(importer: str, specifier: str, loaded: set, seen: set[str]) -> None:
         target = identity(importer, specifier)
@@ -436,8 +462,13 @@ def coverage(reader_path: str, repo_dir: str) -> Callable[[str, tuple[int, int],
     return covered
 
 
+def _shared(name: str) -> dict:
+    memo = source_index.within_transform(name)
+    return memo if memo is not None else {}
+
+
 def _checkout_root(repo_dir: str) -> str:
-    from flag_cleanup.piranha_runner import checkout_root
+    from flag_cleanup.source_index import checkout_root
 
     return checkout_root(repo_dir)
 
@@ -448,7 +479,7 @@ _EXPORT_DEPTH = 16
 #: Where an identifier leaf DECLARES a name rather than reading it, keyed by
 #: its parent's type: the field it must sit in, or ``None`` for any. Over-
 #: inclusive on purpose, since a name declared anywhere else in a file may
-#: shadow an import (:func:`_kept_binding`).
+#: shadow an import (:func:`_kept_bindings`).
 _DECLARING = {
     "variable_declarator": "name", "assignment_pattern": "left",
     "object_assignment_pattern": "left", "pair_pattern": "value",
@@ -471,6 +502,11 @@ _ERASED = frozenset({
     "type_alias_declaration", "interface_declaration", "ambient_declaration",
 })
 
+#: The leaves that declare or read a name.
+_NAME_LEAVES = frozenset({
+    "identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern",
+})
+
 _JSX_ELEMENTS = frozenset({"jsx_opening_element", "jsx_closing_element", "jsx_self_closing_element"})
 
 #: Declarations that create a runtime value of their name.
@@ -480,10 +516,16 @@ _VALUE_DECLARATIONS = frozenset({
 })
 
 
+#: A top-level statement that may load a module: its bytes, the specifier, and
+#: the names an ``export { … } from`` lists, one of which must be a value for
+#: the statement to load it; ``None`` where it loads it regardless.
+_Entry = tuple[int, int, str, tuple[str, ...] | None]
+
+
 def _certain_loads(
-    root: Node, own: tuple[int, int] | None, value_export: Callable[[str, str], bool]
+    entries: list[_Entry], own: tuple[int, int] | None, value_export: Callable[[str, str], bool]
 ) -> list[str]:
-    """The specifiers ``root``'s top level loads under every compiler setting,
+    """The specifiers a file's top level loads under every compiler setting,
     skipping the statement that overlaps the bytes ``own``.
 
     An import counts when it binds nothing, or when one of its names is read
@@ -494,26 +536,37 @@ def _certain_loads(
     a type re-export is dropped. ``import type``, ``export type`` and
     ``import x = require`` never count.
     """
-    loads = []
+    return [
+        specifier
+        for start, end, specifier, names in entries
+        if not (own is not None and start < own[1] and end > own[0])
+        and (names is None or any(value_export(specifier, name) for name in names))
+    ]
+
+
+def _load_entries(root: Node) -> list[_Entry]:
+    """What :func:`_certain_loads` asks of the file ``root``, read off its
+    text alone."""
+    entries: list[_Entry] = []
+    binding: list[tuple[int, Node, list[str]]] = []
     for statement in root.named_children:
-        if own is not None and statement.start_byte < own[1] and statement.end_byte > own[0]:
-            continue
         tokens = {c.type for c in statement.children if not c.is_named}
         source = statement.child_by_field_name("source")
         if source is None or "type" in tokens:
             continue
-        specifier = _source(statement)
+        names: tuple[str, ...] | None = None
         if statement.type == "import_statement":
             clause = next((c for c in statement.named_children if c.type == "import_clause"), None)
-            if clause is None or any(_kept_binding(root, statement, n) for n in _bound(clause)):
-                loads.append(specifier)
-        elif statement.type == "export_statement":
-            if "*" in tokens or any(c.type == "namespace_export" for c in statement.named_children):
-                loads.append(specifier)
-                continue
-            if any(value_export(specifier, name) for name, _ in _export_specifiers(statement)):
-                loads.append(specifier)
-    return loads
+            if clause is not None:
+                binding.append((len(entries), statement, _bound(clause)))
+        elif statement.type != "export_statement":
+            continue
+        elif "*" not in tokens and not any(c.type == "namespace_export" for c in statement.named_children):
+            names = tuple(name for name, _ in _export_specifiers(statement))
+        entries.append((statement.start_byte, statement.end_byte, _source(statement), names))
+    kept = _kept_bindings(root, [(statement, names) for _, statement, names in binding])
+    dropped = {at for (at, _, _), keeps in zip(binding, kept, strict=True) if not keeps}
+    return [entry for at, entry in enumerate(entries) if at not in dropped]
 
 
 def _bound(clause: Node) -> list[str]:
@@ -549,24 +602,33 @@ def _export_specifiers(statement: Node) -> list[tuple[str, str]]:
     return pairs
 
 
-def _kept_binding(root: Node, statement: Node, name: str) -> bool:
-    """Whether a compiler keeps ``statement`` for its binding ``name``: the
-    file reads it as a value, and declares the name nowhere else, so that no
-    read can be a shadowing local's."""
-    read = False
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node.id == statement.id:
-            continue
-        stack.extend(node.children)
-        if node.child_count or node.text.decode("utf-8", "replace") != name:
-            continue
-        if node.type == "shorthand_property_identifier_pattern" or _declares(node):
-            return False
-        if node.type in {"identifier", "shorthand_property_identifier"} and not _erased(node):
-            read = True
-    return read
+def _kept_bindings(root: Node, imports: list[tuple[Node, list[str]]]) -> list[bool]:
+    """Whether a compiler keeps each import statement for one of the names it
+    binds: the file reads that name as a value, and declares it nowhere else,
+    so that no read can be a shadowing local's. One walk answers for all."""
+    wanted = {name for _, names in imports for name in names}
+    declared: dict[str, set[int]] = {}  # the top-level statements that do, by name
+    read: dict[str, set[int]] = {}
+    for top in root.children if wanted else ():
+        stack = [top]
+        while stack:
+            node = stack.pop()
+            if node.child_count:
+                stack.extend(node.children)
+                continue
+            if node.type not in _NAME_LEAVES:
+                continue
+            name = node.text.decode("utf-8", "replace")
+            if name not in wanted:
+                continue
+            if node.type == "shorthand_property_identifier_pattern" or _declares(node):
+                declared.setdefault(name, set()).add(top.id)
+            elif not _erased(node):
+                read.setdefault(name, set()).add(top.id)
+    return [
+        any(not declared.get(n, set()) - {statement.id} and read.get(n, set()) - {statement.id} for n in names)
+        for statement, names in imports
+    ]
 
 
 def _declares(node: Node) -> bool:

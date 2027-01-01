@@ -41,7 +41,10 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from flag_cleanup.failing_assertions import FLAG_VALUE_ASSERTION
+from flag_cleanup import python_stored_attributes, ts_title_state
 from flag_cleanup.indirect_assertions import TEST_TO_RUN
+from flag_cleanup.python_assigned_pins import REPLACING_TEST
+from flag_cleanup.python_flag_overrides import OVERRIDING_TEST
 from flag_cleanup import (
     ruby_reports,
     constant_wrappers,
@@ -84,7 +87,7 @@ from flag_cleanup.argument_effects import DROPPED_INOUT
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
-from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, KEPT_VALUE_TEST, PINNED_STUB, TEST_CLASS, TEST_DEFINITION
+from flag_cleanup.mock_stubs import ACCESSOR_MODULE_MOCK, INERT_OVERRIDE, KEY_MODULE_MOCK, KEPT_VALUE_TEST, OTHER_FLAGS_TEST, PINNED_STUB, TEST_CLASS, TEST_DEFINITION
 from flag_cleanup.ts_tests import (
     IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
     VACUOUS_ASSERTION,
@@ -951,16 +954,21 @@ def _dry_run_caveats(
     off_branch = sum(1 for _, kind, _ in bindings if kind == OFF_BRANCH_TEST)
     key_mocks = sum(1 for _, kind, _ in bindings if kind == KEY_MODULE_MOCK)
     accessor_mocks = sum(1 for _, kind, _ in bindings if kind == ACCESSOR_MODULE_MOCK)
+    other_flags = sum(1 for _, kind, _ in bindings if kind == OTHER_FLAGS_TEST)
     inert_overrides = sum(1 for _, kind, _ in bindings if kind == INERT_OVERRIDE)
     changed_ctor = sum(1 for _, kind, _ in bindings if kind == "changed constructor")
     unread_locals = sum(1 for _, kind, _ in bindings if kind == "unread local")
+    untyped_nulls = sum(1 for _, kind, _ in bindings if kind == "untyped null")
     kept_locals = sum(1 for _, kind, _ in bindings if kind == "kept argument local")
     failing = sum(1 for _, kind, _ in bindings if kind == "failing assertion")
     constant_conditions = sum(1 for _, kind, _ in bindings if kind == ruby_reports.CONSTANT_CONDITION)
     unset_specs = sum(1 for _, kind, _ in bindings if kind == ruby_reports.UNSET_DEFAULT)
     titled_off = sum(1 for _, kind, _ in bindings if kind == ruby_reports.TITLED_OFF_TEST)
     to_run = sum(1 for _, kind, _ in bindings if kind == TEST_TO_RUN)
-    left_pins = sum(1 for _, kind, _ in bindings if kind in (ruby_reports.LEFT_PIN, ruby_reports.RED_TEST))
+    stored = sum(1 for _, kind, _ in bindings if kind in python_stored_attributes.KINDS)
+    overriding = sum(1 for _, kind, _ in bindings if kind == OVERRIDING_TEST)
+    replacing = sum(1 for _, kind, _ in bindings if kind == REPLACING_TEST)
+    left_pins = sum(1 for _, kind, _ in bindings if kind in ruby_reports.LEFT_PINS)
     removed_state = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_TEST)
     removed_state_mixed = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_MIXED_TEST)
     declared_loads = sum(1 for _, kind, _ in bindings if kind == DECLARED_LOAD)
@@ -995,14 +1003,17 @@ def _dry_run_caveats(
     cleaned = (
         len(bindings) - unread - unread_members - unread_ctor - unread_bindings - emptied - dropped
         - left_out
-        - removed_ctor - removed_members - changed_ctor - kept_locals - unread_locals - removed_comments - reworded_comments
+        - removed_ctor - removed_members - changed_ctor - kept_locals - unread_locals - untyped_nulls - removed_comments - reworded_comments
         - deleted_branch_comments
         - failing
         - constant_conditions
         - unset_specs
         - titled_off
         - left_pins
+        - overriding
+        - replacing
         - to_run
+        - stored
         - removed_state
         - removed_state_mixed
         - state_comments
@@ -1017,6 +1028,7 @@ def _dry_run_caveats(
         - off_branch
         - key_mocks
         - accessor_mocks
+        - other_flags
         - inert_overrides
         - declared_loads
         - declared_calls
@@ -1105,6 +1117,11 @@ def _dry_run_caveats(
             f"{accessor_mocks} test(s) replace a module this flag's read goes through and may "
             "behave differently after the removal (reported)"
         )
+    if other_flags:
+        notes.append(
+            f"{other_flags} test(s) or setup file(s), as far as the code shows, set only other flags on the client "
+            "this one is read from; a test that renders code that read it may fail (reported)"
+        )
     if enum_entries:
         notes.append(f"{enum_entries} unread enum entr{'y' if enum_entries == 1 else 'ies'} would be deleted")
     if enum_branches:
@@ -1158,6 +1175,8 @@ def _dry_run_caveats(
         )
     if unread_locals:
         notes.append(f"{unread_locals} local(s) would be left unread after the flag read was removed")
+    if untyped_nulls:
+        notes.append(f"{untyped_nulls} variable(s) would be left a `null` without a type")
     if kept_locals:
         notes.append(
             f"{kept_locals} local(s) would be left unread after their argument was removed"
@@ -1264,11 +1283,22 @@ def _dry_run_caveats(
         notes.append(f"{constant_conditions} constant condition(s) would be left in place (reported, not changed)")
     if unset_specs:
         notes.append("specs that never enable the flag may fail: Flipper's unset `false` was the removed value")
-    left = sum(1 for _, kind, _ in bindings if kind in (ruby_reports.LEFT_PIN, ruby_reports.RED_TEST))
+    overriding = sum(1 for _, kind, _ in bindings if kind == OVERRIDING_TEST)
+    replacing = sum(1 for _, kind, _ in bindings if kind == REPLACING_TEST)
+    if replacing:
+        notes.append(f"{replacing} test(s) that replace the flag accessor by assignment may fail after the removal (reported)")
+    if overriding:
+        notes.append(f"{overriding} test(s) that set the flag through a helper may fail after the removal (reported)")
+    left = sum(1 for _, kind, _ in bindings if kind in ruby_reports.LEFT_PINS)
     if left:
         notes.append(f"{left} `before` pin(s) of the removed value and test(s) under them would need attention (reported)")
+    if stored:
+        notes.append(
+            f"{stored} row(s) about attributes that store the flag, tests that name it and a trusted accessor's own "
+            "tests, all kept as written (reported)"
+        )
     if to_run:
-        notes.append(f"{to_run} test(s) may fail after the removal and should be run before merging (reported)")
+        notes.append(f"{to_run} line(s) of tests that may fail after the removal and should be run before merging (reported)")
     if removed_tests:
         notes.append(
             f"{removed_tests} test(s) whose mock returns the removed value "
@@ -1339,7 +1369,7 @@ def _dry_run_caveats(
         )
     if deleted_tests:
         notes.append(
-            f"{len(deleted_tests)} test(s) testing the branch being removed "
+            f"{ts_title_state.count_of(deleted_tests)} test(s) testing the branch being removed "
             "would be deleted"
         )
     statuses = [f[2] for f in wrapper_findings if f[2] in ("complete", "partial")]
@@ -1364,6 +1394,11 @@ def _dry_run_caveats(
             f"{len(kept)} file(s)/entr(ies) would be deliberately left in place "
             "so the removal still builds"
         )
+    gates = sum(1 for u in unresolved if u[2] == pr_content.ROUTE_GATE)
+    if gates:
+        notes.append(f"{gates} route gate(s) would still name the flag")
+    if any(u[2] == pr_content.ROUTE_GATE_UNREAD for u in unresolved):
+        notes.append("the feature class would be kept: route middleware this run can't read may still ask for it")
     competing, unproven = pr_content.split_competing(unresolved)
     if unproven:
         noun = "reference" if len(unproven) == 1 else "references"

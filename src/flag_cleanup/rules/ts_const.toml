@@ -103,6 +103,17 @@ not_enclosing_node = """(
   (#eq? @bind "@identifier")
 )"""
 
+# Inside a `with (o)` that starts after the declaration, the name may be a
+# member of `o`. The use stays, and with it the declaration, whose rule below
+# counts the uses left. So the nearest `with`, or else the file, has to hold
+# the declaration.
+[[rules.filters]]
+enclosing_node = "([(with_statement) (program)] @scope)"
+contains = """(
+  (variable_declarator name: (identifier) @bound)
+  (#eq? @bound "@identifier")
+)"""
+
 [[rules.filters]]
 not_enclosing_node = """(
   [(type_annotation) (type_alias_declaration) (type_query)
@@ -219,6 +230,19 @@ query = """(
 replace_node = "declaration"
 replace = ""
 holes = ["stale_flag_name"]
+
+# A direct `eval(...)` in the block that holds the declaration, or in a function
+# written there, reads the name from a string. `(0, eval)(...)`, `eval?.(...)`,
+# `window.eval(...)` and `redis.eval(...)` do not see locals. The text of the
+# callee is matched, since parentheses, comments and TypeScript's casts may
+# stand around the name in any number.
+[[rules.filters]]
+enclosing_node = "([(statement_block) (program)] @block)"
+not_contains = ['''(
+  (call_expression !optional_chain
+    function: [(identifier) (parenthesized_expression) (non_null_expression)] @eval) @direct
+  (#match? @eval "^([(\\s]|/[*]([^*]|[*]+[^*/])*[*]+/|//[^\\n]*\\n|<[^()]*>)*eval([)!\\s]|/[*]([^*]|[*]+[^*/])*[*]+/|//[^\\n]*\\n)*((as|satisfies)\\s[^,]*)?$")
+)''']
 
 # SOUND BY CONSTRUCTION: the declaration goes only when its own name is the
 # ONLY identifier of that spelling left in the enclosing scope. The re-binding

@@ -2705,7 +2705,7 @@ _SINK_NAMESPACES = {
 #: Namespaces a project's implicit usings may import into every file: a
 #: simple name of one there binds the framework type, while the checkout
 #: declares and aliases none of that name.
-_IMPLICIT_NAMESPACES = frozenset({"System", "System.Collections.Generic"})
+_COMMON_NAMESPACES = frozenset({"System", "System.Collections.Generic"})
 
 
 def _csharp_names_field(repo_dir: str, path: str, field: str, owner: str) -> bool:
@@ -2891,7 +2891,7 @@ def _framework_type(expression: Node | None, repo_dir: str, path: str, readers) 
     # `System.Collections.Generic`) the SDK's implicit usings may.
     from flag_cleanup import csharp_config_reads as ccr
 
-    if namespace in _IMPLICIT_NAMESPACES or ccr._imports(typed.reader.root, repo_dir, typed.reader.path, namespace):
+    if namespace in _COMMON_NAMESPACES or ccr._imports(typed.reader.root, repo_dir, typed.reader.path, namespace):
         return name
     return None
 
@@ -4597,7 +4597,7 @@ _CS_SPACE = "\t\x0b\x0c \xa0  -   　"
 #: A directive the grammar took into a comment: a line break inside the
 #: comment, then whitespace, then ``#``.
 _SWALLOWED = re.compile("[\r\n\x85  ][" + _CS_SPACE + "]*#")
-_DIRECTIVE_LINE = re.compile("[" + _CS_SPACE + "]*#")
+_HASH_LINE = re.compile("[" + _CS_SPACE + "]*#")
 
 
 def _directive_hides(text: str, root: Node | None) -> bool:
@@ -4617,7 +4617,7 @@ def _directive_hides(text: str, root: Node | None) -> bool:
     ):
         return True
     return any(
-        _DIRECTIVE_LINE.match(line) is not None and "/*" in line for line in _CS_LINE_BREAK.split(text)
+        _HASH_LINE.match(line) is not None and "/*" in line for line in _CS_LINE_BREAK.split(text)
     )
 
 

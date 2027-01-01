@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import functools
 import os
-import subprocess
 
 
 def repository_root(directory: str) -> str | None:
@@ -33,28 +32,20 @@ def repository_root(directory: str) -> str | None:
     return _toplevel(absolute)
 
 
-#: Directories already resolved to a root. Only answers are kept: a
-#: directory that is not a checkout yet may become one.
+#: Directories already resolved to a root, for as long as the process lives.
+#: Only roots are kept: a directory that is in no checkout now may be in one
+#: by the next run (within a run, :mod:`source_index` remembers that too).
 _ROOTS: dict[str, str] = {}
 
 
 def _toplevel(directory: str) -> str | None:
     if directory in _ROOTS:
         return _ROOTS[directory]
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    top = result.stdout.strip()
-    if not top:
-        return None
-    _ROOTS[directory] = top
+    from flag_cleanup import source_index
+
+    top = source_index.toplevel(directory)
+    if top is not None:
+        _ROOTS[directory] = top
     return top
 
 

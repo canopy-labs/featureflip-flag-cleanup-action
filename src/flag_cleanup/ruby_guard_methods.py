@@ -61,7 +61,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import file_deletion, git_ops, source_index
+from flag_cleanup import file_deletion, git_ops, ruby_made_tests, source_index
 from flag_cleanup.unused import _parse, _walk
 
 #: The binding kind of each row: a deleted method, reported with the others.
@@ -428,10 +428,30 @@ def _methods(root: Node) -> dict[tuple[tuple[str, ...], str], list[Node]]:
     return found
 
 
+def _made_methods(root: Node) -> dict[tuple[tuple[str, ...], str], list[Node]]:
+    """The block of every ``define_method(:name) { … }`` of the file, by the key ``def name`` would have."""
+    found: dict[tuple[tuple[str, ...], str], list[Node]] = {}
+    for node in _walk(root):
+        if node.type != "call" or _text(node.child_by_field_name("method")) != "define_method":
+            continue
+        receiver, block = node.child_by_field_name("receiver"), node.child_by_field_name("block")
+        name = ruby_made_tests.spelled(node)
+        if block is not None and name is not None and (receiver is None or receiver.type == "self"):
+            found.setdefault((_scope(node), name), []).append(block)
+    return found
+
+
 def _statements(method: Node) -> list[Node] | None:
     """The statements of a method's ``def … end`` body (an empty list for an
     empty one), or None for an endless ``def m = …``. A ``rescue`` /
-    ``ensure`` clause is not a statement, so a body holding one is None too."""
+    ``ensure`` clause is not a statement, so a body holding one is None too.
+    ``method`` may be the block of a ``define_method``."""
+    if method.type in ("block", "do_block"):
+        held = [c for c in method.named_children if c.type not in ("comment", "block_parameters")]
+        if not held:
+            return []
+        method = held[0].parent if held[0].type not in ("block_body", "body_statement") else held[0]
+        return None if any(s.type in ("rescue", "else", "ensure") for s in method.named_children) else method.named_children
     body = method.child_by_field_name("body")
     if body is None:
         return [] if method.text.rstrip().endswith(b"end") else None
@@ -494,9 +514,10 @@ def emptied(before: str, after: str) -> tuple[str, ...]:
     root = _parse(after, "ruby")
     if root.has_error:
         return ()
-    old = _methods(_parse(before, "ruby"))
+    was = _parse(before, "ruby")
+    old = {**_methods(was), **_made_methods(was)}
     labels: list[tuple[int, str]] = []
-    for key, nodes in _methods(root).items():
+    for key, nodes in {**_methods(root), **_made_methods(root)}.items():
         if len(nodes) != 1 or len(old.get(key, ())) != 1:
             continue
         if _statements(nodes[0]) != [] or not _statements(old[key][0]):

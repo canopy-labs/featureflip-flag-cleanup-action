@@ -597,10 +597,21 @@ class File:
     source: str
     root: Node
     imports: list[Import] = field(default_factory=list)
+    #: The bindings of every name in the file, once one was asked for.
+    _bound: dict[str, list[Node]] = field(default_factory=dict, compare=False, repr=False)
+
+    def bindings(self, name: str) -> list[Node]:
+        """:func:`bindings` of ``name``, from one pass over the file however
+        many names are asked for: a ``File`` never changes, and a walk that
+        judges each read of a file asks about the same few again and again."""
+        if not self._bound:
+            self._bound.update(_collected(self.root, None))
+            self._bound.setdefault("", [])  # built, though the file may bind nothing
+        return list(self._bound.get(name, ()))
 
     def binding(self, name: str) -> Node | None:
         """The file's one binding of ``name``; ``None`` for none or several."""
-        found = bindings(self.root, name)
+        found = self.bindings(name)
         return found[0] if len(found) == 1 else None
 
     def binding_of(self, use: Node) -> Node | None:
@@ -609,7 +620,7 @@ class File:
         ``use`` that declares the name, when nothing else inside that block
         binds the name and no ``with`` sits between them. ``None`` when that
         cannot be told."""
-        found = bindings(self.root, text(use))
+        found = self.bindings(text(use))
         if len(found) == 1:
             return found[0]
         around = [

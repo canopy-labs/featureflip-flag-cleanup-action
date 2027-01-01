@@ -398,16 +398,6 @@ _MENTION_NODES = frozenset(
 )
 
 
-def _runs_strings(scope: Node) -> bool:
-    """Whether ``scope`` calls ``eval`` or calls or constructs ``Function``."""
-    for node in ts_syntax._walk(scope):
-        if node.type in ("call_expression", "new_expression"):
-            callee = node.child_by_field_name("function" if node.type == "call_expression" else "constructor")
-            if callee is not None and callee.type == "identifier" and _text(callee) in ("eval", "Function"):
-                return True
-    return False
-
-
 def _mentions_this(node: Node) -> bool:
     return any(n.type == "this" for n in ts_syntax._walk(node))
 
@@ -1512,20 +1502,6 @@ def _member_of(ref: Node) -> tuple[Node, str] | None:
     if parent.type == "subscript_expression":
         return parent, _string_value(parent.child_by_field_name("index")) or ""
     return None
-
-
-def _member_written(member: Node) -> bool:
-    """Whether a member expression is written, deleted or updated rather than read."""
-    parent = member.parent
-    while parent is not None and parent.type in _SEE_THROUGH:
-        member, parent = parent, parent.parent
-    if parent is None:
-        return False
-    if parent.type in _ASSIGNMENTS and parent.child_by_field_name("left") == member:
-        return True
-    if parent.type == "update_expression":
-        return True
-    return parent.type == "unary_expression" and _text(parent.child_by_field_name("operator")) == "delete"
 
 
 def _arrow_without_collection(callback: Node | None) -> bool:
@@ -3568,8 +3544,6 @@ def _emits_esm(repo: "_Repo", path: str) -> bool:
     return module is None and isinstance(target, str) and _CLASS_TARGETS.match(target) is not None
 
 
-#: The names of the global object.
-_GLOBAL_OBJECTS = frozenset({"globalThis", "window", "self", "global"})
 #: Members of the global object that hand on a way to run a string as code
 #: or to load a module by a name; read by any of these, by a computed key,
 #: or held whole, the global object is a hazard (:func:`_global_object_read`).
@@ -3752,7 +3726,8 @@ def _field_binding_read(binding: Node, field: str) -> bool:
     return _mentions_all(binding, lambda node: _process_field_used(node, field))
 
 
-#: Babel config files (``package.json`` ``babel`` is read beside them).
+#: Babel config files (``package.json`` ``babel`` is read beside them): any of
+#: them may compile a class field as an assignment.
 _BABEL_CONFIG = re.compile(r"^(?:babel\.config\.[cm]?[jt]s|babel\.config\.json|\.babelrc(?:\.[cm]?[jt]s|\.json)?)$")
 #: Jest config files (``package.json`` ``jest`` is read beside them).
 _JEST_CONFIG = re.compile(r"^jest\.config(?:\.[\w-]+)*\.(?:[cm]?[jt]s|json)$")
@@ -4665,12 +4640,15 @@ def _values_in(
         if binder_span in seen_binders:
             return
         seen_binders.add(binder_span)
-        binders = _binders_by_name(repo, here, tree).get(name, [])
+        binders = [
+            b for b in _binders_by_name(repo, here, tree).get(name, [])
+            if (b.start_byte, b.end_byte) == binder_span or _binds_name_here(b)
+        ]
         only = len(binders) == 1
         for use in names.get(name, ()):
             if (use.start_byte, use.end_byte) == binder_span:
                 continue
-            if use.type == "identifier" and (_binds(use, binders) or _in_type(use)):
+            if use.type == "identifier" and (_written_name(use) or _in_type(use) or _pattern_default(use)):
                 continue
             if not only and _shadowed(use, binder_span, binders):
                 continue
@@ -4767,14 +4745,63 @@ def _ambient(node: Node) -> bool:
     return False
 
 
-def _binds(node: Node, binders: list[Node]) -> bool:
-    return any(b.start_byte == node.start_byte and b.end_byte == node.end_byte for b in binders)
+#: Where an identifier declares its name, as (parent, field): the names of
+#: declarations, parameters and the parts of a pattern. Not the ``name`` of a
+#: JSX tag, nor a pattern's default value (``{ a = M }``): both read it.
+_BINDING_PLACES = frozenset({
+    ("variable_declarator", "name"), ("function_declaration", "name"), ("generator_function_declaration", "name"),
+    ("function_expression", "name"), ("generator_function", "name"), ("function_signature", "name"),
+    ("class_declaration", "name"), ("abstract_class_declaration", "name"), ("class", "name"), ("enum_declaration", "name"),
+    ("internal_module", "name"), ("module", "name"), ("required_parameter", "pattern"), ("optional_parameter", "pattern"),
+    ("arrow_function", "parameter"), ("catch_clause", "parameter"), ("for_in_statement", "left"),
+    ("pair_pattern", "value"), ("assignment_pattern", "left"), ("object_assignment_pattern", "left"),
+    ("array_pattern", None), ("rest_pattern", None), ("formal_parameters", None), ("import_clause", None), ("namespace_import", None),
+})
 
 
+def _binds_name_here(node: Node) -> bool:
+    """Whether the identifier ``node`` declares its name (or writes it, as a
+    part of a destructuring assignment) rather than reads it."""
+    parent = node.parent
+    if parent is None:
+        return False
+    if node.type == "shorthand_property_identifier_pattern":
+        return True
+    if parent.type == "import_specifier":
+        return node == (parent.child_by_field_name("alias") or parent.child_by_field_name("name"))
+    if parent.type in ("import_alias", "import_require_clause"):
+        return node == next(c for c in parent.named_children if c.type == "identifier")  # `import N = M` reads `M`
+    at = next((parent.field_name_for_child(i) for i, c in enumerate(parent.children) if c == node), None)
+    return (parent.type, at) in _BINDING_PLACES
+
+
+def _pattern_default(node: Node) -> bool:
+    """Whether the identifier ``node`` is a default inside a destructuring
+    pattern (``constructor({ labs = M } = {})``). Known gap: what the name it
+    is given to does with the module is not followed. A service that takes
+    its dependencies this way only reads them, and refusing kept its flags."""
+    parent = node.parent
+    return (
+        parent is not None and parent.type in ("object_assignment_pattern", "assignment_pattern")
+        and parent.child_by_field_name("right") == node
+    )
+
+
+def _written_name(node: Node) -> bool:
+    """Whether the identifier ``node`` is a declaration or a plain
+    assignment's target: the value its name held before goes nowhere. (The
+    value of ``m ||= x`` may be the old one.)"""
+    parent = node.parent
+    return _binds_name_here(node) or parent is not None and parent.type == "assignment_expression" and parent.child_by_field_name("left") == node
+
+
+#: Types and declarations without a body that name parameters: such a name
+#: binds nothing outside them (``(flags: string[]) => void``).
+_BODILESS = _SIGNATURE_KINDS | {"function_type", "constructor_type", "call_signature", "construct_signature", "index_signature", "tuple_type"}
 #: Nodes that open a scope a binding inside them is confined to.
 _SCOPES = frozenset(
-    {"statement_block", "for_statement", "for_in_statement", "catch_clause", "class_body", "program",
-     *_FUNCTION_NODES}
+    {"statement_block", "switch_body", "for_statement", "for_in_statement", "catch_clause", "class_body", "program",
+     *_FUNCTION_NODES, *_BODILESS}
 )
 
 
@@ -4788,7 +4815,7 @@ def _scope_of(binder: Node) -> Node | None:
     if current is not None and current.child_by_field_name("name") == binder:
         if current.type in _NAMED_EXPRESSIONS:
             return current  # `const f = function require() {}`: the name is bound inside it only
-        if current.type in _FUNCTION_NODES:
+        if current.type in _FUNCTION_NODES or current.type == "function_signature":
             current = current.parent  # `function f() {}`: `f` lives where it is declared
     while current is not None and current.type not in _SCOPES:
         current = current.parent
@@ -5598,16 +5625,6 @@ def _module_use(value: Node) -> tuple[str, Node]:
 _HOLDERS = frozenset(
     {"array", "object", "pair", "spread_element", "parenthesized_expression", "as_expression", "satisfies_expression",
      "non_null_expression", "type_assertion"}
-)
-
-
-#: Node's built-in modules: a bare specifier naming one is never a file of the checkout.
-_NODE_BUILTINS = frozenset(
-    {"assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
-     "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
-     "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream",
-     "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
-     "worker_threads", "zlib", "test", "sqlite", "sea"}
 )
 
 
@@ -9723,7 +9740,7 @@ def _unproven_sync(repo: _Repo, path: str, callee: Node, accessor: str) -> str |
             at = repo.member_async.get(accessor) or _relay_unproven(repo, accessor)
         if at is None:
             return None
-        return f"a declaration of {accessor} in the repository is, or could be, async ({at[0]}:{at[1]}){_DECLARE_SYNC}"
+        return f"a declaration of {accessor} in the repository is, or could be, async ({at[0]}:{at[1]}){_unblock_sync(repo, path, callee, accessor, at)}"
     if bare:
         at = repo.binding_async.get(accessor)
     elif callee.type == "member_expression":
@@ -9731,7 +9748,7 @@ def _unproven_sync(repo: _Repo, path: str, callee: Node, accessor: str) -> str |
     else:
         at = repo.async_at.get(accessor) or _relay_unproven(repo, accessor)
     if at is not None:
-        return f"a declaration of {accessor} in the repository is, or could be, async ({at[0]}:{at[1]}){_DECLARE_SYNC}"
+        return f"a declaration of {accessor} in the repository is, or could be, async ({at[0]}:{at[1]}){_unblock_sync(repo, path, callee, accessor, at)}"
     return direct_why
 
 
@@ -10402,6 +10419,51 @@ def _private_only_tested(repo: _Repo, path: str, function: Node, depth: int = 0,
 #: The end of every reason a returned read is left for, saying how to unblock it.
 #: What unblocks a read refused for a declaration that could be async.
 _DECLARE_SYNC = "; if that declaration returns a boolean, declare its return type there (`: boolean`)"
+
+
+#: The part of a refusal that names a ``trusted-accessors`` entry.
+_ENTRY_ADVICE = re.compile(r"(?:, or, |; )if it never returns a Promise, name it in `trusted-accessors` as `([^`]+)`")
+
+
+def _unblock_sync(repo: "_Repo", path: str, callee: Node, accessor: str, at: tuple[str, int]) -> str:
+    """What unblocks a read refused for the declaration of ``accessor`` ``at`` a
+    file and line. A JavaScript file has no annotations, and a ``@returns
+    {boolean}`` comment proves nothing, so there the advice is a comparison in
+    the function, or the ``trusted-accessors`` entry the read resolves to."""
+    if _EXTENSIONS.get(Path(at[0]).suffix.lower()) != "js":
+        return _DECLARE_SYNC
+    from flag_cleanup import ts_trusted_reads
+
+    directory = repo.root.is_dir()
+    entry = ts_trusted_reads.entry_for(repo.scope_files(), path, callee, accessor) if directory else None
+    trust = f"if it never returns a Promise, name it in `trusted-accessors` as `{entry}`" if entry else ""
+    tree = repo.tree(str(repo.root / at[0] if directory else repo.root))
+    function = next(
+        (n for n in ts_syntax._walk(tree) if n.type in _FUNCTION_NODES and _starts_declaration(n, at[1])), None
+    ) if tree is not None else None
+    if function is None or function.type.startswith("generator") or any(c.type in ("async", "*") for c in function.children):
+        # Taken from elsewhere (`const { isOn } = require(…)`), or async: no comparison there helps.
+        return f"; {trust}" if trust else ""
+    for returned in _returned_expressions(function):
+        value = _unwrapped(returned) if returned is not None else None
+        if value is not None and value.type in {"object", "array", "class"} | _FUNCTION_VALUES:
+            shown = " ".join(ts_new.plain(_text(value)).split())
+            return f"; it returns `{shown if len(shown) <= 60 else shown[:57] + '...'}`, which is not a boolean"
+    compare = "if that declaration returns a boolean, return a comparison there (`… === true`; await it first if it is a Promise)"
+    return f"; {compare}" + (f", or, {trust}" if trust else "")
+
+
+def _starts_declaration(function: Node, line: int) -> bool:
+    """Whether ``function`` is, or is held by, a declaration starting on ``line``."""
+    node: Node | None = function
+    while node is not None:
+        if node.start_point[0] + 1 == line:
+            return True
+        node = node.parent
+        if node is None or node.type not in _DOC_HOLDERS:
+            return False
+    return False
+
 
 _UNBLOCK = (
     "; declare the wrapper's return type (`: boolean`), since the accessor is not a known "
@@ -15775,10 +15837,6 @@ def _defines_class_fields(repo: "_Repo", path: str) -> bool:
     return defines
 
 
-#: Babel's config files, by name or prefix: any of them may compile a class field as an assignment.
-_BABEL_CONFIG = re.compile(r"^(\.babelrc(\..*)?|babel\.config\..*)$")
-
-
 def _decorated(declaration: Node) -> bool:
     """Whether a class, or anything in it, carries a decorator (``@wrap
     class M``, ``export @wrap class M``, ``@spy key;``, ``@log m()``): a
@@ -15795,7 +15853,7 @@ def _build_may_assign_fields(repo: "_Repo", path: str) -> tuple[str, str] | None
     """Where a build config may compile the handed file's class fields as
     assignments, which a prototype setter can catch, or None: in the file's
     folder or any above it up to the checkout root, a Babel config
-    (``.babelrc*``, ``babel.config.*``, a ``package.json`` ``babel`` key) or
+    (a name of :data:`_BABEL_CONFIG`, a ``package.json`` ``babel`` key) or
     an ``.swcrc``; and any compiler config of the checkout
     (:func:`_compiler_configs`) that may compile the file
     (:func:`_config_reaches`) and whose effective ``useDefineForClassFields`` is false
@@ -17247,13 +17305,17 @@ def refusal(sites: list[Site]) -> tuple[str, list[str]] | None:
     if not left:
         return None
     first = left[0]
+    # An entry unblocks the flag only if every read left has one.
+    entries = [found.group(1) for site in left if (found := _ENTRY_ADVICE.search(site.why))]
+    named = "`, `".join(dict.fromkeys(entries)) if len(entries) == len(left) else None
+    why = _ENTRY_ADVICE.sub(lambda m: m.group(0).replace(m.group(1), named) if named else "", first.why)
     count = f"({len(left)} such read{'s' if len(left) != 1 else ''})"
     if first.why.startswith(OBJECT_RESULT):
-        reason = f"a read of {first.accessor} whose result is an object, not a boolean: {first.why} {count}"
+        reason = f"a read of {first.accessor} whose result is an object, not a boolean: {why} {count}"
     elif first.why.startswith(NONBOOLEAN_RESULT):
-        reason = f"a read of {first.accessor} whose result is not a boolean: {first.why} {count}"
+        reason = f"a read of {first.accessor} whose result is not a boolean: {why} {count}"
     else:
-        reason = f"an un-awaited read of {first.accessor} whose result may be a Promise: {first.why} {count}"
+        reason = f"an un-awaited read of {first.accessor} whose result may be a Promise: {why} {count}"
     return reason, sorted({site.path for site in left})
 
 
